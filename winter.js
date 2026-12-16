@@ -185,7 +185,7 @@ function avalancheLayer(p,t,x,gain,wind,degrees,start){
     const y0=source+along+24*Math.abs(a-.5)+26*Math.sin(a*9+e);
     const opacity=gain*fade*Math.min(1,age*1.8,clock*2.6);
     const r=(7+front.speed*1.49)*(.51+.81*e);
-    p.globalAlpha=opacity*.88;
+    p.globalAlpha=opacity*.58;
     p.drawImage(powder[i%3],x0-r,y0-r,2*r,2*r);
     if(front.speed<1)continue;
     // Suspended snow decelerates with a short time constant and is
@@ -197,7 +197,7 @@ function avalancheLayer(p,t,x,gain,wind,degrees,start){
     const px=x+spread+.31*track+wind*.036*7.2*(delay-inertia)+13*Math.sin(age+e*6);
     const py=source+track-26*delay+30*(c-.5)+20*Math.sin(a*9+e);
     const radius=r*(1.15+delay*1.43);
-    p.globalAlpha=opacity*.36*Math.min(1,release.speed*.17)*Math.exp(-delay*.76);
+    p.globalAlpha=opacity*.27*Math.min(1,release.speed*.17)*Math.exp(-delay*.76);
     p.drawImage(powder[(i+1)%3],px-radius,py-radius,2*radius,2*radius);
   }
 }

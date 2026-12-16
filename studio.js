@@ -484,9 +484,18 @@ function draw(){
   if(!snow&&ground<100&&speed>0&&surfaceWet>0)
     roadRipples(w,h,t,horizon,widthPercent,density,surfaceWet,opacity*.01*blend);
   const fog=ctx.createLinearGradient(0,0,0,h);
-  fog.addColorStop(0,'#aec2d6aa');fog.addColorStop(horizon,'#c4d5e7');fog.addColorStop(1,'#a4bed733');
+  // Storm haze is slate blue and dust haze is warm; fair weather stays pale.
+  const stormFog=fx==='clouds'&&strength>0,dustFog=fx==='dust'&&strength>0;
+  if(stormFog){
+    fog.addColorStop(0,'#8a98adc6');fog.addColorStop(horizon,'#9aa8b9');fog.addColorStop(1,'#7b8c9e52');
+  }else if(dustFog){
+    fog.addColorStop(0,'#c9b28fb0');fog.addColorStop(horizon,'#d3bc9a');fog.addColorStop(1,'#b1977354');
+  }else{
+    fog.addColorStop(0,'#aec2d6aa');fog.addColorStop(horizon,'#c4d5e7');fog.addColorStop(1,'#a4bed733');
+  }
   const fogAlpha=mist/100*(1-.34*blend);
   ctx.globalAlpha=fogAlpha;ctx.fillStyle=fog;ctx.fillRect(0,0,w,h);
+  mistHaze(ctx,w,h,t,fogAlpha,wind,stormFog?1:dustFog?2:0);
   if($('#bolt').checked)lightning(w,h,t,horizon,false,ctx,surfaceWet,widthPercent);
   // Sample the scene light before the drops are painted. Reading the canvas
   // back later would also wait for every rain tile already queued on the GPU.

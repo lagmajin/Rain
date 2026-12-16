@@ -217,9 +217,14 @@ function wetLens(ctx,t,optics,cloud,strength,wind){
         px=px<0?0:px>319?319:px;
         py=py<0?0:py>179?179:py;
         const k=4*(py*320+px);
-        data[index]=pixels[k]*shade+spec;
+        // Blue refracts a little more than red, leaving a faint colour fringe.
+        let rx=Math.round(cx-u*radius*.965),ry=Math.round(cy-v*radius*.965);
+        let bx=Math.round(cx-u*radius*1.035),by=Math.round(cy-v*radius*1.035);
+        rx=rx<0?0:rx>319?319:rx;ry=ry<0?0:ry>179?179:ry;
+        bx=bx<0?0:bx>319?319:bx;by=by<0?0:by>179?179:by;
+        data[index]=pixels[4*(ry*320+rx)]*shade+spec;
         data[index+1]=pixels[k+1]*shade+spec;
-        data[index+2]=pixels[k+2]*shade+spec;
+        data[index+2]=pixels[4*(by*320+bx)]*shade+spec;
       }
       beadPen.putImageData(patch,0,0);
       ctx.globalAlpha=alpha;

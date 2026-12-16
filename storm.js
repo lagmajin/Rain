@@ -61,8 +61,9 @@ function stormSky(ctx,w,t,gain,center,wind,bolt){
       ctx.drawImage(banks[i],x,-34+9*Math.sin(t*.49+i),width+.5,height);
   }
   const {light,fraction,age}=stormEvent(t,center);
+  const flicker=1+.3*Math.exp(-age*9)*Math.sin(age*140);
   const precursor=age<0&&age>-.48?Math.sin((age+.48)*3.272):0;
-  const glow=bolt?Math.max(light,.22*precursor):.24*Math.pow(.5+.5*Math.cos(t*1.48),4);
+  const glow=bolt?Math.max(light*flicker,.22*precursor):.24*Math.pow(.5+.5*Math.cos(t*1.48),4);
   if(!glow)return;
   const x=fraction*w;
   // A cloud-to-cloud flash lights the cloud texture near the channel instead
@@ -87,7 +88,7 @@ function stormSky(ctx,w,t,gain,center,wind,bolt){
     f.globalAlpha=1;f.fillStyle=m;f.fillRect(0,0,fw,425);
     f.globalCompositeOperation='source-over';
     ctx.globalCompositeOperation='screen';
-    ctx.globalAlpha=Math.min(1,light*gain*1.1);
+    ctx.globalAlpha=Math.min(1,light*flicker*gain*1.1);
     ctx.drawImage(cloudFlash,0,0);
   }
   ctx.globalCompositeOperation='screen';
@@ -148,7 +149,7 @@ function makeDustBank(seed){
   const ctx=tile.getContext('2d'),img=ctx.createImageData(w,h);
   for(let y=0;y<h;y++)for(let x=0;x<w;x++){
     const u=x/w,v=y/h;
-    const n=cloudField(u*1.35+cloudField(u*2,v*1.4,seed+7)*.05,v*.95,seed)+.42*cloudField(u*3.2,v*2.05,seed+41);
+    const n=cloudField(u+cloudField(u,v*1.4,seed+7)*.05,v*.95,seed)+.42*cloudField(u*3,v*2.05,seed+41);
     const band=Math.pow(Math.max(0,Math.sin(Math.PI*v)),.72);
     const density=Math.max(0,Math.min(1,(n-.47)*2.35));
     const k=4*(y*w+x);
@@ -168,5 +169,37 @@ function dustHaze(ctx,w,t,gain,center,wind){
   ctx.globalAlpha=gain*.62;
   for(let x=offset-width;x<w;x+=width)
     ctx.drawImage(dustBank,x,165+8*Math.sin(t*.37),width+.5,430);
+  ctx.restore();
+}
+
+// Soft moving ribbons of mist break up the flat fog gradient in wet weather.
+function makeMistBank(seed,r,g,b){
+  const tile=document.createElement('canvas');
+  const w=tile.width=768,h=tile.height=256;
+  const ctx=tile.getContext('2d'),img=ctx.createImageData(w,h);
+  for(let y=0;y<h;y++)for(let x=0;x<w;x++){
+    const u=x/w,v=y/h;
+    const n=cloudField(u,v*.9,seed)+.34*cloudField(u*2,v*1.7,seed+17);
+    const band=Math.pow(Math.max(0,Math.sin(Math.PI*v)),.58);
+    const density=Math.max(0,Math.min(1,(n-.44)*2.1));
+    const k=4*(y*w+x);
+    img.data[k]=r;img.data[k+1]=g;img.data[k+2]=b;
+    img.data[k+3]=255*.4*band*density*density*(3-2*density);
+  }
+  ctx.putImageData(img,0,0);
+  return tile;
+}
+let mistBank,mistBankStorm,mistBankDust;
+function mistHaze(ctx,w,h,t,fogAlpha,wind,tone=0){
+  if(fogAlpha<=0)return;
+  if(tone===1)mistBankStorm??=makeMistBank(613,124,138,160);
+  else if(tone===2)mistBankDust??=makeMistBank(613,196,164,120);
+  else mistBank??=makeMistBank(613,198,214,232);
+  const bank=tone===1?mistBankStorm:tone===2?mistBankDust:mistBank;
+  const width=w*1.15,offset=wrap(t*(wind*.00024-.002)*.7)*width;
+  ctx.save();
+  ctx.globalAlpha=Math.min(.5,fogAlpha*.85);
+  for(let x=offset-width;x<w;x+=width)
+    ctx.drawImage(bank,x,h*.08,width+.5,h*.84);
   ctx.restore();
 }
