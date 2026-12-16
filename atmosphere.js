@@ -4,14 +4,20 @@ function makeOptics(){
     const c=document.createElement('canvas');
     c.width=w;c.height=h;return c;
   };
-  const streak=tile(32,128), pen=streak.getContext('2d');
-  const pixels=pen.createImageData(32,128);
-  for(let y=0;y<128;y++)for(let x=0;x<32;x++){
-    const u=(x-15.5)/6, v=y/127;
-    const a=Math.exp(-u*u*1.5)*Math.sin(Math.PI*v)**.55*(.57+.43*v);
-    pixels.data.set([225,239,255,255*a],4*(32*y+x));
-  }
-  pen.putImageData(pixels,0,0);
+  // One streak silhouette in two tints: a dark refraction against a bright
+  // sky and a bright glint against a dark background. The two are mixed by
+  // the background lightness behind each drop.
+  const streakTile=color=>{
+    const c=tile(32,128), pen=c.getContext('2d'), pixels=pen.createImageData(32,128);
+    for(let y=0;y<128;y++)for(let x=0;x<32;x++){
+      const u=(x-15.5)/6, v=y/127;
+      const a=Math.exp(-u*u*1.5)*Math.sin(Math.PI*v)**.55*(.57+.43*v);
+      pixels.data.set([color[0],color[1],color[2],255*a],4*(32*y+x));
+    }
+    pen.putImageData(pixels,0,0);
+    return c;
+  };
+  const streak=streakTile([226,240,255]), darkStreak=streakTile([18,27,40]);
   const flakes=Array.from({length:16},()=>{
     const c=tile(64,64), p=c.getContext('2d');
     p.fillStyle='#f5faff';
@@ -21,12 +27,21 @@ function makeOptics(){
       p.arc(32+radius*Math.cos(angle),32+radius*Math.sin(angle),3+random()*7,0,7);
       p.fill();
     }
+    // A denser inner body gives the flake a bright core that the blur
+    // levels turn into a soft rim instead of a flat disc.
+    p.fillStyle='#ffffff';
+    for(let j=0;j<8;j++){
+      const angle=random()*6.283, radius=random()*11;
+      p.beginPath();
+      p.arc(32+radius*Math.cos(angle),32+radius*Math.sin(angle),2+random()*4,0,7);
+      p.fill();
+    }
     return [1,4,9].map(sigma=>{
       const dest=tile(64,64), q=dest.getContext('2d');
       q.filter='blur('+sigma+'px)';q.drawImage(c,0,0);return dest;
     });
   });
-  return {streak,flakes,...rainOptics(tile)};
+  return {streak,darkStreak,flakes,...rainOptics(tile)};
 }
 
 // Horizontal wind integrated over time, with gusts coherent across nearby depths.
@@ -53,7 +68,12 @@ function rainGroups(time,rate,density,variation,cloud){
   }
   return groups;
 }
+// Thin far streaks are batched into a few stroked paths. A 1-pixel tile and
+// a round-capped line look the same, and one stroke replaces thousands of
+// scaled drawImage calls and transforms.
+const streakBuckets=new Map();
 function atmosphere(ctx,t,snow,settings,blend,optics,cloud,variation=0,eyeMode=false,roadWidth=200,wet=0,coherence=0,near=0,far=Infinity,light=null,physics=false){
+  streakBuckets.clear();
   const [density,wind,speed,size,opacity,blur,,ground,shutter,turbulence,,focusDistance]=settings;
   const gust=turbulence*.01;
 
@@ -92,7 +112,11 @@ function atmosphere(ctx,t,snow,settings,blend,optics,cloud,variation=0,eyeMode=f
       const turn=Math.floor(cycle);
       const phase=6.283*f, flow=snow?depth*.12:depth*.32+(burst?group.center:a)*1.4;
       const tilt=(1.3+e*2)*t+phase;
-      const path=snow?0:airPath(t,flow,phase,mm,windSpeed,gust,coherence);
+      let path=0, accel=0;
+      if(!snow){
+        const air=airPath(t,flow,phase,mm,windSpeed,gust,coherence,true);
+        path=air[0];accel=air[1];
+      }
       const state=physics?simulateParticle(burst?cloud.length+i:i,
         burst?group.birth:(turn-b)*period,age,
         ((burst?group.center:wrap(a+turn*.618034))-.5)*w/pixels,
@@ -129,12 +153,16 @@ function atmosphere(ctx,t,snow,settings,blend,optics,cloud,variation=0,eyeMode=f
       const u=w*.5+(x-w*.5)*zoom;
       const v=horizon+(y-horizon)*zoom;
       if(v < -100*unit || v>h+100*unit+overscan*zoom)continue;
-      const focus=blur*.01*Math.abs(1/(depth+dz)-1/focusDistance);
+      // Even a stopped-down lens blurs drops that pass close to the camera.
+      const focus=Math.max(blur*.01,.2)*Math.abs(1/(depth+dz)-1/focusDistance);
       const lighting=(.56+.44*e)*Math.exp(-depth*.035);
       if(snow){
         const angle=tilt+.55*Math.sin(t*3+phase);
         const roll=.5+.5*Math.cos(angle*1.7);
-        const radius=unit*.64+pixels*zoom*(.003+.009*d)*size*.01+focus*unit*9;
+        // Each flake gets its own size and brightness so the field does not
+        // read as one repeated white dot.
+        const grain=.5+.95*b;
+        const radius=(unit*.64+pixels*zoom*(.003+.009*d)*size*.01+focus*unit*9)*grain;
         // Integrate the flake over the shutter using the same flutter,
         // wind and perspective as its instantaneous projected position.
         const dt=shutter*.001;
@@ -154,7 +182,7 @@ function atmosphere(ctx,t,snow,settings,blend,optics,cloud,variation=0,eyeMode=f
         const stretch=Math.sqrt(1+(mx*mx+my*my)*.68);
         const k=.68/(stretch+1);
         const a11=1+k*mx*mx,a22=1+k*my*my,a12=k*mx*my;
-        ctx.globalAlpha=amount*lighting*(.54+.46*roll)/((1+focus*3.4)*stretch);
+        ctx.globalAlpha=amount*lighting*(.54+.46*roll)*(.34+.9*b)/((1+focus*3.4)*stretch);
         ctx.setTransform(cos*radius*a11-sin*ry*a12,sin*radius*a11+cos*ry*a12,
           cos*radius*a12-sin*ry*a22,sin*radius*a12+cos*ry*a22,u-dx*.5,centerY-dy*.5);
         ctx.drawImage(optics.flakes[i%16][focus<.07?0:focus<.21?1:2],-1,-1,2,2);
@@ -165,18 +193,23 @@ function atmosphere(ctx,t,snow,settings,blend,optics,cloud,variation=0,eyeMode=f
         const cell=row*64+col;
         const luminance=light.source[cell*4+1]/255;
         const highlight=Math.min(1,light.light[cell]);
-        const exposure=eyeMode?(.006+.009*luminance):shutter*.001;
+        // Human persistence keeps the trail longer than a camera shutter,
+        // and the eye sees it fade on bright backgrounds.
+        const exposure=eyeMode?(.007+.011*(1-luminance)):shutter*.001;
         if(contact>=exposure)continue;
         const priorZoom=depth/(depth+(state?dz-state.vz*exposure:.09*Math.sin((t-exposure)*.91+phase)));
         const travel=state?state.vx*exposure:path-airPath(t-exposure,flow,phase,mm,windSpeed,gust,coherence);
         const sx=u-w*.5-(x-w*.5-travel*pixels)*priorZoom;
         const sy=v-horizon-(y-horizon-(state?state.vy:terminal)*pixels*exposure)*priorZoom;
         if(v-Math.max(0,sy)>h+unit*24)continue;
-        const length=Math.hypot(sx,sy);
+        const length=Math.sqrt(sx*sx+sy*sy);
         const diameter=unit*.78+pixels*zoom*mm*.001;
-        const defocus=focus*unit*(eyeMode?6:13);
+        const defocus=focus*unit*(eyeMode?6:13)+(eyeMode?unit*.3:0);
         const radius=diameter*.72+defocus;
         const clarity=diameter/(diameter+defocus*1.4);
+        // Near-camera drops are spread over their blurred footprint, so their
+        // streak carries less light than a sharp drop of the same size.
+        const near=Math.max(0,Math.min(1,(1.4-depth)));
         const contrast=eyeMode?Math.max(.1,1.16-luminance*1.65):1-.55*luminance;
         const glint=.82+.18*Math.sin(phase*4+v/h*8+flow);
         // A moving band shares a gust across adjacent drops. The phase
@@ -185,7 +218,10 @@ function atmosphere(ctx,t,snow,settings,blend,optics,cloud,variation=0,eyeMode=f
         const wave=Math.sin(band*1.4+depth*.26)+.48*Math.sin(3.1*band+t*.8);
         const sheet=1+variation*.46*wave;
         const backlight=1+highlight*1.9*(1-luminance);
-        const intensity=amount*lighting*contrast*glint*(.48+.22*mm)*clarity*sheet*backlight;
+        // Real rain reads bright against dark scenery and turns into a faint
+        // dark refraction against a bright sky. Use the scene behind the drop.
+        const sky=Math.max(0,Math.min(1,(luminance-.32)/.48));
+        const intensity=amount*lighting*contrast*glint*(.48+.22*mm)*clarity*sheet*backlight*(1-.34*sky)*(eyeMode?1.7:1);
         const round=Math.min(1,Math.max(0,1.45-length/(radius*3)));
         if(round>0 && !contact){
           // Surface tension keeps small drops round. Large drops flatten slightly.
@@ -194,17 +230,99 @@ function atmosphere(ctx,t,snow,settings,blend,optics,cloud,variation=0,eyeMode=f
           ctx.drawImage(optics.drop,u-radius,v-ry,2*radius,2*ry);
         }
         if(round<1){
-          const breadth=diameter*2.25+defocus*2;
           const fade=Math.min(1,Math.sqrt(18*unit/length));
-          ctx.globalAlpha=Math.min(1,intensity*(1-round)*fade*1.15);
+          // Very close drops pass the lens as large, faint, soft smears rather
+          // than bright white strokes.
           ctx.setTransform(sy/length,-sx/length,sx/length,sy/length,u,v);
           // On impact retain only the part exposed before touching the road.
           const visible=1-contact/exposure;
-          const trail=optics.streak;
-          ctx.drawImage(trail,0,0,trail.width,trail.height*visible,
-            -breadth/2,-length,breadth,(length+radius*.5)*visible);
+          // A gust that changes during the exposure bends the trail slightly.
+          // Offset the middle from the straight chord and paint the tile in
+          // three slices along that shallow curve.
+          const chord=state?0:-accel*exposure*exposure*.125;
+          const curve=visible<1?0:Math.max(-3*unit,Math.min(3*unit,chord*pixels*8*(sy/length)));
+          const soft=1-.25*near*near;
+          const streakAlpha=Math.min(1,intensity*(1-round)*fade*1.15*soft);
+          const breadth=diameter*2.25+defocus*2;
+          const blob=near>.45 && defocus>unit*.75 && !contact;
+          if(!blob){
+            // Batch streaks as curved strokes grouped by colour, width and
+            // opacity so the canvas is touched only a few dozen times. The
+            // tile is a gaussian of sigma .108*breadth; thin strokes match
+            // its light with one pass, wide ones get three passes for a soft
+            // edge instead of a hard line.
+            const tailX=u-sx*visible, tailY=v-sy*visible;
+            const midX=(tailX+u)*.5+curve*sy/length, midY=(tailY+v)*.5-curve*sx/length;
+            const width=Math.max(.45*unit,Math.round(breadth*.24/(.2*unit))*.2*unit);
+            const widthIndex=Math.round(width/(.2*unit));
+            const wide=width>1.4*unit?1:0;
+            const add=(color,alpha)=>{
+              if(alpha<.02)return;
+              const level=Math.max(1,Math.min(16,Math.round(alpha*16)));
+              const key=color*2000+wide*1000+level*32+widthIndex;
+              let bucket=streakBuckets.get(key);
+              if(!bucket)streakBuckets.set(key,bucket={color,wide,alpha:level/16,width,pts:[]});
+              bucket.pts.push(tailX,tailY,midX,midY,u,v);
+            };
+            if(sky<.99)add(0,streakAlpha*(1-sky));
+            if(sky>.01)add(1,streakAlpha*sky*.5);
+            continue;
+          }
+          const paint=tile=>{
+            if(Math.abs(curve)<.15*unit){
+              ctx.drawImage(tile,0,0,tile.width,tile.height*visible,
+                -breadth/2,-length,breadth,(length+radius*.5)*visible);
+              return;
+            }
+            const height=length+radius*.5;
+            for(let j=0;j<3;j++){
+              const a=j/3,b=(j+1)/3,t0=(j+.5)/3;
+              const shift=curve*4*t0*(1-t0);
+              ctx.drawImage(tile,0,tile.height*a,tile.width,tile.height*(b-a),
+                -breadth/2+shift,-length+height*a,breadth,height*(b-a));
+            }
+          };
+          if(sky<.99){
+            ctx.globalAlpha=streakAlpha*(1-sky);
+            paint(optics.streak);
+          }
+          if(sky>.01){
+            ctx.globalAlpha=streakAlpha*sky*.5;
+            paint(optics.darkStreak);
+          }
           ctx.resetTransform();
+          // The closest drops read as a soft translucent bead at the head
+          // of the smear rather than another sharp stroke.
+          if(blob){
+            const blob=radius*2.1;
+            ctx.globalAlpha=Math.min(1,intensity*clarity*near*.9);
+            ctx.drawImage(optics.lens,u-blob,v-blob,blob*2,blob*2);
+          }
         }
+      }
+    }
+  }
+  if(streakBuckets.size){
+    ctx.setTransform(1,0,0,1,0,0);
+    ctx.lineCap='round';
+    for(const bucket of streakBuckets.values()){
+      const p=bucket.pts;
+      ctx.strokeStyle=bucket.color?'#121b28':'#e2f0ff';
+      ctx.beginPath();
+      for(let i=0;i<p.length;i+=6){
+        ctx.moveTo(p[i],p[i+1]);
+        ctx.quadraticCurveTo(p[i+2],p[i+3],p[i+4],p[i+5]);
+      }
+      if(!bucket.wide){
+        ctx.globalAlpha=bucket.alpha;
+        ctx.lineWidth=bucket.width;
+        ctx.stroke();
+        continue;
+      }
+      for(const [scale,level] of [[2.1,.20],[1.15,.28],[.5,.32]]){
+        ctx.globalAlpha=bucket.alpha*level;
+        ctx.lineWidth=bucket.width*scale;
+        ctx.stroke();
       }
     }
   }

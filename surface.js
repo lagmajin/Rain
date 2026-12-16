@@ -10,8 +10,10 @@ function onRoad(x,y,w,h,horizon,width){
 
 function makeRoad(){
   const canvas=document.createElement('canvas');
-  canvas.width=512;
-  canvas.height=288;
+  // Half resolution: the reflection is blurred and upscaled, and the smaller
+  // canvas cuts the per-frame readback and pixel loop four times.
+  canvas.width=256;
+  canvas.height=144;
   const ctx=canvas.getContext('2d',{willReadFrequently:true});
   const noise=new Float32Array(256*256);
   let seed=274;
@@ -38,8 +40,8 @@ function makeRoad(){
       for(let i=0;i<w;i++){
         if(!onRoad(i,j,w,h,line,width))continue;
         const u=(i-w*.5)*depth*.018, v=depth*6;
-        const n=field(u,v)*.54+field(2.6*u,2.6*v)*.26+
-          field(u*8,v*8)*.13+field(u*21,v*21)*.07;
+        const n=field(u,v)*.40+field(2.6*u,2.6*v)*.28+
+          field(u*8,v*8)*.19+field(u*21,v*21)*.13;
         mask[j*w+i]=Math.min(1,(j-line)/14)*(.27+.64*Math.min(1,Math.max(0,(n-.39)*3)));
       }
     }
@@ -68,8 +70,8 @@ function makeRoad(){
           const shade=(data[i*4]+2*data[i*4+1]+data[i*4+2])*.25;
           const relative=Math.abs(2*x-w)/(w*width*.01*(y-line)/(h-line));
           const edge=width===200?1:Math.min(1,Math.max(0,(1-relative)*11+rough*.45));
-          const luma=104+Math.min(98,shade*1.24)+rough*14+mask[i]*15;
-          const amount=Math.min(1,Math.max(0,3.25*strength+mask[i]*1.25-1.77+rough*.25));
+          const luma=130+Math.min(84,shade*1.08)+rough*6+mask[i]*6;
+          const amount=Math.min(1,Math.max(0,3.35*strength+mask[i]*.55-1.42+rough*.15));
           dst[i*4]=luma-13;
           dst[i*4+1]=luma;
           dst[i*4+2]=luma+12;
@@ -97,17 +99,25 @@ function makeRoad(){
 function impactSpray(ctx,x,y,pixels,elapsed,mm,wind,opacity,wet,seed){
   const energy=Math.min(1,mm/3.6);
   const age=elapsed/.15;
-  const r=pixels*(.028+.085*energy)*age;
+  const r=pixels*(.045+.11*energy)*age;
   const size=ctx.canvas.height/720;
-  if(wet && seed>.58){
-    ctx.globalAlpha=opacity*wet*(1-age)**2*.52;
+  if(wet && seed>.42){
+    // A wet surface shows a bright crown and an expanding ripple ring.
+    ctx.globalAlpha=opacity*wet*(1-age)**2*.7;
     ctx.lineWidth=size*.85;
     ctx.beginPath();
     ctx.ellipse(x,y,r,r*Math.min(.72,pixels*.0017),0,0,Math.PI*2);
     ctx.stroke();
+    if(age<.5){
+      ctx.globalAlpha=opacity*wet*(1-age*2)*.85;
+      ctx.fillStyle='#e3f2ff';
+      ctx.beginPath();
+      ctx.ellipse(x,y,r*.42,r*.16,0,0,Math.PI*2);
+      ctx.fill();
+    }
   }
-  ctx.globalAlpha=opacity*energy*(1-age)*.66;
-  ctx.lineWidth=size*.9;
+  ctx.globalAlpha=opacity*energy*(1-age)*.78;
+  ctx.lineWidth=size;
   ctx.beginPath();
   const count=2+Math.floor(energy*4);
   for(let j=0;j<count;j++){

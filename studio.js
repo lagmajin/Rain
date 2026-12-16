@@ -42,9 +42,15 @@ const sliders=controls.map(([title,min,max],index)=>{
   $(index>=8?'#opticalControls':'#controls').append(label);
   const input=label.querySelector('input');
   if(index===8||index===11)input.step='.1';
-  input.oninput=()=>{label.querySelector('output').value=input.value;draw()};
+  input.oninput=()=>{label.querySelector('output').value=input.value;markPreset(null);draw()};
   return input;
 });
+let chosenPreset=null;
+function markPreset(id){
+  if(chosenPreset)chosenPreset.classList.remove('active');
+  chosenPreset=id?$('#'+id):null;
+  if(chosenPreset)chosenPreset.classList.add('active');
+}
 let eyeMode=false;
 function opticalVisibility(){
   $('#snowLens').hidden=!snow;
@@ -70,6 +76,9 @@ function setShutter(ms){
 }
 $('#freeze').onclick=()=>setShutter(.2);
 $('#trail').onclick=()=>setShutter(16);
+$('#droplets').onclick=()=>{sliders[10].value=55;sliders[10].oninput()};
+const shake=$('#shake'), shakeBuffer=document.createElement('canvas');
+shake.oninput=()=>{$('#shakeValue').value=shake.value+'%';draw()};
 const coherence=$('#coherence');
 function setCoherence(value){
   coherence.value=value;
@@ -79,6 +88,7 @@ coherence.oninput=()=>{setCoherence(coherence.value);draw()};
 const variation=$('#variation');
 variation.oninput=()=>{$('#variationValue').value=variation.value+'%';draw()};
 function preset(isSnow){
+  markPreset(null);
   $('#dry').checked=false;
   $('#baseWeather').hidden=false;
   snow=isSnow;
@@ -102,7 +112,8 @@ function preset(isSnow){
   draw();
 }
 // Preserve the user's ground plane while changing the rain and camera.
-function rainPreset(values,groups,sharedWind=0){
+function rainPreset(values,groups,sharedWind=0,style=null){
+  markPreset(style);
   setCoherence(sharedWind);
   const ground=sliders[7].value;
   sliders.forEach((s,i)=>{
@@ -115,9 +126,9 @@ function rainPreset(values,groups,sharedWind=0){
   $('#level').value='100%';
   selectView(false);
 }
-$('#steady').onclick=()=>rainPreset([82,-13,107,96,76,15,12,null,20,22,0,6],45);
-$('#squall').onclick=()=>rainPreset([89,-64,141,54,95,0,38,null,26,150,0,4],97);
-$('#front').onclick=()=>rainPreset([86,-65,109,75,84,26,26,null,13,107,0,5],68,87);
+$('#steady').onclick=()=>rainPreset([82,-13,107,96,76,15,12,null,20,22,0,6],45,0,'steady');
+$('#squall').onclick=()=>rainPreset([89,-64,141,54,95,0,38,null,26,150,0,4],97,0,'squall');
+$('#front').onclick=()=>rainPreset([86,-65,109,75,84,26,26,null,13,107,0,5],68,87,'front');
 const wrap=x=>x-Math.floor(x);
 // Soft optical discs for out-of-focus flakes. Reuse across frames.
 const discs=Array.from({length:8},(_,i)=>{
@@ -142,22 +153,44 @@ function lightning(w,h,t,horizon,glowOnly=false,pen=ctx){
   pen.globalAlpha=.68*light;pen.fillStyle=glow;pen.fillRect(0,0,w,h);
   if(glowOnly){pen.restore();return}
   let k=event*53+1;
-  function fork(x,y,len,drift,depth){
-    pen.moveTo(x,y);
-    for(let i=0;i<38;i++){
-      const [a,b,c]=particles[k++%5000];
-      x+=(a-.5+drift)*len*.11;y+=len/38;
-      pen.lineTo(x,y);
-      if(depth&&b<.13&&i<29){
-        fork(x,y,len*.22,c-.5,depth-1);pen.moveTo(x,y);
+  const rnd=()=>particles[k++%5000][0];
+  const channels=[];
+  // Channels fall mostly downward with jagged kinks. Each one can throw off
+  // thinner, dimmer forks that leave its current point at an angle.
+  function bolt(x0,y0,angle,length,width,depth,alpha){
+    const steps=Math.max(4,Math.round(length/(h*.024)));
+    const seg=length/steps,pts=[[x0,y0]];
+    let px=x0,py=y0,a=angle;
+    const forks=[];
+    for(let i=0;i<steps;i++){
+      a+=(rnd()-.5)*(depth?.62:.34);
+      a*=.88;
+      px+=Math.sin(a)*seg*(.65+rnd()*.7);
+      py+=Math.cos(a)*seg*.82;
+      pts.push([px,py]);
+      if(depth&&i>2&&rnd()<(i<steps*.55?.17:.08)){
+        forks.push([px,py,a+(rnd()<.5?-1:1)*(.4+rnd()*.55),
+          length*(.2+rnd()*.32),width*(.4+rnd()*.3),alpha*(.5+rnd()*.25)]);
       }
     }
+    channels.push({pts,width,alpha});
+    for(const f of forks)bolt(f[0],f[1],f[2],f[3],f[4],depth-1,f[5]);
   }
   const start=cloudy?Math.min(.16,horizon*.4):0;
-  pen.beginPath();fork(x,h*start,h*(horizon-start),.06,2);
-  pen.globalAlpha=Math.exp(-age*8);
-  pen.strokeStyle='#ecfaff';pen.shadowColor='#9cbfff';
-  pen.shadowBlur=h*.018;pen.lineWidth=h*.002;pen.stroke();
+  bolt(x,h*start,(rnd()-.5)*.36,h*(horizon-start)-h*.02,h*.0034,3,1);
+  const fade=Math.exp(-age*8);
+  pen.strokeStyle='#ecfaff';pen.shadowColor='#9cbfff';pen.shadowBlur=h*.02;
+  pen.lineCap='round';pen.lineJoin='round';
+  // Thin forks first, so the main channel stays on top.
+  channels.sort((a,b)=>a.width-b.width);
+  for(const c of channels){
+    pen.beginPath();
+    pen.moveTo(c.pts[0][0],c.pts[0][1]);
+    for(let i=1;i<c.pts.length;i++)pen.lineTo(c.pts[i][0],c.pts[i][1]);
+    pen.globalAlpha=Math.min(1,fade*c.alpha);
+    pen.lineWidth=c.width;
+    pen.stroke();
+  }
   pen.restore();
 }
 function splashes(w,h,t,horizon,count,alpha){
@@ -204,6 +237,31 @@ function showPrecipitation(){
   }
   lastPrecipitation=active;
 }
+// Handheld camera sway driven by the same wind and gust strength as the rain.
+// The zoom just covers the moved edges, so the frame never shows blank corners.
+function applyShake(w,h,settings){
+  const amount=+shake.value;
+  if(amount<=0)return;
+  const [density,wind,speed,size,opacity,blur,,,shutter,turbulence]=settings;
+  const t=pos, str=amount*.01, air=wind*.036, gust=turbulence*.01;
+  const power=str*(.5+Math.min(1.6,Math.abs(air)*.9)+.35*gust);
+  const env=.62+.28*Math.sin(t*.83+1.1)+.14*Math.sin(t*1.9+.4);
+  const dx=power*env*(.62*Math.sin(t*1.37)+.26*Math.sin(t*2.71+1.3)+.12*Math.sin(t*5.1+2.1))*w*.016;
+  const dy=power*(.55*Math.sin(t*1.61+.7)+.25*Math.sin(t*3.3+2.2))*h*.012;
+  const roll=power*(.7*Math.sin(t*1.13+2.4)+.3*Math.sin(t*2.3+.5))*.7*Math.PI/180;
+  const zoom=1+Math.abs(dx)*2/w+Math.abs(dy)*2/h+Math.abs(roll)*1.2;
+  if(shakeBuffer.width!==w||shakeBuffer.height!==h){shakeBuffer.width=w;shakeBuffer.height=h;}
+  const buf=shakeBuffer.getContext('2d');
+  buf.drawImage(canvas,0,0);
+  ctx.save();
+  ctx.globalAlpha=1;ctx.globalCompositeOperation='source-over';
+  ctx.setTransform(1,0,0,1,0,0);
+  ctx.translate(w/2+dx,h/2+dy);
+  ctx.rotate(roll);
+  ctx.scale(zoom,zoom);
+  ctx.drawImage(shakeBuffer,-w/2,-h/2);
+  ctx.restore();
+}
 function draw(){
   showPrecipitation();
   const w=canvas.width,h=canvas.height,t=pos;
@@ -227,6 +285,7 @@ function draw(){
     if(mixed||skyLayer||attached)foreground.composite(ctx,(near,far)=>{if(mixed)mixedWeather(ctx,t,iceOptions,near,far)},
       {t,pendants,dry:true,fogAlpha:0,fog:'#000',bolt:$('#bolt').checked,horizon:.72});
     if(!attached&&['ice','frost'].includes(fx))weatherLayer(ctx,fx,t,strength,center);
+    applyShake(w,h,sliders.map(s=>+s.value));
     foreground.guide(ctx);return;
   }
   const settings=sliders.map(s=>+s.value);
@@ -243,6 +302,10 @@ function draw(){
   const fogAlpha=mist/100*(1-.34*blend);
   ctx.globalAlpha=fogAlpha;ctx.fillStyle=fog;ctx.fillRect(0,0,w,h);
   if($('#bolt').checked)lightning(w,h,t,horizon);
+  // Sample the scene light before the drops are painted. Reading the canvas
+  // back later would also wait for every rain tile already queued on the GPU.
+  const particlesVisible=blend>0 || clumps;
+  const light=!snow && particlesVisible?sampleLight(ctx,optics,video.readyState>=2?video:scenery,fogAlpha):null;
   const scale=h/720;
   ctx.lineCap='round';ctx.strokeStyle='#e2f2ff';
   for(let i=0;i<density*50 && blend<1;i++){
@@ -278,8 +341,6 @@ function draw(){
     }
   }
   if(!snow&&ground<100&&speed>0)splashes(w,h,t,horizon,density,(1-blend)*opacity/100);
-  const particlesVisible=blend>0 || clumps;
-  const light=!snow && particlesVisible?sampleLight(ctx,optics):null;
   foreground.composite(ctx,(near,far)=>{
     if(particlesVisible)atmosphere(ctx,t,snow,settings,blend,optics,cloud,clumps,
       eyeMode,widthPercent,surfaceWet,coherence.value*.01,near,far,light,$('#physics').checked);
@@ -287,6 +348,7 @@ function draw(){
   },{t,pendants,settings,snow,cloud,blend,physics:$('#physics').checked,coherence:coherence.value*.01,fogAlpha,fog,horizon,bolt:$('#bolt').checked});
   if(!attached&&['ice','frost'].includes(fx))weatherLayer(ctx,fx,t,strength,center);
   if(!snow)wetLens(ctx,t,optics,cloud,settings[10]*.01,wind);
+  applyShake(w,h,settings);
   foreground.guide(ctx);
 }
 const stamp=n=>Math.floor(n/60)+':'+(n%60).toFixed(2).padStart(5,'0');
@@ -335,6 +397,33 @@ function compare(value){
   original=value;$('#compare').textContent=value?'効果に戻る':'原画を見る';draw();
 }
 $('#compare').onclick=()=>compare(!original);
+document.addEventListener('keydown',e=>{
+  if(e.defaultPrevented||e.ctrlKey||e.metaKey)return;
+  if(e.target.closest('input,select,textarea,button,summary,video,a'))return;
+  if($('#play').disabled)return;
+  if(e.code==='Space'){e.preventDefault();running?stop():play()}
+  else if(e.key==='ArrowLeft'||e.key==='ArrowRight'){
+    e.preventDefault();
+    const step=e.shiftKey?1:e.altKey?.01:.1, next=pos+(e.key==='ArrowRight'?step:-step);
+    stop();seek(Math.min(lengthSec,Math.max(0,next)));
+  }else if(e.key==='c'||e.key==='C')compare(!original);
+});
+function hasFiles(e){return [...(e.dataTransfer?.types||[])].includes('Files')}
+document.addEventListener('dragover',e=>{
+  if(!hasFiles(e))return;
+  e.preventDefault();document.body.classList.add('dropping');
+});
+document.addEventListener('dragleave',e=>{if(!e.relatedTarget)document.body.classList.remove('dropping')});
+document.addEventListener('drop',e=>{
+  document.body.classList.remove('dropping');
+  if(!hasFiles(e)||$('#play').disabled)return;
+  e.preventDefault();
+  const file=e.dataTransfer.files[0];
+  if(file.type.startsWith('video/')||/\.(mp4|webm|mov|m4v)$/i.test(file.name)){
+    mediaRequest++;switchSource(URL.createObjectURL(file),file.name);
+  }else if(file.type==='application/json'||/\.json$/i.test(file.name))loadProfileFile(file);
+  else $('#msg').textContent='動画ファイルまたは設定 JSON をドロップしてください。';
+});
 video.onseeked=()=>{if(!trackingActive)draw()};
 video.onloadeddata=()=>{
   canvas.width=video.videoWidth;canvas.height=video.videoHeight;
@@ -443,6 +532,108 @@ $('#save').onclick=async()=>{
     stop();lock(false);msg.textContent='書き出し失敗 '+error.message;
   }
 };
+// Frame-accurate MP4 export. H.264 and AAC are encoded by WebCodecs (Media
+// Foundation on Windows), then packed by the small muxer in mp4.js.
+async function exportMp4(){
+  foreground.cancel();$('#guide').checked=false;stop();compare(false);lock(true);
+  const msg=$('#msg');
+  const wasTracking=trackingActive;
+  try{
+    if(typeof VideoEncoder!=='function')throw new Error('このブラウザーは MP4 書き出しに対応していません。');
+    const fps=30, start=from, end=to;
+    if(end-start<.05)throw new Error('書き出し区間が短すぎます。');
+    const count=Math.ceil((end-start)*fps-1e-7);
+    // H.264 needs even dimensions. Odd canvases are padded by one pixel.
+    const even=document.createElement('canvas');
+    even.width=canvas.width+(canvas.width&1);even.height=canvas.height+(canvas.height&1);
+    const pen=even.getContext('2d');
+    let config=null;
+    for(const codec of ['avc1.640028','avc1.4d0028','avc1.42001f']){
+      const option={codec,width:even.width,height:even.height,bitrate:16000000,framerate:fps,avc:{format:'avc'}};
+      const support=await VideoEncoder.isConfigSupported(option).catch(()=>null);
+      if(support?.supported){config=support.config??option;break}
+    }
+    if(!config)throw new Error('H.264 エンコーダーが使えません。');
+    msg.textContent='MP4 を書き出し中です。0%';
+    const samples=[];
+    let description=null;
+    const encoder=new VideoEncoder({
+      output:(chunk,meta)=>{
+        if(meta?.decoderConfig?.description&&!description)description=new Uint8Array(meta.decoderConfig.description);
+        const data=new Uint8Array(chunk.byteLength);chunk.copyTo(data);
+        samples.push({data,key:chunk.type==='key',timestamp:chunk.timestamp,duration:chunk.duration});
+      },
+      error:error=>{msg.textContent='MP4 書き出し失敗 '+error.message}
+    });
+    encoder.configure(config);
+    trackingActive=true;
+    for(let i=0;i<count;i++){
+      const time=start+i/fps;
+      if(video.src)await trackingSeek(video,frameTime(time,video.duration));
+      pos=time;draw();
+      pen.drawImage(canvas,0,0);
+      const frame=new VideoFrame(even,{timestamp:Math.round(i/fps*1e6),duration:Math.round(1e6/fps)});
+      encoder.encode(frame,{keyFrame:i%60===0});
+      frame.close();
+      while(encoder.encodeQueueSize>6)await new Promise(resolve=>setTimeout(resolve,1));
+      if(i%4===0){msg.textContent='MP4 を書き出し中です。'+Math.round(i/count*100)+'%';await new Promise(resolve=>setTimeout(resolve,0))}
+    }
+    await encoder.flush();encoder.close();
+    if(!samples.length||!description)throw new Error('動画を符号化できませんでした。');
+    // Optional AAC track decoded from the source movie. A failure here keeps
+    // the video and simply leaves the MP4 silent.
+    let audio=null;
+    if(video.src){
+      try{
+        const raw=await (await fetch(video.src)).arrayBuffer();
+        const context=new OfflineAudioContext(2,1,48000);
+        const decoded=await context.decodeAudioData(raw);
+        const rate=decoded.sampleRate, channels=Math.min(2,decoded.numberOfChannels);
+        const s0=Math.max(0,Math.round(start*rate)), s1=Math.min(decoded.length,Math.round(end*rate));
+        const total=s1-s0;
+        if(total>0){
+          const track={samples:[],channels,description:null,sampleRate:rate,bitrate:192000};
+          const sound=new AudioEncoder({
+            output:(chunk,meta)=>{
+              if(meta?.decoderConfig?.description&&!track.description)track.description=new Uint8Array(meta.decoderConfig.description);
+              const data=new Uint8Array(chunk.byteLength);chunk.copyTo(data);
+              track.samples.push({data,timestamp:chunk.timestamp,duration:chunk.duration});
+            },
+            error:()=>{}
+          });
+          sound.configure({codec:'mp4a.40.2',sampleRate:rate,numberOfChannels:channels,bitrate:192000});
+          for(let offset=0;offset<total;offset+=1024){
+            const frames=Math.min(1024,total-offset);
+            const data=new Float32Array(channels*frames);
+            for(let c=0;c<channels;c++)data.set(decoded.getChannelData(c).subarray(s0+offset,s0+offset+frames),c*frames);
+            const block=new AudioData({format:'f32-planar',sampleRate:rate,numberOfFrames:frames,numberOfChannels:channels,
+              timestamp:Math.round(offset/rate*1e6),data});
+            sound.encode(block);block.close();
+            while(sound.encodeQueueSize>8)await new Promise(resolve=>setTimeout(resolve,1));
+          }
+          await sound.flush();sound.close();
+          if(track.description&&track.samples.length)audio=track;
+        }
+      }catch{audio=null}
+    }
+    const file=muxMp4({width:even.width,height:even.height,fps,video:{samples,description},audio});
+    const link=document.createElement('a');
+    link.href=URL.createObjectURL(file);
+    link.download=(snow?'Snow':'Rain')+'.mp4';link.click();
+    setTimeout(()=>URL.revokeObjectURL(link.href),60000);
+    trackingActive=wasTracking;
+    seek(from);
+    msg.textContent='MP4 書き出し完了'+(audio?'（音声あり）':'（音声なし）');
+  }catch(error){
+    trackingActive=wasTracking;
+    msg.textContent='MP4 書き出し失敗 '+error.message;
+  }finally{
+    trackingActive=wasTracking;
+    lock(false);refresh();
+  }
+}
+$('#saveMp4').onclick=exportMp4;
+if(typeof VideoEncoder!=='function')$('#saveMp4').hidden=true;
 $('#bolt').onchange=draw;
 for(const [name,index] of [['mixedWind',1],['mixedShutter',8],['mixedGround',7]]){
   const control=$('#'+name);
@@ -508,6 +699,7 @@ async function openLandscape(bridgeView,winter=false){
 $('#scene').onclick=()=>openLandscape(!useBridge);
 $('#winter').onclick=()=>openLandscape(true,true);
 function setLandscape(bridgeView){
+  invalidateLight();
   useBridge=bridgeView;
   if(useBridge){
     g.filter='saturate(29%) brightness(72%) contrast(115%)';

@@ -8,18 +8,32 @@ function terminalSpeed(mm){
 
 // The displacement and shutter trail use the same wind field. Larger drops
 // lag behind gusts. Integrating analytically makes seeking deterministic.
-function airPath(time,flow,phase,mm,wind,gust,coherence=0){
+// With withAccel the shared pair [displacement, second derivative] is
+// returned, so the streak bend reuses the same sine terms.
+const airDerivative=new Float64Array(2);
+function airPath(time,flow,phase,mm,wind,gust,coherence=0,withAccel=false){
   const response=1/(1+.24*mm);
   const t=time-.095*mm;
-  const wave=.52*Math.sin(t*1.42+flow)+.16*Math.sin(t*3.3+flow*1.7)
-    +.043*Math.sin(t*6.7+phase);
+  const s1=Math.sin(t*1.42+flow),s2=Math.sin(t*3.3+flow*1.7),s3=Math.sin(t*6.7+phase);
+  const wave=.52*s1+.16*s2+.043*s3;
   const local=(.62+Math.abs(wind))*wave+.28*Math.sin(phase)*time;
   // A broad front has almost the same phase across nearby depth layers.
   // Smaller eddies still vary, so adjacent drops never lock into one line.
-  const front=coherence*(.4+Math.abs(wind))*(
-    .71*Math.sin(.82*t+.055*flow)+.072*Math.sin(2.23*t+.12*flow));
-  return wind*time*(.71+.37*response)
+  let front=0,frontAccel=0;
+  if(coherence){
+    const f1=Math.sin(.82*t+.055*flow),f2=Math.sin(2.23*t+.12*flow);
+    const k=coherence*(.4+Math.abs(wind));
+    front=k*(.71*f1+.072*f2);
+    if(withAccel)frontAccel=k*(.71*(-.82*.82)*f1+.072*(-2.23*2.23)*f2);
+  }
+  const value=wind*time*(.71+.37*response)
     +gust*response*((1-.87*coherence)*local+front);
+  if(!withAccel)return value;
+  const localAccel=(.62+Math.abs(wind))*
+    (.52*(-1.42*1.42)*s1+.16*(-3.3*3.3)*s2+.043*(-6.7*6.7)*s3);
+  airDerivative[0]=value;
+  airDerivative[1]=gust*response*((1-.87*coherence)*localAccel+frontAccel);
+  return airDerivative;
 }
 
 function rainOptics(tile){
@@ -34,10 +48,14 @@ function rainOptics(tile){
   p.strokeStyle='#f7fcff';p.lineCap='round';p.lineWidth=5;
   p.beginPath();p.arc(24,24,13,3.8,4.95);p.stroke();
   p.fillStyle='white';p.beginPath();p.ellipse(29,34,6,3,-.4,0,7);p.fill();
-  const meter=tile(64,36).getContext('2d',{willReadFrequently:true});
+  // The meter stays on the GPU: the scene is drawn into it there, and only
+  // the tiny 64x36 result is read back for the light grid.
+  const meter=tile(64,36).getContext('2d');
   const lens=tile(64,64), q=lens.getContext('2d');
   q.filter='blur(3.4px)';q.drawImage(drop,2,2,60,60);
-  const plate=tile(640,360).getContext('2d',{willReadFrequently:true});
+  // Half-resolution sample plate: beads are blurred anyway, and the smaller
+  // readback is four times cheaper each frame.
+  const plate=tile(320,180).getContext('2d',{willReadFrequently:true});
   const bead=tile(48,48);
   const patch=bead.getContext('2d').createImageData(48,48);
   // Precompute a curved refraction map in local coordinates.
@@ -55,9 +73,22 @@ function rainOptics(tile){
   return {drop,lens,meter,plate,bead,patch,rays};
 }
 
-function sampleLight(ctx,optics){
+// A still landscape gives the same light every frame, so keep the last grid.
+// Video frames and landscape swaps miss the cache and are sampled again.
+let lightCache=null;
+function invalidateLight(){lightCache=null;}
+function sampleLight(ctx,optics,scene,fogAlpha=0){
+  const video=scene&&scene.tagName==='VIDEO';
+  if(lightCache && lightCache.scene===scene && lightCache.fog===fogAlpha
+    && (!video || lightCache.time===scene.currentTime))return lightCache.light;
   const m=optics.meter;
-  m.drawImage(ctx.canvas,0,0,64,36);
+  // Sample the background source directly. Reading the main canvas back
+  // would stall on the GPU and copy the whole frame every time.
+  m.globalAlpha=1;
+  m.drawImage(scene,0,0,64,36);
+  if(fogAlpha>0){
+    m.globalAlpha=fogAlpha;m.fillStyle='#c4d5e7';m.fillRect(0,0,64,36);
+  }
   const source=m.getImageData(0,0,64,36).data;
   const light=new Float32Array(64*36);
   // Spread local highlights over nearby rain, strongest against dark backgrounds.
@@ -72,7 +103,8 @@ function sampleLight(ctx,optics){
       }
     }
   }
-  return {source,light};
+  lightCache={scene,fog:fogAlpha,time:video?scene.currentTime:null,light:{source,light}};
+  return lightCache.light;
 }
 
 // Water on the front glass. Sample the current image before compositing
@@ -81,8 +113,8 @@ function wetLens(ctx,t,optics,cloud,strength,wind){
   if(strength<=0)return;
   const {width:w,height:h}=ctx.canvas;
   const {plate,bead,patch,rays}=optics;
-  plate.drawImage(ctx.canvas,0,0,640,360);
-  const pixels=plate.getImageData(0,0,640,360).data;
+  plate.drawImage(ctx.canvas,0,0,320,180);
+  const pixels=plate.getImageData(0,0,320,180).data;
   ctx.save();
   for(let i=0;i<strength*85;i++){
     const [a,b,c,d,e,f]=cloud[7300+i];
@@ -119,13 +151,13 @@ function wetLens(ctx,t,optics,cloud,strength,wind){
     ctx.scale(r,r*(1+.15*f+slip*c*.46));
     if(r>h*.005){
       // Inverted, curved sampling of nearby light through a convex bead.
-      const radius=24+33*c;
-      const cx=x/w*639,cy=y/h*359;
+      const radius=(24+33*c)*.5;
+      const cx=x/w*319,cy=y/h*179;
       const data=patch.data;
       for(const [index,u,v,spec,shade] of rays){
-        const px=Math.max(0,Math.min(639,Math.round(cx-u*radius)));
-        const py=Math.max(0,Math.min(359,Math.round(cy-v*radius)));
-        const k=4*(py*640+px);
+        const px=Math.max(0,Math.min(319,Math.round(cx-u*radius)));
+        const py=Math.max(0,Math.min(179,Math.round(cy-v*radius)));
+        const k=4*(py*320+px);
         for(let j=0;j<3;j++)data[index+j]=pixels[k+j]*shade+spec;
       }
       bead.getContext('2d').putImageData(patch,0,0);

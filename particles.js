@@ -9,7 +9,10 @@ function advanceParticle(p,dt,time,fall,wind,gust,shared,phase,depth,snow){
   const local=.7*p.x+.31*depth+.23*p.y;
   const wave=(1-shared)*(.68*Math.sin(time*2+local)+.24*Math.sin(time*4+phase))
     +shared*.87*Math.sin(.93*time+depth*.06);
-  const flutter=snow?.26*Math.sin(3*time+phase):0;
+  // Snow swings widely; rain picks up a smaller, faster crosswind ripple
+  // with its own phase so neighbouring drops do not move in unison.
+  const flutter=snow?.26*Math.sin(3*time+phase)+.085*Math.sin(5.3*time+phase*1.7)
+    :.085*Math.sin(4.1*time+phase*2.3)+.03*Math.sin(7.3*time+phase);
   const airX=wind+gust*(.55+Math.abs(wind))*wave+flutter;
   const airY=9.81*tau+fall*.035*Math.min(1,gust)*Math.sin(time*2.4+local+phase);
   const airZ=(snow?.12:.055)*Math.min(1,gust)*Math.sin(1.7*time+phase)-p.z;
