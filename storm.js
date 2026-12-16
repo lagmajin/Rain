@@ -1,0 +1,115 @@
+'use strict';
+
+// Local, seeded noise. Horizontal wrapping allows a seamless pan. Do not
+// consume the editor's random stream; the first seek may be any frame.
+function cloudNoise(x,y,count,seed){
+  const hash=(i,j)=>{
+    let z=Math.imul(((i%count)+count)%count,1597334677)^Math.imul(j,3812015801)^seed;
+    z=Math.imul(z^(z>>>16),2246822507);
+    return ((z^(z>>>13))>>>0)/4294967296;
+  };
+  const i=Math.floor(x),j=Math.floor(y);
+  let a=x-i,b=y-j;
+  a=a*a*(3-2*a);b=b*b*(3-2*b);
+  return (1-b)*((1-a)*hash(i,j)+a*hash(i+1,j))+b*((1-a)*hash(i,j+1)+a*hash(i+1,j+1));
+}
+function cloudField(u,v,seed){
+  const warp=cloudNoise(u*4,v*3,4,seed+198)-.5;
+  let sum=0,weight=.5;
+  for(let n=4;n<=256;n*=2){
+    sum+=weight*cloudNoise((u+warp*.068)*n,(v+warp*.19)*n*.42,n,seed+n);
+    weight*=.56;
+  }
+  return sum;
+}
+function makeCloudBank(seed){
+  const tile=document.createElement('canvas');
+  const w=tile.width=768,h=tile.height=288;
+  const ctx=tile.getContext('2d'),img=ctx.createImageData(w,h);
+  const field=new Float32Array(w*h);
+  for(let y=0;y<h;y++)for(let x=0;x<w;x++)field[y*w+x]=cloudField(x/w,y/h,seed);
+  for(let y=0;y<h;y++)for(let x=0;x<w;x++){
+    const index=y*w+x,n=field[index],v=y/h;
+    const optical=Math.min(1,Math.max(0,(n+.32-v)*4.5));
+    const sample=field[Math.min(h-1,y+6)*w+(x+4)%w];
+    const shade=Math.max(14,Math.min(150,71+45*v-67*n+155*(n-sample)));
+    img.data[index*4]=shade*.83;
+    img.data[index*4+1]=shade;
+    img.data[index*4+2]=shade*1.13+11;
+    img.data[index*4+3]=255*optical*optical*(3-2*optical)*Math.min(1,(1-v)*10);
+  }
+  ctx.putImageData(img,0,0);
+  return tile;
+}
+function stormEvent(t,center){
+  const event=Math.floor(t/5);
+  const age=t-5*event-1.65-.65*Math.sin(event*4.72);
+  const fraction=Math.min(.94,Math.max(.06,center+.14*Math.sin(event*15)));
+  const light=age<0||age>1.4?0:Math.exp(-age*4);
+  return {event,age,fraction,light};
+}
+let banks;
+function stormSky(ctx,w,t,gain,center,wind,bolt){
+  banks??=[makeCloudBank(9312),makeCloudBank(6004)];
+  for(let i=0;i<2;i++){
+    const width=1120+i*305,height=425-i*96;
+    const offset=wrap(center-.5+t*(wind*.00024-.002)*(1+i*.55))*width;
+    ctx.globalAlpha=gain*(i?.83:.95);
+    for(let x=offset-width;x<w;x+=width)
+      ctx.drawImage(banks[i],x,-34+9*Math.sin(t*.49+i),width+.5,height);
+  }
+  const {light,fraction,age}=stormEvent(t,center);
+  const precursor=age<0&&age>-.48?Math.sin((age+.48)*3.272):0;
+  const glow=bolt?Math.max(light,.22*precursor):.24*Math.pow(.5+.5*Math.cos(t*1.48),4);
+  if(!glow)return;
+  ctx.globalCompositeOperation='screen';
+  const x=fraction*w;
+  const g=ctx.createRadialGradient(x,92,0,x,92,330);
+  g.addColorStop(0,'#eae9ff');g.addColorStop(.46,'#8c92cf99');g.addColorStop(1,'#4c527900');
+  ctx.globalAlpha=glow*gain;ctx.fillStyle=g;ctx.fillRect(0,0,w,330);
+}
+
+// Wrap the cloud noise around a logarithmic spiral. Cache two optically
+// distinct strata so the eyewall rotates faster than the outer rain bands.
+function spiralBank(inner){
+  const tile=document.createElement('canvas');
+  const n=tile.width=tile.height=inner?512:1024;
+  const pen=tile.getContext('2d'),image=pen.createImageData(n,n);
+  for(let y=0;y<n;y++)for(let x=0;x<n;x++){
+    const u=(x+.5)*2/n-1,v=(y+.5)*2/n-1;
+    const r=Math.hypot(u,v);
+    if(r>1||r<.046)continue;
+    const theta=Math.atan2(v,u)/(Math.PI*2);
+    const twist=theta+Math.log(r)*.42;
+    const detail=cloudField(twist,r*2.2,inner?44:716);
+    const filament=.5+.5*Math.cos((3*twist+detail*.37)*2*Math.PI);
+    const wall=inner?Math.exp(-((r-.24)**2)/.012):0;
+    const optical=Math.max(0,Math.min(1,(detail-.42)*2.05+filament*.56+wall*.46));
+    const fade=Math.min(1,(1-r)*3.4,Math.max(0,(r-(inner?.124:.065))*21));
+    const value=110+116*optical+12*wall;
+    const k=(y*n+x)*4;
+    image.data[k]=value*.91;image.data[k+1]=value*.97;image.data[k+2]=value+8;
+    image.data[k+3]=255*fade*optical;
+  }
+  pen.putImageData(image,0,0);
+  return tile;
+}
+let spiral;
+function cycloneLayer(p,t,x,gain,wind){
+  spiral??=[spiralBank(false),spiralBank(true)];
+  p.translate(x,322);p.scale(1,.68);
+  for(let i=0;i<2;i++){
+    const r=i?338:732;
+    p.save();
+    p.rotate(t*wind*.0035*(i?2.4:1));
+    p.globalAlpha=gain*(i?.95:.84);
+    p.drawImage(spiral[i],-r,-r,2*r,2*r);
+    p.restore();
+  }
+}
+
+// Integral of a nonnegative gust multiplier. The same current transports
+// airborne sand and near-ground grains, without accumulating frame error.
+function sandTravel(t,wind,phase){
+  return wind*.008*(t-.23*Math.cos(1.2*t+phase)-.035*Math.cos(3.7*t+phase));
+}

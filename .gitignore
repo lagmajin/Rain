@@ -1,0 +1,17 @@
+__pycache__/
+*.pyc
+
+# Local preview renders not used by the editor
+/samples/compare-groups.mp4
+/samples/compare-rain.mp4
+/samples/compare-snow.mp4
+/samples/eye-camera.mp4
+/samples/fast.mp4
+/samples/final-rain.mp4
+/samples/final-snow.mp4
+/samples/gust-trial.mp4
+/samples/lens-squall.mp4
+/samples/rain.mp4
+/samples/squall.mp4
+/samples/steady.mp4
+/samples/wet-squall.mp4

@@ -1,0 +1,200 @@
+<!doctype html>
+<html lang="ja">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Rain Studio</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#101215;color:#e2e6eb;font:14px system-ui;--a:#99e8d6}header,footer,.row{display:flex;align-items:center;gap:14px}header{padding:16px 3%;border-bottom:1px solid #31353b}strong{font-size:21px;letter-spacing:2px}i{color:var(--a);font-size:24px}small,output,time{font:12px monospace;color:#aeb9c6}button,.file{cursor:pointer;border:1px solid #383f46;background:#22272e;color:inherit;font:inherit;border-radius:7px;padding:9px 16px}button:hover,.file:hover{border-color:var(--a)}.active,#save{background:var(--a);color:#102824;font-weight:bold}main{display:grid;grid-template-columns:minmax(0,1fr) 300px;max-width:1800px;margin:auto}section,aside{padding:26px}aside{background:#191c21;border-left:1px solid #31353b;min-height:90vh}canvas{display:block;width:100%;height:min(56vh,49vw);object-fit:contain;background:#080a0c;margin:16px 0}input{accent-color:var(--a);width:100%;margin:10px 0;cursor:pointer}output,#save,#info,#reset{margin-left:auto}h3{margin:26px 0 16px;font-size:14px}aside label{display:block;margin:18px 0}.row button{flex:1}#seek{height:24px}footer{margin-top:18px}#name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}#reset{font-size:12px}#msg{color:var(--a);margin-top:14px}button:disabled{opacity:.5}@media(max-width:850px){main{display:block}aside{min-height:auto}header,footer{flex-wrap:wrap}section{padding:14px}header small{display:none}}
+/* Keep footage visible while the inspector scrolls. */
+#scene,#winter,#cabin,#swing,#crossing{flex:0 0 auto}
+aside .row{gap:8px}
+aside button{padding:9px 10px}
+aside h3{margin:19px 0 10px}
+aside label{margin:14px 0}
+aside input[type=range]{margin:8px 0}
+input:focus-visible,button:focus-visible,summary:focus-visible{outline:2px solid var(--a);outline-offset:3px}
+@media(min-width:851px){
+  main{grid-template-columns:minmax(0,1fr) clamp(320px,25vw,390px);align-items:start}
+  aside{position:sticky;top:0;max-height:100dvh;overflow:auto;scrollbar-color:#556170 #191c21}
+  section{position:sticky;top:0;max-height:100dvh;overflow:auto}
+  canvas{height:min(49vw,calc(100dvh - 380px));min-height:225px}
+  footer{flex-wrap:wrap;gap:8px}
+}
+@media(max-width:850px){
+  section{display:contents}
+  main{padding:14px}
+  aside{margin:14px -14px -14px;padding:20px}
+  canvas{position:sticky;top:0;z-index:2;height:min(38dvh,53vw)}
+  #scene,#compare,#play{padding:8px}
+  .row{gap:8px;flex-wrap:wrap}
+  #name{max-width:100%}
+}
+#maskList{width:100%;background:#22272e;color:inherit;padding:9px;border:1px solid #47505b;border-radius:7px;margin-bottom:10px}
+#motionPanel .row{margin-top:10px;flex-wrap:wrap}
+#motionInfo{display:block;color:var(--a);margin:10px 0;line-height:1.6}
+#maskPanel button{font-size:13px}
+#maskApply{margin-top:10px}
+#keyRail{height:7px;margin:10px 8px -11px;position:relative;pointer-events:none}
+#keyRail span{position:absolute;top:-4px;height:5px;min-width:1px;background:#b38aff}
+#keyRail span.hidden{background:#47c6ff;top:-10px}
+#keyRail b{position:absolute;width:6px;height:8px;transform:translateX(-50%);background:#ff5252}
+#keyRail i{position:absolute;width:5px;height:5px;transform:translate(-50%) rotate(45deg);background:#ffc865}
+#motionPanel small{line-height:1.55}
+#maskPanel summary{color:#b9e6df}
+#maskPanel[open]{padding-bottom:14px;border-bottom:1px solid #3b404a}
+#maskPanel #maskStart,#maskPanel #maskUndo{min-height:42px}
+#maskPanel #track{background:#25584e;color:#cff5e9}
+#maskPanel #abortTrack{color:#ffccb4}
+#maskPanel button:disabled{pointer-events:none}
+#maskPanel [hidden]{display:none}
+</style>
+<header><i>///</i><strong>RAIN</strong><small>WEATHER STUDIO</small><button id="save">↓ 書き出し</button><label class="file">＋ 動画を開く<input hidden type="file" id="file" accept="video/*"></label></header>
+<main><section>
+<div class="row" style="flex-wrap:wrap"><span id="name">サンプル風景　／　霧の山脈</span><button id="scene">橋の写真で試す</button><button id="cabin">動くゴンドラ</button><button id="swing">揺れるゴンドラ</button><button id="crossing">すれ違い</button><button id="winter">雪の橋</button><small id="info"></small></div>
+<canvas width="1280" height="720"></canvas>
+<div class="row"><button id="play" style="flex:none">▶ 再生</button><time></time><output id="duration"></output><button id="compare" style="flex:none">原画を見る</button></div>
+<div id="keyRail" aria-hidden="true"></div>
+<input aria-label="再生位置" id="seek" type="range" min="0" max="10" step=".001" value="0">
+<footer><button id="start">開始点を設定</button><button id="end">終了点を設定</button><small id="range"></small><button id="all">全区間</button></footer>
+<div class="row" style="margin-top:18px">
+<button id="saveProfile" style="flex:none">設定を保存</button>
+<label class="file">設定を読み込む<input hidden type="file" id="loadProfile" accept=".json,application/json"></label>
+</div>
+<div role="status" id="msg"></div>
+<details style="margin-top:24px">
+<summary style="cursor:pointer">作例を見る　／　音声なし</summary>
+<p>雷雨には短い閃光が含まれます。</p>
+<div class="row" style="flex-wrap:wrap">
+<button data-clip="steady">縦に降る雨</button><button data-clip="squall">横風と雨</button><button data-clip="glass">ガラス越し</button>
+</div><div class="row" style="flex-wrap:wrap;margin-top:8px">
+<button data-clip="eye">肉眼風</button><button data-clip="wind">風雨とレンズ</button><button data-clip="slow-fast">雨粒 ⅛速</button>
+</div><div class="row" style="flex-wrap:wrap;margin-top:8px">
+<button data-clip="rain">均一な雨</button><button data-clip="groups">雨の塊</button><button data-clip="snow">雪</button><button data-clip="storm">雷雨</button>
+</div>
+<video id="example" controls playsinline hidden style="width:100%;margin-top:12px"></video>
+<p><small>背景　Bridge2 / Emil Persson (Humus), via three.js · <a style="color:var(--a)" href="https://creativecommons.org/licenses/by/3.0/">CC BY 3.0</a> · <a style="color:var(--a)" href="https://github.com/mrdoob/three.js/blob/dev/examples/textures/cube/Bridge2/negz.jpg">原画像</a>をトリミング・色調補正し気象効果を合成</small></p>
+</details>
+</section><aside>
+<div class="row">気象エフェクト<button style="flex:none" id="reset">初期化</button></div>
+<details style="margin-top:16px" id="maskPanel">
+<summary style="cursor:pointer">前景マスク・追従</summary>
+<p><small>手前の物体を囲むと、その奥の雨や雪が隠れます。0 m で粒をすべて隠します。</small></p>
+<label><input type="checkbox" checked id="maskEnabled" style="width:auto"> 前景を有効にする</label>
+<select id="maskList" aria-label="編集する輪郭" hidden></select>
+<div class="row"><button id="maskStart">輪郭を追加</button><button id="maskUndo">最後を削除</button></div>
+<label>カメラからの距離 <output id="maskDepth"></output>
+<input type="range" id="maskDistance" min="0" max="18" step=".1" value="2"></label>
+<small id="maskStatus"></small>
+<button id="maskApply" hidden>輪郭を確定</button>
+<div id="motionPanel" hidden>
+<label>輪郭のぼかし <output id="featherValue">0 px</output>
+<input type="range" id="feather" min="0" max="16" step=".5" value="0"></label>
+<small>1080p換算。手前の雨や雪は残し、奥の粒が隠れる境界をぼかします。</small>
+  <label>上面の飛沫・積雪 <output id="contactValue">0%</output>
+<input type="range" min="0" max="100" value="0" id="contact"></label>
+<small>屋根や手すり向け。粒子モードでは上面に当たった雨は飛び散り、雪は表面に残ります。</small>
+<label id="runoffRow">屋根の端の雨だれ <output id="runoffValue">0%</output>
+<input type="range" min="0" max="100" value="0" id="runoff"></label>
+<h3>動きの追従</h3>
+  <label><input id="guide" type="checkbox" style="width:auto"> 輪郭を表示</label>
+  <label><input id="excludeNear" type="checkbox" checked style="width:auto"> 手前の輪郭を追従から除外</label>
+  <small>距離が近い輪郭を先に設定します。完全に隠れる場合は両端を指定して双方向追従を使います。</small>
+  <label><input id="rotateTrack" type="checkbox" style="width:auto"> 回転も追従する</label>
+  <label><input id="wideSearch" type="checkbox" style="width:auto"> 広く探す（速い動き向け）</label>
+  <div class="row"><button id="track">ここから自動追従</button><button id="abortTrack" hidden>中止</button></div>
+  <button id="gapNext" hidden>次の補間区間へ（紫）</button>
+  <button id="reviewNext" hidden></button>
+  <div class="row"><button id="goFrom">開始点へ</button><button id="goTo">終了点へ</button></div>
+  <button id="bothWays" style="width:100%;margin-top:8px">開始点と終了点から双方向追従</button>
+  <div class="row"><button id="hideSpan">区間を非表示</button><button id="restoreSpan">区間を表示</button></div>
+  <small>開始点から終了点まで、選択中の輪郭と飛沫・積雪を隠します。水色が非表示区間です。</small>
+  <small id="motionInfo" role="status"></small>
+  <div class="row"><button id="moveKey">中心を指定</button><button id="addKey">位置を記録</button></div>
+  <div class="row" id="nudge">
+    <button data-x="-1" aria-label="左に1画素">←</button>
+    <button data-y="-1" aria-label="上に1画素">↑</button>
+    <button data-y="1" aria-label="下に1画素">↓</button>
+    <button data-x="1" aria-label="右に1画素">→</button>
+  </div>
+  <small>1画素ずつ補正 ・ Shift で10画素</small>
+  <label>回転角 <output id="angleLabel">0.0°</output><input id="keyAngle" type="range" min="-180" max="180" step="0.1" value="0"></label>
+  <label>倍率 <output id="scaleLabel">100%</output><input id="keyScale" type="range" min="20" max="500" value="100"></label>
+  <div class="row"><button id="prevKey">前へ</button><button id="delKey">この点を削除</button><button id="nextKey">次へ</button></div>
+  <p><small id="keyStatus"></small></p>
+  <div class="row"><button id="undoMotion">元に戻す</button><button id="clearMotion">動きを消す</button></div>
+  <p><small>自動追従は再生位置から終了点までの動きを置き換えます。双方向追従は開始点と終了点に位置を記録してから使います。区間内の動きは置き換わります。</small></p>
+</div>
+</details>
+<h3>降水</h3><div class="row"><button id="rain">雨</button><button id="heavy">豪雨</button><button id="snow">雪</button><button id="whiteout">吹雪</button></div>
+<label><input type="checkbox" style="width:auto" id="dry"> 基本の雨・雪を非表示</label>
+<h3>追加の気象現象</h3>
+<select id="phenomenon" aria-label="追加の気象現象" style="width:100%;padding:9px;background:#252b33;color:inherit;border:1px solid #46515a;border-radius:6px">
+<option value="">なし</option><option value="hail">雹</option><option value="sleet">みぞれ</option>
+<option value="clouds">雷雲</option><option value="dust">砂嵐</option><option value="cyclone">台風</option>
+<option value="ice">つらら</option><option value="frost">霜</option><option value="slide">雪崩</option><option value="arc">虹</option></select>
+<div id="fxPanel" hidden>
+<label>効果の強さ <output id="fxValue"></output><input id="fxGain" type="range" min="0" max="100" value="75"></label>
+<label><span id="fxPosition">中心位置・左右</span> <output id="fxPlace"></output><input id="fxX" type="range" min="0" max="100" value="50"></label>
+<div id="iceSettings" hidden><label><input type="checkbox" style="width:auto" id="attachedIce"> 前景の下端に付ける</label><small>前景を有効にして輪郭を指定してください。複数の輪郭に対応します。</small></div>
+<div id="slideSettings" hidden>
+<label>斜面の傾き <output id="slopeOut"></output><input id="slope" type="range" min="24" max="58" value="39"></label>
+<label>雪崩の開始位置・上下 <output id="releaseOut"></output><input id="releaseHeight" type="range" min="0" max="90" value="29"></label>
+</div>
+<div id="sunSettings" hidden><label>太陽高度 <output id="sunOut"></output><input id="sunHeight" type="range" min="0" max="42" value="12"></label></div>
+<div id="hailSettings" hidden><label>氷粒の反発係数 <output id="bounceOut"></output><input id="bounce" type="range" min="0" max="55" value="24"></label></div>
+<div id="sleetSettings" hidden><label>湿球温度の目安 <output id="tempOut"></output><input id="temperature" type="range" min="-2" max="3" step=".1" value=".4"></label></div>
+<div id="mixedSettings" hidden><label>風速（基本の降水と共通）<output id="mixedWindOut"></output><input id="mixedWind" type="range" min="-100" max="100"></label></div>
+<div id="mixedOptics" hidden><label>露光時間 <output id="mixedShutterOut"></output><input id="mixedShutter" type="range" min=".1" max="40" step=".1"></label></div>
+<div id="layerGround" hidden><label>地平線 <output id="mixedGroundOut"></output><input id="mixedGround" type="range" min="10" max="100"></label></div>
+<small id="fxNote"></small></div>
+<label><input type="checkbox" style="width:auto" id="bolt"> 落雷・稲光（点滅あり）</label>
+<div id="baseWeather">
+<label><span class="row">リアル度<output id="level">100%</output></span>
+<input id="realism" type="range" min="0" max="100" value="100">
+<small style="display:flex;justify-content:space-between"><span>2D アニメ</span><span>実写風</span></small></label>
+<label><input type="checkbox" style="width:auto" id="physics"> 粒子シミュレーション</label>
+<small>実写風の雨と雪に重力・空気抵抗・風の影響を適用します。</small>
+<div id="rainView">
+<h3>実写を参考にした雨</h3>
+<div class="row"><button id="steady">縦に降る雨</button><button id="squall">横風と雨</button></div>
+<button id="front" style="width:100%;margin-top:10px">吹き抜ける風</button>
+<label>風のまとまり <output id="coherenceValue">0%</output>
+<input type="range" min="0" max="100" value="0" id="coherence">
+<small style="display:flex;justify-content:space-between"><span>局所的な風</span><span>広い範囲で連動</span></small></label>
+<h3>雨の見え方</h3>
+<div class="row"><button id="eye">肉眼風</button><button id="camera" class="active">カメラ</button></div>
+<p><small id="viewHint"></small></p>
+<div class="row" id="lensPresets"><button id="freeze">粒を止める</button><button id="trail">雨筋を写す</button></div>
+</div>
+<h3 id="snowLens" hidden>雪の露光とピント</h3>
+<div id="opticalControls"></div>
+<label id="variationRow"><span class="row">雨脚のばらつき<output id="variationValue">55%</output></span>
+<input id="variation" type="range" min="0" max="100" value="55">
+<small style="display:flex;justify-content:space-between"><span>均一</span><span>まとまって降る</span></small></label>
+<div id="controls"></div>
+<div id="surfaceControls">
+<h3>路面</h3>
+<label id="snowGround" hidden>路面の積雪 <output id="coverValue">0%</output><input type="range" id="cover" min="0" max="100" value="0"></label>
+<label id="wetGround">濡れと反射 <output id="wetValue">0%</output><input id="wet" type="range" min="0" max="100" value="0"></label>
+<label>手前の道幅 <output id="widthValue">全面</output><input id="roadWidth" type="range" min="10" max="200" value="200"></label>
+<small id="groundHint">地平線を100%未満にすると路面が有効になります。</small>
+</div>
+</div>
+<small>WebM · 30 fps 目標<br>原寸 ／ リアルタイム収録</small>
+</aside></main>
+<script src="surface.js"></script>
+<script src="rain.js"></script>
+<script src="particles.js"></script>
+<script src="atmosphere.js"></script>
+<script src="contact.js"></script>
+<script src="collisions.js"></script>
+<script src="tracking.js"></script>
+<script src="foreground.js"></script>
+<script src="mixed.js"></script>
+<script src="storm.js"></script>
+<script src="rainbow.js"></script>
+<script src="winter.js"></script>
+<script src="weather.js"></script>
+<script src="studio.js"></script>
+<script src="profiles.js"></script>
+</html>

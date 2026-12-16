@@ -1,0 +1,124 @@
+'use strict';
+
+// Project a rectangular road onto a level camera. Width is the apparent width
+// at the bottom of the frame. At 200% the whole lower image is a ground plane.
+function onRoad(x,y,w,h,horizon,width){
+  if(y<horizon||horizon>=h)return false;
+  if(width===200)return true;
+  return Math.abs(x-w*.5)<w*width*.005*(y-horizon)/(h-horizon);
+}
+
+function makeRoad(){
+  const canvas=document.createElement('canvas');
+  canvas.width=512;
+  canvas.height=288;
+  const ctx=canvas.getContext('2d',{willReadFrequently:true});
+  const noise=new Float32Array(256*256);
+  let seed=274;
+  for(let i=0;i<noise.length;i++){
+    seed=seed*16807%2147483647;
+    noise[i]=seed/2147483647;
+  }
+  function field(x,y){
+    const i=Math.floor(x),j=Math.floor(y);
+    const u=x-i,v=y-j;
+    const a=i&255,b=(i+1)&255,c=(j&255)*256,d=((j+1)&255)*256;
+    return (1-v)*(noise[c+a]*(1-u)+noise[c+b]*u)+v*(noise[d+a]*(1-u)+noise[d+b]*u);
+  }
+  let cachedKey;
+  const mask=new Float32Array(canvas.width*canvas.height);
+  function prepare(line,width){
+    const key=line+':'+width;
+    if(key===cachedKey)return;
+    cachedKey=key;
+    const {width:w,height:h}=canvas;
+    mask.fill(0);
+    for(let j=Math.ceil(line)+1;j<h;j++){
+      const depth=h/(j-line);
+      for(let i=0;i<w;i++){
+        if(!onRoad(i,j,w,h,line,width))continue;
+        const u=(i-w*.5)*depth*.018, v=depth*6;
+        const n=field(u,v)*.54+field(2.6*u,2.6*v)*.26+
+          field(u*8,v*8)*.13+field(u*21,v*21)*.07;
+        mask[j*w+i]=Math.min(1,(j-line)/14)*(.27+.64*Math.min(1,Math.max(0,(n-.39)*3)));
+      }
+    }
+  }
+  return function surface(target,t,horizon,width,strength,snow=false){
+    if(horizon>=1||strength<=0)return;
+    const {width:w,height:h}=canvas;
+    const line=horizon*h;
+    prepare(line,width);
+    ctx.drawImage(target.canvas,0,0,w,h);
+    const src=ctx.getImageData(0,0,w,h), data=src.data;
+    const out=ctx.createImageData(w,h), dst=out.data;
+    for(let y=Math.ceil(line)+1;y<h;y++){
+      const distance=(y-line)/h;
+      const ripple=Math.sin(t*6+y*.85)*.45;
+      // The source above the horizon is finite. Compress distant highlights
+      // and fade the reflection toward the nearest part of the road.
+      const sky=line*Math.exp(-(y-line)/line);
+      for(let x=0;x<w;x++){
+        const i=y*w+x;
+        if(mask[i]===0)continue;
+        const rough=noise[i&65535]-.5;
+        if(snow){
+          // Patchy cover builds from low spots first. Retain variations
+          // from the original light, including shadows across the road.
+          const shade=(data[i*4]+2*data[i*4+1]+data[i*4+2])*.25;
+          const relative=Math.abs(2*x-w)/(w*width*.01*(y-line)/(h-line));
+          const edge=width===200?1:Math.min(1,Math.max(0,(1-relative)*11+rough*.45));
+          const luma=104+Math.min(98,shade*1.24)+rough*14+mask[i]*15;
+          const amount=Math.min(1,Math.max(0,3.25*strength+mask[i]*1.25-1.77+rough*.25));
+          dst[i*4]=luma-13;
+          dst[i*4+1]=luma;
+          dst[i*4+2]=luma+12;
+          dst[i*4+3]=255*amount*edge*Math.min(1,(y-line)/14)*(.58+.39*mask[i]);
+          continue;
+        }
+        const v=Math.max(0,Math.min(h-1,Math.round(sky+rough*14+ripple)));
+        const u=Math.max(0,Math.min(w-1,Math.round(x+rough*5+ripple)));
+        const k=4*(v*w+u);
+        const fresnel=(.57-.48*distance)*mask[i];
+        for(let c=0;c<3;c++){
+          dst[4*i+c]=data[4*i+c]*.68*(1-fresnel)+data[k+c]*fresnel;
+        }
+        dst[4*i+3]=255*Math.min(1,(y-line)/10);
+      }
+    }
+    ctx.putImageData(out,0,0);
+    target.save();
+    target.globalAlpha=snow?Math.min(1,strength*1.9):strength;
+    target.drawImage(canvas,0,0,target.canvas.width,target.canvas.height);
+    target.restore();
+  };
+}
+
+function impactSpray(ctx,x,y,pixels,elapsed,mm,wind,opacity,wet,seed){
+  const energy=Math.min(1,mm/3.6);
+  const age=elapsed/.15;
+  const r=pixels*(.028+.085*energy)*age;
+  const size=ctx.canvas.height/720;
+  if(wet && seed>.58){
+    ctx.globalAlpha=opacity*wet*(1-age)**2*.52;
+    ctx.lineWidth=size*.85;
+    ctx.beginPath();
+    ctx.ellipse(x,y,r,r*Math.min(.72,pixels*.0017),0,0,Math.PI*2);
+    ctx.stroke();
+  }
+  ctx.globalAlpha=opacity*energy*(1-age)*.66;
+  ctx.lineWidth=size*.9;
+  ctx.beginPath();
+  const count=2+Math.floor(energy*4);
+  for(let j=0;j<count;j++){
+    const phase=seed*47+j*2.4;
+    const rise=.36+.6*energy+.22*Math.sin(phase*3);
+    const h=elapsed*(rise-4.905*elapsed);
+    if(h<0)continue;
+    const dx=x+r*Math.cos(phase)+pixels*wind*elapsed*.09;
+    const dy=y-pixels*h+r*.12*Math.sin(phase);
+    ctx.moveTo(dx,dy);
+    ctx.lineTo(dx-size*.52*Math.cos(phase),dy+size*(rise-9.81*elapsed)*1.7);
+  }
+  ctx.stroke();
+}
