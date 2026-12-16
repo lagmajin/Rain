@@ -68,10 +68,55 @@ function rainGroups(time,rate,density,variation,cloud){
   }
   return groups;
 }
+// Geometry of the undisturbed drop field depends only on the cloud, the
+// canvas height and the size and speed sliders. Keep it between frames.
+let baseCache=null, baseCacheKey='';
+function baseDropCache(cloud,snow,size,speed,h){
+  const key=(snow?'s':'r')+':'+size+':'+speed+':'+h;
+  if(baseCache && baseCache.cloud===cloud && baseCache.key===key)return baseCache;
+  const n=cloud.length, unit=h/720, focal=h*1.16;
+  const make=()=>new Float64Array(n);
+  const depth=make(),pixels=make(),mm=make(),terminal=make(),overscan=make(),period=make(),
+    flow=make(),phase=make(),response=make(),tshift=make(),sinPhase=make(),
+    expDepth=make(),a=make(),b=make(),d=make(),e=make();
+  for(let i=0;i<n;i++){
+    const row=cloud[i],ai=row[0],bi=row[1],c=row[2],di=row[3],ei=row[4],f=row[5];
+    a[i]=ai;b[i]=bi;d[i]=di;e[i]=ei;
+    const dep=.72+17*c**1.55;
+    depth[i]=dep;
+    const px=focal/dep;
+    pixels[i]=px;
+    const sizeMm=Math.min(5.5,(.35+3.7*di**2.4)*size*.01);
+    mm[i]=sizeMm;
+    const term=(snow?.44+.95*di:terminalSpeed(sizeMm))*speed*.01;
+    terminal[i]=term;
+    const over=snow?0:Math.max(0,term*px*.04-80*unit);
+    overscan[i]=over;
+    period[i]=(h+unit*360+over)/(px*term);
+    const ph=6.283*f;
+    phase[i]=ph;
+    flow[i]=snow?dep*.12:dep*.32+ai*1.4;
+    response[i]=1/(1+.24*sizeMm);
+    tshift[i]=.095*sizeMm;
+    sinPhase[i]=Math.sin(ph);
+    expDepth[i]=Math.exp(-dep*.035);
+  }
+  baseCache={cloud,key,depth,pixels,mm,terminal,overscan,period,flow,phase,response,tshift,sinPhase,expDepth,a,b,d,e};
+  return baseCache;
+}
 // Thin far streaks are batched into a few stroked paths. A 1-pixel tile and
 // a round-capped line look the same, and one stroke replaces thousands of
 // scaled drawImage calls and transforms.
 const streakBuckets=new Map();
+const widePasses=[[2.1,.20],[1.15,.28],[.5,.32]];
+function addStreak(color,alpha,wide,width,widthIndex,tailX,tailY,midX,midY,u,v){
+  if(alpha<.02)return;
+  const level=Math.max(1,Math.min(16,Math.round(alpha*16)));
+  const key=color*2000+wide*1000+level*32+widthIndex;
+  let bucket=streakBuckets.get(key);
+  if(!bucket)streakBuckets.set(key,bucket={color,wide,alpha:level/16,width,pts:[]});
+  bucket.pts.push(tailX,tailY,midX,midY,u,v);
+}
 function atmosphere(ctx,t,snow,settings,blend,optics,cloud,variation=0,eyeMode=false,roadWidth=200,wet=0,coherence=0,near=0,far=Infinity,light=null,physics=false,flash=0){
   streakBuckets.clear();
   const [density,wind,speed,size,opacity,blur,,ground,shutter,turbulence,,focusDistance]=settings;
@@ -91,30 +136,56 @@ function atmosphere(ctx,t,snow,settings,blend,optics,cloud,variation=0,eyeMode=f
     group.count=Math.round(group.count/(1+.6*shear));
   }
   const batches=[{count,key:0},...groups];
+  const absWind=.62+Math.abs(windSpeed);
+  const frontScale=1-.87*coherence;
+  const frontK=coherence*(.4+Math.abs(windSpeed));
+  const base=baseDropCache(cloud,snow,size,speed,h);
+  let pending=false,pA=0,pB=0,pC=0,pD=0,pE=0,pF=0;
+  const flushTransform=()=>{if(pending){ctx.setTransform(pA,pB,pC,pD,pE,pF);pending=false;}};
   for(const group of batches){
     const burst=group!==batches[0];
     const amount=opacity*.01*(burst?1:blend);
     for(let jDrop=0;jDrop<group.count;jDrop++){
       const i=(group.key+jDrop)%cloud.length;
-      const [a,b,c,d,e,f]=cloud[i];
-      // Camera height 1.65 m. Air volume extends beyond both frame edges.
-      const depth=burst?group.depth+(.5-c)*group.spread:.72+17*c**1.55;
-      if(depth<=near||depth>far)continue;
-      const pixels=focal/depth;
-      const mm=Math.min(5.5,(burst?1.55+1.9*d:.35+3.7*d**2.4)*size*.01);
-      const terminal=(snow?.44+.95*d:terminalSpeed(mm))*speed*.01;
-      // Keep the entire exposed trail alive when its leading edge has
-      // left the frame. Use the maximum shutter to avoid retiming drops
-      // as the camera settings change.
-      const overscan=snow?0:Math.max(0,terminal*pixels*.04-80*unit);
-      const period=(h+unit*360+overscan)/(pixels*terminal);
-      const cycle=b+t/period, age=burst?group.age:wrap(cycle)*period;
-      const turn=Math.floor(cycle);
-      const phase=6.283*f, flow=snow?depth*.12:depth*.32+(burst?group.center:a)*1.4;
-      const tilt=(1.3+e*2)*t+phase;
+      let a,b,d,e,f,depth,pixels,mm,terminal,overscan,period,age,turn,phase,flow,tilt=0,lightExp=0;
+      let tsh=0,sinC=0,gResp=0,wT=0;
+      if(burst){
+        const row=cloud[i];a=row[0];b=row[1];const c=row[2];d=row[3];e=row[4];f=row[5];
+        // Camera height 1.65 m. Air volume extends beyond both frame edges.
+        depth=group.depth+(.5-c)*group.spread;
+        if(depth<=near||depth>far)continue;
+        pixels=focal/depth;
+        mm=Math.min(5.5,(1.55+1.9*d)*size*.01);
+        terminal=(snow?.44+.95*d:terminalSpeed(mm))*speed*.01;
+        // Keep the entire exposed trail alive when its leading edge has
+        // left the frame. Use the maximum shutter to avoid retiming drops
+        // as the camera settings change.
+        overscan=snow?0:Math.max(0,terminal*pixels*.04-80*unit);
+        period=(h+unit*360+overscan)/(pixels*terminal);
+        const cycle=b+t/period;
+        age=group.age;turn=Math.floor(cycle);
+        phase=6.283*f;flow=snow?depth*.12:depth*.32+group.center*1.4;
+        if(snow)tilt=(1.3+e*2)*t+phase;
+        lightExp=Math.exp(-depth*.035);
+      }else{
+        depth=base.depth[i];
+        if(depth<=near||depth>far)continue;
+        pixels=base.pixels[i];mm=base.mm[i];terminal=base.terminal[i];overscan=base.overscan[i];
+        period=base.period[i];
+        const cycle=base.b[i]+t/period;
+        age=wrap(cycle)*period;turn=Math.floor(cycle);
+        phase=base.phase[i];flow=base.flow[i];
+        a=base.a[i];b=base.b[i];d=base.d[i];e=base.e[i];f=0;
+        if(snow)tilt=(1.3+e*2)*t+phase;
+        lightExp=base.expDepth[i];
+        const r=base.response[i];
+        tsh=base.tshift[i];sinC=.28*base.sinPhase[i];
+        gResp=gust*r;wT=.71+.37*r;
+      }
       let path=0, accel=0;
       if(!snow){
-        const air=airPath(t,flow,phase,mm,windSpeed,gust,coherence,true);
+        const air=burst?airPath(t,flow,phase,mm,windSpeed,gust,coherence,true):
+          airPathFast(t,flow,phase,windSpeed,gust,coherence,true,tsh,sinC,absWind,frontScale,frontK,gResp,wT);
         path=air[0];accel=air[1];
       }
       const state=physics?simulateParticle(burst?cloud.length+i:i,
@@ -122,7 +193,8 @@ function atmosphere(ctx,t,snow,settings,blend,optics,cloud,variation=0,eyeMode=f
         ((burst?group.center:wrap(a+turn*.618034))-.5)*w/pixels,
         terminal,windSpeed,gust,coherence,phase,depth,snow):null;
       const drift=state?state.x:snow?windSpeed*(windTravel(t,flow)-windTravel(t-age,flow)):
-        path-airPath(t-age,flow,phase,mm,windSpeed,gust,coherence);
+        path-(burst?airPath(t-age,flow,phase,mm,windSpeed,gust,coherence):
+          airPathFast(t-age,flow,phase,windSpeed,gust,coherence,false,tsh,sinC,absWind,frontScale,frontK,gResp,wT));
       const margin=snow?160*unit:Math.max(unit*160,
         (Math.abs(windSpeed)+gust*(Math.abs(windSpeed)+.62)*1.6)*pixels*.04+unit*80);
       const width=w+margin*2;
@@ -143,9 +215,11 @@ function atmosphere(ctx,t,snow,settings,blend,optics,cloud,variation=0,eyeMode=f
         if(snow||elapsed>.15)continue;
         contact=elapsed;
         const hitZoom=depth/(depth+(state?dz-state.vz*elapsed:.09*Math.sin((t-elapsed)*.91+phase)));
-        const impact=w*.5+(x-w*.5-pixels*(state?state.vx*elapsed:path-airPath(t-elapsed,flow,phase,mm,windSpeed,gust,coherence)))*hitZoom;
+        const impact=w*.5+(x-w*.5-pixels*(state?state.vx*elapsed:path-(burst?airPath(t-elapsed,flow,phase,mm,windSpeed,gust,coherence):
+          airPathFast(t-elapsed,flow,phase,windSpeed,gust,coherence,false,tsh,sinC,absWind,frontScale,frontK,gResp,wT))))*hitZoom;
         const surface=horizon+1.65*pixels*hitZoom;
         if(d>=.34 && surface<=h && onRoad(impact,surface,w,h,horizon,roadWidth)){
+          flushTransform();
           impactSpray(ctx,impact,surface,pixels,elapsed,mm,windSpeed,amount,wet,e);
         }
         if(elapsed>=(eyeMode?.015:shutter*.001))continue;
@@ -155,7 +229,7 @@ function atmosphere(ctx,t,snow,settings,blend,optics,cloud,variation=0,eyeMode=f
       if(v < -100*unit || v>h+100*unit+overscan*zoom)continue;
       // Even a stopped-down lens blurs drops that pass close to the camera.
       const focus=Math.max(blur*.01,.2)*Math.abs(1/(depth+dz)-1/focusDistance);
-      const lighting=(.56+.44*e)*Math.exp(-depth*.035);
+      const lighting=(.56+.44*e)*lightExp;
       if(snow){
         const angle=tilt+.55*Math.sin(t*3+phase);
         const roll=.5+.5*Math.cos(angle*1.7);
@@ -186,7 +260,6 @@ function atmosphere(ctx,t,snow,settings,blend,optics,cloud,variation=0,eyeMode=f
         ctx.setTransform(cos*radius*a11-sin*ry*a12,sin*radius*a11+cos*ry*a12,
           cos*radius*a12-sin*ry*a22,sin*radius*a12+cos*ry*a22,u-dx*.5,centerY-dy*.5);
         ctx.drawImage(optics.flakes[i%16][focus<.07?0:focus<.21?1:2],-1,-1,2,2);
-        ctx.resetTransform();
       }else{
         const col=Math.max(0,Math.min(63,Math.floor(u/w*64)));
         const row=Math.max(0,Math.min(35,Math.floor(v/h*36)));
@@ -198,7 +271,8 @@ function atmosphere(ctx,t,snow,settings,blend,optics,cloud,variation=0,eyeMode=f
         const exposure=eyeMode?(.007+.011*(1-luminance)):shutter*.001;
         if(contact>=exposure)continue;
         const priorZoom=depth/(depth+(state?dz-state.vz*exposure:.09*Math.sin((t-exposure)*.91+phase)));
-        const travel=state?state.vx*exposure:path-airPath(t-exposure,flow,phase,mm,windSpeed,gust,coherence);
+        const travel=state?state.vx*exposure:path-(burst?airPath(t-exposure,flow,phase,mm,windSpeed,gust,coherence):
+          airPathFast(t-exposure,flow,phase,windSpeed,gust,coherence,false,tsh,sinC,absWind,frontScale,frontK,gResp,wT));
         const sx=u-w*.5-(x-w*.5-travel*pixels)*priorZoom;
         const sy=v-horizon-(y-horizon-(state?state.vy:terminal)*pixels*exposure)*priorZoom;
         if(v-Math.max(0,sy)>h+unit*24)continue;
@@ -228,13 +302,14 @@ function atmosphere(ctx,t,snow,settings,blend,optics,cloud,variation=0,eyeMode=f
           // Surface tension keeps small drops round. Large drops flatten slightly.
           const ry=radius*(1-.05*Math.max(0,mm-1));
           ctx.globalAlpha=Math.min(1,intensity*round*1.95);
+          flushTransform();
           ctx.drawImage(optics.drop,u-radius,v-ry,2*radius,2*ry);
         }
         if(round<1){
           const fade=Math.min(1,Math.sqrt(18*unit/length));
           // Very close drops pass the lens as large, faint, soft smears rather
           // than bright white strokes.
-          ctx.setTransform(sy/length,-sx/length,sx/length,sy/length,u,v);
+          const mA=sy/length,mB=-sx/length,mC=sx/length,mD=sy/length;
           // On impact retain only the part exposed before touching the road.
           const visible=1-contact/exposure;
           // A gust that changes during the exposure bends the trail slightly.
@@ -247,6 +322,9 @@ function atmosphere(ctx,t,snow,settings,blend,optics,cloud,variation=0,eyeMode=f
           const breadth=diameter*2.25+defocus*2;
           const blob=near>.45 && defocus>unit*.75 && !contact;
           if(!blob){
+            // Batched streaks draw later under the identity transform, so keep
+            // this drop's matrix pending until a draw really needs it.
+            pA=mA;pB=mB;pC=mC;pD=mD;pE=u;pF=v;pending=true;
             // Batch streaks as curved strokes grouped by colour, width and
             // opacity so the canvas is touched only a few dozen times. The
             // tile is a gaussian of sigma .108*breadth; thin strokes match
@@ -257,18 +335,12 @@ function atmosphere(ctx,t,snow,settings,blend,optics,cloud,variation=0,eyeMode=f
             const width=Math.max(.45*unit,Math.round(breadth*.24/(.2*unit))*.2*unit);
             const widthIndex=Math.round(width/(.2*unit));
             const wide=width>1.4*unit?1:0;
-            const add=(color,alpha)=>{
-              if(alpha<.02)return;
-              const level=Math.max(1,Math.min(16,Math.round(alpha*16)));
-              const key=color*2000+wide*1000+level*32+widthIndex;
-              let bucket=streakBuckets.get(key);
-              if(!bucket)streakBuckets.set(key,bucket={color,wide,alpha:level/16,width,pts:[]});
-              bucket.pts.push(tailX,tailY,midX,midY,u,v);
-            };
-            if(sky<.99)add(0,streakAlpha*(1-sky));
-            if(sky>.01)add(1,streakAlpha*sky*.5);
+            if(sky<.99)addStreak(0,streakAlpha*(1-sky),wide,width,widthIndex,tailX,tailY,midX,midY,u,v);
+            if(sky>.01)addStreak(1,streakAlpha*sky*.5,wide,width,widthIndex,tailX,tailY,midX,midY,u,v);
             continue;
           }
+          ctx.setTransform(mA,mB,mC,mD,u,v);
+          pending=false;
           const paint=tile=>{
             if(Math.abs(curve)<.15*unit){
               ctx.drawImage(tile,0,0,tile.width,tile.height*visible,
@@ -320,7 +392,7 @@ function atmosphere(ctx,t,snow,settings,blend,optics,cloud,variation=0,eyeMode=f
         ctx.stroke();
         continue;
       }
-      for(const [scale,level] of [[2.1,.20],[1.15,.28],[.5,.32]]){
+      for(const [scale,level] of widePasses){
         ctx.globalAlpha=bucket.alpha*level;
         ctx.lineWidth=bucket.width*scale;
         ctx.stroke();

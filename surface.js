@@ -32,21 +32,46 @@ function makeRoad(){
   // small readback and only redo it when the scene or video frame changes.
   let cachedSource=null,cachedSourceKey=null;
   const mask=new Float32Array(canvas.width*canvas.height);
+  const roughArr=new Float64Array(canvas.width*canvas.height);
+  const rough16=new Float64Array(canvas.width*canvas.height);
+  const rough5=new Float64Array(canvas.width*canvas.height);
+  const baseArr=new Float64Array(canvas.width*canvas.height);
+  const poolArr=new Float64Array(canvas.width*canvas.height);
+  const shCoefArr=new Float64Array(canvas.width*canvas.height);
+  const rows=new Array(canvas.height);
+  const out=ctx.createImageData(canvas.width,canvas.height);
   function prepare(line,width){
     const key=line+':'+width;
     if(key===cachedKey)return;
     cachedKey=key;
     const {width:w,height:h}=canvas;
     mask.fill(0);
+    out.data.fill(0);
     for(let j=Math.ceil(line)+1;j<h;j++){
       const depth=h/(j-line);
+      const fade=Math.min(1,(j-line)/14), distance=(j-line)/h;
+      const xs=[];
       for(let i=0;i<w;i++){
         if(!onRoad(i,j,w,h,line,width))continue;
         const u=(i-w*.5)*depth*.018, v=depth*6;
         const n=field(u,v)*.40+field(2.6*u,2.6*v)*.28+
           field(u*8,v*8)*.19+field(u*21,v*21)*.13;
-        mask[j*w+i]=Math.min(1,(j-line)/14)*(.27+.64*Math.min(1,Math.max(0,(n-.39)*3)));
+        const m=Math.min(1,(j-line)/14)*(.27+.64*Math.min(1,Math.max(0,(n-.39)*3)));
+        const idx=j*w+i;
+        mask[idx]=m;
+        if(m===0)continue;
+        xs.push(i);
+        const rough=noise[idx&65535]-.5;
+        roughArr[idx]=rough;
+        rough16[idx]=rough*16;
+        rough5[idx]=rough*5;
+        const raw=Math.min(1,Math.max(0,(m/fade-.27)/.64));
+        const pool=raw*raw*(3-2*raw);
+        baseArr[idx]=(.57-.48*distance)*fade;
+        poolArr[idx]=.10+.88*pool;
+        shCoefArr[idx]=.25+.75*pool;
       }
+      rows[j]=xs.length?Int16Array.from(xs):null;
     }
   }
   return function surface(target,t,horizon,width,strength,snow=false,sourceKey=null,flash=0){
@@ -63,18 +88,20 @@ function makeRoad(){
       if(sourceKey!==null){cachedSource=src;cachedSourceKey=sourceKey;}
     }
     const data=src.data;
-    const out=ctx.createImageData(w,h), dst=out.data;
+    const dst=out.data;
     for(let y=Math.ceil(line)+1;y<h;y++){
-      const distance=(y-line)/h;
+      const xs=rows[y];
+      if(!xs)continue;
       const ripple=Math.sin(t*6+y*.85)*.45+Math.sin(t*3.1+y*1.7)*.22;
       const fade=Math.min(1,(y-line)/14);
       // The source above the horizon is finite. Compress distant highlights
       // and fade the reflection toward the nearest part of the road.
       const sky=line*Math.exp(-(y-line)/line);
-      for(let x=0;x<w;x++){
-        const i=y*w+x;
-        if(mask[i]===0)continue;
-        const rough=noise[i&65535]-.5;
+      const fadeFlash=flash*fade;
+      const alphaWet=255*Math.min(1,(y-line)/10);
+      for(let n=0;n<xs.length;n++){
+        const x=xs[n], i=y*w+x;
+        const rough=roughArr[i];
         if(snow){
           // Patchy cover builds from low spots first. Retain variations
           // from the original light, including shadows across the road.
@@ -89,22 +116,20 @@ function makeRoad(){
           dst[i*4+3]=255*amount*edge*Math.min(1,(y-line)/14)*(.58+.39*mask[i]);
           continue;
         }
-        const raw=Math.min(1,Math.max(0,(mask[i]/fade-.27)/.64));
         // Puddles mirror the scene; damp asphalt keeps more of its own tone.
-        const pool=raw*raw*(3-2*raw);
-        const source=sky+rough*16+ripple;
+        const source=sky+rough16[i]+ripple;
         const v=Math.max(0,Math.min(h-1,Math.round(source)));
         const v2=Math.max(0,Math.min(h-1,Math.round(source+2.2)));
-        const u=Math.max(0,Math.min(w-1,Math.round(x+rough*5+ripple)));
+        const u=Math.max(0,Math.min(w-1,Math.round(x+rough5[i]+ripple)));
         const k=4*(v*w+u), k2=4*(v2*w+u);
-        const fresnel=(.57-.48*distance)*fade*(.10+.88*pool);
-        const shimmer=flash*fade*(.25+.75*pool);
+        const fresnel=baseArr[i]*poolArr[i];
+        const shimmer=fadeFlash*shCoefArr[i];
         for(let c=0;c<3;c++){
           // A short vertical average softens the reflection like wet asphalt.
           const reflected=(data[k+c]*.66+data[k2+c]*.34)*(1+shimmer*1.4);
-          dst[4*i+c]=data[4*i+c]*.68*(1-fresnel)+reflected*fresnel+shimmer*(c===2?26:20);
+          dst[4*i+c]=data[i*4+c]*.68*(1-fresnel)+reflected*fresnel+shimmer*(c===2?26:20);
         }
-        dst[4*i+3]=255*Math.min(1,(y-line)/10);
+        dst[4*i+3]=alphaWet;
       }
     }
     ctx.putImageData(out,0,0);

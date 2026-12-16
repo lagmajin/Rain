@@ -405,7 +405,6 @@ function draw(){
       const radius=r*(1.65+defocus*.51), flutter=.8+.20*Math.sin(3*angle);
       ctx.setTransform(Math.cos(angle),Math.sin(angle),-Math.sin(angle),Math.cos(angle),x,y);
       ctx.drawImage(discs[Math.min(7,Math.floor(defocus*2))],-radius,-radius*flutter,2*radius,2*radius*flutter);
-      ctx.resetTransform();
     }else{
       const exposure=shutter/1000*scale;
       const vx=z*wind*2.2*(1+.323*Math.cos(t*1.7+c)+.16*Math.cos(t*3.2));
@@ -421,6 +420,7 @@ function draw(){
       }
     }
   }
+  if(snow)ctx.setTransform(1,0,0,1,0,0);
   if(!snow&&ground<100&&speed>0)splashes(w,h,t,horizon,density,(1-blend)*opacity/100,surfaceWet);
   foreground.composite(ctx,(near,far)=>{
     if(particlesVisible)atmosphere(ctx,t,snow,settings,blend,optics,cloud,clumps,

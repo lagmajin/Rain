@@ -36,6 +36,28 @@ function airPath(time,flow,phase,mm,wind,gust,coherence=0,withAccel=false){
   return airDerivative;
 }
 
+// Same curve as airPath with the per-drop constants and the frame wind factors
+// already folded in, so repeated calls do not redo them. Evaluation order is
+// kept identical, so the result is bit-for-bit the same.
+function airPathFast(time,flow,phase,wind,gust,coherence,withAccel,tshift,sinCoef,absCoef,frontScale,frontK,gResp,wTerm){
+  const t=time-tshift;
+  const s1=Math.sin(t*1.42+flow),s2=Math.sin(t*3.3+flow*1.7),s3=Math.sin(t*6.7+phase);
+  const wave=.52*s1+.16*s2+.043*s3;
+  const local=absCoef*wave+sinCoef*time;
+  let front=0,frontAccel=0;
+  if(coherence){
+    const f1=Math.sin(.82*t+.055*flow),f2=Math.sin(2.23*t+.12*flow);
+    front=frontK*(.71*f1+.072*f2);
+    if(withAccel)frontAccel=frontK*(.71*(-.82*.82)*f1+.072*(-2.23*2.23)*f2);
+  }
+  const value=wind*time*wTerm+gResp*(frontScale*local+front);
+  if(!withAccel)return value;
+  const localAccel=absCoef*(.52*(-1.42*1.42)*s1+.16*(-3.3*3.3)*s2+.043*(-6.7*6.7)*s3);
+  airDerivative[0]=value;
+  airDerivative[1]=gResp*(frontScale*localAccel+frontAccel);
+  return airDerivative;
+}
+
 function rainOptics(tile){
   const drop=tile(48,48),p=drop.getContext('2d');
   const glass=p.createRadialGradient(24,24,0,24,24,23);
