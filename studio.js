@@ -157,12 +157,12 @@ function lightning(w,h,t,horizon,glowOnly=false,pen=ctx,wet=0,roadWidth=200){
   glow.addColorStop(.26,'rgba(190,204,255,.78)');
   glow.addColorStop(.58,'rgba(110,130,212,.30)');
   glow.addColorStop(1,'rgba(56,72,138,0)');
-  pen.globalAlpha=Math.min(1,.47*light*flicker);pen.fillStyle=glow;pen.fillRect(0,0,w,h);
+  pen.globalAlpha=Math.min(1,.36*light*flicker);pen.fillStyle=glow;pen.fillRect(0,0,w,h);
   const core=pen.createRadialGradient(x,0,0,x,0,w*.27);
   core.addColorStop(0,'rgba(255,255,255,.95)');
   core.addColorStop(.35,'rgba(214,228,255,.55)');
   core.addColorStop(1,'rgba(140,166,246,0)');
-  pen.globalAlpha=Math.min(1,.4*light*flicker);pen.fillStyle=core;pen.fillRect(0,0,w,h*.72);
+  pen.globalAlpha=Math.min(1,.28*light*flicker);pen.fillStyle=core;pen.fillRect(0,0,w,h*.72);
   if(glowOnly){pen.restore();return}
   let k=event*53+1;
   const rnd=()=>particles[k++%5000][0];
