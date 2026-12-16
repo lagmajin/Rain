@@ -108,11 +108,14 @@ function makeRoad(){
           const shade=(data[i*4]+2*data[i*4+1]+data[i*4+2])*.25;
           const relative=Math.abs(2*x-w)/(w*width*.01*(y-line)/(h-line));
           const edge=width===200?1:Math.min(1,Math.max(0,(1-relative)*11+rough*.45));
-          const luma=130+Math.min(84,shade*1.08)+rough*6+mask[i]*6;
-          const amount=Math.min(1,Math.max(0,3.35*strength+mask[i]*.55-1.42+rough*.15));
-          dst[i*4]=luma-13;
-          dst[i*4+1]=luma;
-          dst[i*4+2]=luma+12;
+          // Tyres pack the snow into darker slush lines along the lanes.
+          const rutA=(relative-.4)/.1,rutB=(relative-.73)/.085;
+          const ruts=(.82*Math.exp(-rutA*rutA)+.68*Math.exp(-rutB*rutB))*(.72+.56*(rough+.5));
+          const luma=122+Math.min(84,shade*1.08)+rough*6+mask[i]*22-ruts*38;
+          const amount=Math.min(1,Math.max(0,3.35*strength+mask[i]*.55-1.42+rough*.15-ruts*.44));
+          dst[i*4]=luma-13-5*ruts;
+          dst[i*4+1]=luma-1*ruts;
+          dst[i*4+2]=luma+12+3*ruts;
           dst[i*4+3]=255*amount*edge*Math.min(1,(y-line)/14)*(.58+.39*mask[i]);
           continue;
         }

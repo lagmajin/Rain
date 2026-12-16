@@ -67,9 +67,11 @@ function rainOptics(tile){
   glass.addColorStop(.78,'#d3ebffae');
   glass.addColorStop(1,'#ffffff00');
   p.fillStyle=glass;p.fillRect(0,0,48,48);
-  p.strokeStyle='#f7fcff';p.lineCap='round';p.lineWidth=5;
-  p.beginPath();p.arc(24,24,13,3.8,4.95);p.stroke();
-  p.fillStyle='white';p.beginPath();p.ellipse(29,34,6,3,-.4,0,7);p.fill();
+  // A short rim glint and inner highlight read as water rather than a ring.
+  p.strokeStyle='rgba(247,252,255,.68)';p.lineCap='round';p.lineWidth=2.8;
+  p.beginPath();p.arc(24,24,15.5,-2.35,-1.05);p.stroke();
+  p.fillStyle='rgba(255,255,255,.78)';p.beginPath();p.ellipse(18,16.5,3.2,1.7,-.55,0,7);p.fill();
+  p.fillStyle='rgba(255,255,255,.9)';p.beginPath();p.ellipse(29,33.5,4.2,2.2,-.4,0,7);p.fill();
   // The meter stays on the GPU: the scene is drawn into it there, and only
   // the tiny 64x36 result is read back for the light grid.
   const meter=tile(64,36).getContext('2d');
@@ -96,7 +98,19 @@ function rainOptics(tile){
     rays.push(4*(y*24+x),u*bend,v*bend,highlight*82,shade);
     patch.data[4*(y*24+x)+3]=215*Math.min(1,(1-r2)*3);
   }
-  return {drop,lens,meter,plate,bead,beadPen,patch,rays:new Float32Array(rays)};
+  // Tiny condensation beads: a dark meniscus with a sharp corner glint.
+  const mist=tile(24,24), mp=mist.getContext('2d');
+  const rim=mp.createRadialGradient(11,10,0,12,12,12);
+  rim.addColorStop(0,'rgba(228,244,255,.5)');
+  rim.addColorStop(.4,'rgba(130,172,205,.2)');
+  rim.addColorStop(.68,'rgba(12,26,42,.52)');
+  rim.addColorStop(.86,'rgba(205,232,255,.48)');
+  rim.addColorStop(1,'rgba(255,255,255,0)');
+  mp.fillStyle=rim;mp.beginPath();mp.arc(12,12,11.5,0,7);mp.fill();
+  const glint=mp.createRadialGradient(8,7,0,8,7,4.5);
+  glint.addColorStop(0,'rgba(255,255,255,.92)');glint.addColorStop(1,'rgba(255,255,255,0)');
+  mp.fillStyle=glint;mp.beginPath();mp.arc(8,7,4.5,0,7);mp.fill();
+  return {drop,lens,meter,plate,bead,beadPen,patch,rays:new Float32Array(rays),mist};
 }
 
 // A still landscape gives the same light every frame, so keep the last grid.
@@ -138,10 +152,19 @@ function sampleLight(ctx,optics,scene,fogAlpha=0){
 function wetLens(ctx,t,optics,cloud,strength,wind){
   if(strength<=0)return;
   const {width:w,height:h}=ctx.canvas;
-  const {plate,bead,beadPen,patch,rays}=optics;
+  const {plate,bead,beadPen,patch,rays,mist}=optics;
   plate.drawImage(ctx.canvas,0,0,320,180);
   const pixels=plate.getImageData(0,0,320,180).data;
   ctx.save();
+  // Fine condensation beads stay on the glass between the larger drops.
+  for(let i=0;i<strength*180;i++){
+    const [a,b,c,d,e]=cloud[8000+i];
+    const mr=h*(.0014+.0058*c*c*c);
+    if(mr<.35)continue;
+    const bloom=.78+.22*Math.sin(t*.35+d*7+e*11);
+    ctx.globalAlpha=strength*(.26+.36*d)*bloom;
+    ctx.drawImage(mist,w*a-mr,h*b-mr,mr*2,mr*2);
+  }
   for(let i=0;i<strength*85;i++){
     const [a,b,c,d,e,f]=cloud[7300+i];
     const life=3+6*d;
@@ -171,6 +194,13 @@ function wetLens(ctx,t,optics,cloud,strength,wind){
         ctx.lineTo(track(s),y0+s);
       }
       ctx.stroke();
+      // The film breaks into small beads behind the sliding drop.
+      const beads=Math.min(5,Math.floor(tail/(r*.9)));
+      for(let j=1;j<=beads;j++){
+        const s=distance-tail*j/(beads+1), rr=r*(.34-.035*j);
+        ctx.globalAlpha=alpha*(.62-.08*j);
+        ctx.drawImage(mist,track(s)-rr,y0+s-rr,rr*2,rr*2);
+      }
     }
     if(y>h+2*r || x < -2*r || x>w+2*r)continue;
     ctx.save();

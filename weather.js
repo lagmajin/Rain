@@ -111,6 +111,7 @@ function weatherLayer(p,kind,t,gain,center){
   if(kind==='cyclone')cycloneLayer(p,t,x,gain,wind);
   if(kind==='slide')avalancheLayer(p,t,x,gain,wind,+$('#slope').value,+$('#releaseHeight').value);
   if(kind==='dust'){
+    dustHaze(p,w,t,gain,center,wind);
     for(let i=0;i<280;i++){
       const [a,b,c,d]=cloud[i];
       const travel=sandTravel(t,wind,b*2.1);

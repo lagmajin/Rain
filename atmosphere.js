@@ -236,7 +236,7 @@ function atmosphere(ctx,t,snow,settings,blend,optics,cloud,variation=0,eyeMode=f
         // Each flake gets its own size and brightness so the field does not
         // read as one repeated white dot.
         const grain=.5+.95*b;
-        const radius=(unit*.64+pixels*zoom*(.003+.009*d)*size*.01+focus*unit*9)*grain;
+        const radius=(unit*.64+pixels*zoom*(.0024+.0068*d)*size*.01+focus*unit*7.5)*grain;
         // Integrate the flake over the shutter using the same flutter,
         // wind and perspective as its instantaneous projected position.
         const dt=shutter*.001;
@@ -256,7 +256,7 @@ function atmosphere(ctx,t,snow,settings,blend,optics,cloud,variation=0,eyeMode=f
         const stretch=Math.sqrt(1+(mx*mx+my*my)*.68);
         const k=.68/(stretch+1);
         const a11=1+k*mx*mx,a22=1+k*my*my,a12=k*mx*my;
-        ctx.globalAlpha=Math.min(1,amount*lighting*(.54+.46*roll)*(.34+.9*b)/((1+focus*3.4)*stretch)*(1+flash*1.8));
+        ctx.globalAlpha=Math.min(1,amount*lighting*(.54+.46*roll)*(.34+.9*b)/((1+focus*3.9)*stretch)*(1+flash*1.8));
         ctx.setTransform(cos*radius*a11-sin*ry*a12,sin*radius*a11+cos*ry*a12,
           cos*radius*a12-sin*ry*a22,sin*radius*a12+cos*ry*a22,u-dx*.5,centerY-dy*.5);
         ctx.drawImage(optics.flakes[i%16][focus<.07?0:focus<.21?1:2],-1,-1,2,2);
@@ -316,7 +316,9 @@ function atmosphere(ctx,t,snow,settings,blend,optics,cloud,variation=0,eyeMode=f
           // Offset the middle from the straight chord and paint the tile in
           // three slices along that shallow curve.
           const chord=state?0:-accel*exposure*exposure*.125;
-          const curve=visible<1?0:Math.max(-3*unit,Math.min(3*unit,chord*pixels*8*(sy/length)));
+          // Keep the gust bow small on short streaks so they do not curl into hooks.
+          const bend=chord*pixels*5*(sy/length),cap=Math.min(3*unit,length*.28);
+          const curve=visible<1?0:Math.max(-cap,Math.min(cap,bend));
           const soft=1-.25*near*near;
           const streakAlpha=Math.min(1,intensity*(1-round)*fade*1.15*soft);
           const breadth=diameter*2.25+defocus*2;

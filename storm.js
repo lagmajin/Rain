@@ -48,12 +48,14 @@ function stormEvent(t,center){
   const light=age<0||age>1.4?0:Math.exp(-age*4);
   return {event,age,fraction,light};
 }
-let banks;
+let banks,cloudFlash;
 function stormSky(ctx,w,t,gain,center,wind,bolt){
   banks??=[makeCloudBank(9312),makeCloudBank(6004)];
+  const views=[];
   for(let i=0;i<2;i++){
     const width=1120+i*305,height=425-i*96;
     const offset=wrap(center-.5+t*(wind*.00024-.002)*(1+i*.55))*width;
+    views.push([width,height,offset]);
     ctx.globalAlpha=gain*(i?.83:.95);
     for(let x=offset-width;x<w;x+=width)
       ctx.drawImage(banks[i],x,-34+9*Math.sin(t*.49+i),width+.5,height);
@@ -62,8 +64,33 @@ function stormSky(ctx,w,t,gain,center,wind,bolt){
   const precursor=age<0&&age>-.48?Math.sin((age+.48)*3.272):0;
   const glow=bolt?Math.max(light,.22*precursor):.24*Math.pow(.5+.5*Math.cos(t*1.48),4);
   if(!glow)return;
-  ctx.globalCompositeOperation='screen';
   const x=fraction*w;
+  // A cloud-to-cloud flash lights the cloud texture near the channel instead
+  // of only adding a smooth glow.
+  if(bolt&&light>0){
+    cloudFlash??=document.createElement('canvas');
+    const fw=Math.round(w);
+    if(cloudFlash.width!==fw||cloudFlash.height!==425){cloudFlash.width=fw;cloudFlash.height=425;}
+    const f=cloudFlash.getContext('2d');
+    f.globalCompositeOperation='source-over';f.clearRect(0,0,fw,425);
+    for(let i=0;i<2;i++){
+      const [width,height,offset]=views[i];
+      f.globalAlpha=i?.83:.95;
+      for(let j=offset-width;j<w;j+=width)
+        f.drawImage(banks[i],j,-34+9*Math.sin(t*.49+i),width+.5,height);
+    }
+    f.globalCompositeOperation='source-atop';
+    const m=f.createRadialGradient(x,78,0,x,78,Math.max(220,w*.48));
+    m.addColorStop(0,'rgba(238,244,255,.95)');
+    m.addColorStop(.45,'rgba(182,200,255,.58)');
+    m.addColorStop(1,'rgba(120,140,220,0)');
+    f.globalAlpha=1;f.fillStyle=m;f.fillRect(0,0,fw,425);
+    f.globalCompositeOperation='source-over';
+    ctx.globalCompositeOperation='screen';
+    ctx.globalAlpha=Math.min(1,light*gain*1.1);
+    ctx.drawImage(cloudFlash,0,0);
+  }
+  ctx.globalCompositeOperation='screen';
   const g=ctx.createRadialGradient(x,92,0,x,92,330);
   g.addColorStop(0,'#eae9ff');g.addColorStop(.46,'#8c92cf99');g.addColorStop(1,'#4c527900');
   ctx.globalAlpha=glow*gain;ctx.fillStyle=g;ctx.fillRect(0,0,w,330);
@@ -86,9 +113,9 @@ function spiralBank(inner){
     const wall=inner?Math.exp(-((r-.24)**2)/.012):0;
     const optical=Math.max(0,Math.min(1,(detail-.42)*2.05+filament*.56+wall*.46));
     const fade=Math.min(1,(1-r)*3.4,Math.max(0,(r-(inner?.124:.065))*21));
-    const value=110+116*optical+12*wall;
+    const value=82+122*optical+16*wall;
     const k=(y*n+x)*4;
-    image.data[k]=value*.91;image.data[k+1]=value*.97;image.data[k+2]=value+8;
+    image.data[k]=value*.86;image.data[k+1]=value*.92;image.data[k+2]=value+14;
     image.data[k+3]=255*fade*optical;
   }
   pen.putImageData(image,0,0);
@@ -102,7 +129,7 @@ function cycloneLayer(p,t,x,gain,wind){
     const r=i?338:732;
     p.save();
     p.rotate(t*wind*.0035*(i?2.4:1));
-    p.globalAlpha=gain*(i?.95:.84);
+    p.globalAlpha=gain*(i?.9:.76);
     p.drawImage(spiral[i],-r,-r,2*r,2*r);
     p.restore();
   }
@@ -112,4 +139,34 @@ function cycloneLayer(p,t,x,gain,wind){
 // airborne sand and near-ground grains, without accumulating frame error.
 function sandTravel(t,wind,phase){
   return wind*.008*(t-.23*Math.cos(1.2*t+phase)-.035*Math.cos(3.7*t+phase));
+}
+
+// Wind-torn sheets of dust, cached as a seamless horizontal strip.
+function makeDustBank(seed){
+  const tile=document.createElement('canvas');
+  const w=tile.width=768,h=tile.height=288;
+  const ctx=tile.getContext('2d'),img=ctx.createImageData(w,h);
+  for(let y=0;y<h;y++)for(let x=0;x<w;x++){
+    const u=x/w,v=y/h;
+    const n=cloudField(u*1.35+cloudField(u*2,v*1.4,seed+7)*.05,v*.95,seed)+.42*cloudField(u*3.2,v*2.05,seed+41);
+    const band=Math.pow(Math.max(0,Math.sin(Math.PI*v)),.72);
+    const density=Math.max(0,Math.min(1,(n-.47)*2.35));
+    const k=4*(y*w+x);
+    img.data[k]=204+32*density;
+    img.data[k+1]=158+38*density;
+    img.data[k+2]=102+32*density;
+    img.data[k+3]=255*.62*band*density*density*(3-2*density);
+  }
+  ctx.putImageData(img,0,0);
+  return tile;
+}
+let dustBank;
+function dustHaze(ctx,w,t,gain,center,wind){
+  dustBank??=makeDustBank(317);
+  const width=1120,offset=wrap(center-.5+t*(wind*.00024-.002)*.62)*width;
+  ctx.save();
+  ctx.globalAlpha=gain*.62;
+  for(let x=offset-width;x<w;x+=width)
+    ctx.drawImage(dustBank,x,165+8*Math.sin(t*.37),width+.5,430);
+  ctx.restore();
 }

@@ -141,7 +141,7 @@ const discs=Array.from({length:8},(_,i)=>{
   pen.fillStyle=glow;pen.fillRect(0,0,64,64);
   return tile;
 });
-function lightning(w,h,t,horizon,glowOnly=false,pen=ctx){
+function lightning(w,h,t,horizon,glowOnly=false,pen=ctx,wet=0,roadWidth=200){
   const cloudy=$('#phenomenon').value==='clouds'&&+$('#fxGain').value>0;
   const {event,age,light,fraction}=stormEvent(t,cloudy?+$('#fxX').value*.01:.73);
   if(!light)return;
@@ -150,9 +150,19 @@ function lightning(w,h,t,horizon,glowOnly=false,pen=ctx){
   const x=w*fraction;
   pen.save();
   pen.globalCompositeOperation='screen';
-  const glow=pen.createRadialGradient(x,0,0,x,0,w*.85);
-  glow.addColorStop(0,'#e5eaff');glow.addColorStop(1,'#586db4');
-  pen.globalAlpha=Math.min(1,.68*light*flicker);pen.fillStyle=glow;pen.fillRect(0,0,w,h);
+  // Light falls off from the bolt into the sky. Keep the corners dark so the
+  // flash reads as a bright source instead of a uniform pale veil.
+  const glow=pen.createRadialGradient(x,0,0,x,0,w*.74);
+  glow.addColorStop(0,'rgba(238,243,255,1)');
+  glow.addColorStop(.26,'rgba(190,204,255,.78)');
+  glow.addColorStop(.58,'rgba(110,130,212,.30)');
+  glow.addColorStop(1,'rgba(56,72,138,0)');
+  pen.globalAlpha=Math.min(1,.47*light*flicker);pen.fillStyle=glow;pen.fillRect(0,0,w,h);
+  const core=pen.createRadialGradient(x,0,0,x,0,w*.27);
+  core.addColorStop(0,'rgba(255,255,255,.95)');
+  core.addColorStop(.35,'rgba(214,228,255,.55)');
+  core.addColorStop(1,'rgba(140,166,246,0)');
+  pen.globalAlpha=Math.min(1,.4*light*flicker);pen.fillStyle=core;pen.fillRect(0,0,w,h*.72);
   if(glowOnly){pen.restore();return}
   let k=event*53+1;
   const rnd=()=>particles[k++%5000][0];
@@ -183,10 +193,52 @@ function lightning(w,h,t,horizon,glowOnly=false,pen=ctx){
   // A real return stroke flickers as the channel re-ignites. The pulse is a
   // pure function of the flash age, so seeking reproduces it exactly.
   const fade=Math.exp(-age*8)*flicker;
-  pen.strokeStyle='#ecfaff';pen.shadowColor='#9cbfff';pen.shadowBlur=h*.02;
   pen.lineCap='round';pen.lineJoin='round';
-  // Thin forks first, so the main channel stays on top.
+  // A bright pool of light where the main channel meets the ground.
+  const tip=channels[0].pts[channels[0].pts.length-1],pool=w*.16;
+  const strike=pen.createRadialGradient(tip[0],tip[1],0,tip[0],tip[1],pool);
+  strike.addColorStop(0,'rgba(246,251,255,.92)');
+  strike.addColorStop(.34,'rgba(170,196,255,.48)');
+  strike.addColorStop(1,'rgba(90,116,200,0)');
+  pen.globalAlpha=Math.min(1,fade*.62);pen.fillStyle=strike;
+  pen.fillRect(tip[0]-pool,tip[1]-pool,pool*2,pool*2);
+  // The wet road mirrors the discharge as a rippled vertical streak.
+  if(wet>0&&horizon<1){
+    const topY=horizon*h,bottomY=topY+(h-topY)*.92,cx=tip[0],steps=14;
+    const bloom=pen.createLinearGradient(0,topY,0,bottomY);
+    bloom.addColorStop(0,'rgba(216,232,255,.6)');
+    bloom.addColorStop(.26,'rgba(168,192,250,.32)');
+    bloom.addColorStop(.64,'rgba(122,150,222,.13)');
+    bloom.addColorStop(1,'rgba(110,135,210,0)');
+    pen.fillStyle=bloom;
+    pen.beginPath();
+    for(let i=0;i<=steps;i++){
+      const f=i/steps,y=topY+(bottomY-topY)*f,edge=
+        w*roadWidth*.005*f*.15+.5+(Math.sin(y*.09+t*6)*.014+Math.sin(y*.21-t*4)*.007)*w*f;
+      pen.lineTo(cx+edge,y);
+    }
+    for(let i=steps;i>=0;i--){
+      const f=i/steps,y=topY+(bottomY-topY)*f,edge=
+        w*roadWidth*.005*f*.15+.5+(Math.sin(y*.09+t*6)*.014+Math.sin(y*.21-t*4)*.007)*w*f;
+      pen.lineTo(cx-edge,y);
+    }
+    pen.closePath();
+    pen.globalAlpha=Math.min(1,fade*.55*wet);
+    pen.fill();
+  }
   channels.sort((a,b)=>a.width-b.width);
+  // Thin forks first, so the main channel stays on top. A wide blue halo sits
+  // behind a narrow hot white core, like an overexposed discharge in air.
+  pen.strokeStyle='#dcebff';pen.shadowColor='#7fa8ff';pen.shadowBlur=h*.028;
+  for(const c of channels){
+    pen.beginPath();
+    pen.moveTo(c.pts[0][0],c.pts[0][1]);
+    for(let i=1;i<c.pts.length;i++)pen.lineTo(c.pts[i][0],c.pts[i][1]);
+    pen.globalAlpha=Math.min(1,fade*c.alpha*.28);
+    pen.lineWidth=c.width*3.2;
+    pen.stroke();
+  }
+  pen.strokeStyle='#f6fbff';pen.shadowColor='#cfe3ff';pen.shadowBlur=h*.009;
   for(const c of channels){
     pen.beginPath();
     pen.moveTo(c.pts[0][0],c.pts[0][1]);
@@ -227,6 +279,47 @@ function splashes(w,h,t,horizon,count,alpha,wet=0){
       }
     }
   }
+}
+// Raindrops striking the wet road open short-lived ripple rings that shrink
+// with distance, so the road surface reads as water rather than a still mirror.
+function roadRipples(w,h,t,horizon,widthPercent,density,wet,amount){
+  if(horizon>=1||wet<=0||amount<=0||density<=0)return;
+  const top=horizon*h, span=h-top, unit=h/720;
+  ctx.save();
+  ctx.strokeStyle='#dcefff';
+  const count=Math.round(density*1.15);
+  for(let i=0;i<count;i++){
+    const [a,b,c]=particles[i];
+    const period=.52+.86*c;
+    const clock=t/period+a*7;
+    const cycle=Math.floor(clock), phase=wrap(clock);
+    if(phase>=.62)continue;
+    const [u,v]=cloud[(i*173+cycle*977)%cloud.length];
+    const z=Math.pow(.08+.92*v,1.7);
+    const y=top+span*(.04+.96*z);
+    const half=w*widthPercent*.005*(y-top)/span;
+    const x=w*.5+(u*2-1)*half*.92;
+    const r=unit*(1.4+z*7.5)*phase;
+    const fade=1-phase/.62;
+    ctx.globalAlpha=Math.min(1,amount*wet*fade*fade*(.45+.4*b));
+    ctx.lineWidth=Math.max(.35,unit*(.55+z*.5));
+    ctx.beginPath();
+    ctx.ellipse(x,y,r,r*(.18+.26*z),0,0,Math.PI*2);
+    ctx.stroke();
+    if(phase<.26){
+      const p=phase/.26;
+      ctx.globalAlpha=Math.min(1,amount*wet*(1-p)*(.5+.35*b));
+      ctx.fillStyle='#e6f4ff';
+      ctx.beginPath();
+      ctx.ellipse(x,y,r*.16*(1+p),r*(.1+.22*z)*p*.8,0,0,Math.PI*2);
+      ctx.fill();
+      ctx.beginPath();
+      ctx.moveTo(x,y);
+      ctx.lineTo(x,y-r*(.5+p*1.1));
+      ctx.stroke();
+    }
+  }
+  ctx.restore();
 }
 const foreground=foregroundEditor(canvas,draw,()=>{stop();compare(false)});
 const reflectRoad=makeRoad();
@@ -279,7 +372,7 @@ function applyShake(w,h,settings){
 }
 // Filmic finish: soft highlight bloom, corner vignette and fine grain. All
 // steps depend only on the frame time and pixels, so seeking reproduces them.
-const bloomA=document.createElement('canvas'), bloomB=document.createElement('canvas'), bloomC=document.createElement('canvas');
+const bloomA=document.createElement('canvas'), bloomB=document.createElement('canvas'), bloomC=document.createElement('canvas'), bloomD=document.createElement('canvas');
 let vignette=null, vignetteKey='';
 const grainTile=(()=>{
   const tile=document.createElement('canvas');tile.width=tile.height=128;
@@ -297,10 +390,10 @@ const grainTile=(()=>{
 function applyFinish(w,h,t){
   const bw=Math.max(64,Math.round(w/8)), bh=Math.max(36,Math.round(h/8));
   if(bloomA.width!==bw||bloomA.height!==bh){
-    bloomA.width=bloomB.width=bloomC.width=bw;
-    bloomA.height=bloomB.height=bloomC.height=bh;
+    bloomA.width=bloomB.width=bloomC.width=bloomD.width=bw;
+    bloomA.height=bloomB.height=bloomC.height=bloomD.height=bh;
   }
-  const a=bloomA.getContext('2d'), b=bloomB.getContext('2d'), c=bloomC.getContext('2d');
+  const a=bloomA.getContext('2d'), b=bloomB.getContext('2d'), c=bloomC.getContext('2d'), d=bloomD.getContext('2d');
   a.globalCompositeOperation='source-over';a.clearRect(0,0,bw,bh);
   a.drawImage(canvas,0,0,bw,bh);
   b.globalCompositeOperation='source-over';b.clearRect(0,0,bw,bh);
@@ -312,11 +405,21 @@ function applyFinish(w,h,t){
   if('filter' in c)c.filter='blur('+Math.max(1,bw/64)+'px)';
   c.drawImage(bloomB,0,0);
   c.filter='none';
+  // Halation: only the hottest highlights bleed a faint warm fringe, like film.
+  d.globalCompositeOperation='source-over';d.clearRect(0,0,bw,bh);
+  if('filter' in d)d.filter='blur('+Math.max(.6,bw/110)+'px)';
+  d.drawImage(bloomB,0,0);
+  d.filter='none';
+  d.globalCompositeOperation='source-in';
+  d.fillStyle='#ff895e';d.fillRect(0,0,bw,bh);
+  d.globalCompositeOperation='source-over';
   ctx.save();
   ctx.setTransform(1,0,0,1,0,0);
   ctx.globalCompositeOperation='screen';
   ctx.globalAlpha=.5;
   ctx.drawImage(bloomC,0,0,w,h);
+  ctx.globalAlpha=.12;
+  ctx.drawImage(bloomD,0,0,w,h);
   ctx.globalCompositeOperation='source-over';
   const key=w+'x'+h;
   if(vignetteKey!==key){
@@ -378,11 +481,13 @@ function draw(){
   }
   const reflectionKey=video.readyState>=2?'v'+video.currentTime:skyLayer?null:'s'+sceneVersion;
   reflectRoad(ctx,t,horizon,widthPercent,snow?cover.value*.01:surfaceWet,snow,reflectionKey,flashLight);
+  if(!snow&&ground<100&&speed>0&&surfaceWet>0)
+    roadRipples(w,h,t,horizon,widthPercent,density,surfaceWet,opacity*.01*blend);
   const fog=ctx.createLinearGradient(0,0,0,h);
   fog.addColorStop(0,'#aec2d6aa');fog.addColorStop(horizon,'#c4d5e7');fog.addColorStop(1,'#a4bed733');
   const fogAlpha=mist/100*(1-.34*blend);
   ctx.globalAlpha=fogAlpha;ctx.fillStyle=fog;ctx.fillRect(0,0,w,h);
-  if($('#bolt').checked)lightning(w,h,t,horizon);
+  if($('#bolt').checked)lightning(w,h,t,horizon,false,ctx,surfaceWet,widthPercent);
   // Sample the scene light before the drops are painted. Reading the canvas
   // back later would also wait for every rain tile already queued on the GPU.
   const particlesVisible=blend>0 || clumps;

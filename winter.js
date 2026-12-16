@@ -76,23 +76,30 @@ function pendantIce(ctx,shape,t,gain,center,wind){
 function frostBranches(age,length,seed,line){
   const front=Math.min(length,Math.max(0,age));
   if(!front)return;
-  line(0,0,0,front,1.25);
-  for(let j=1;j<19;j++){
-    const root=length*j/20;
+  // A tapering spine with finer side branches and twigs at the growing edge.
+  for(let s=0;s<4;s++){
+    const a=front*s/4,b=front*(s+1)/4;
+    if(b<=a)break;
+    line(0,a,0,b,[1.35,1.05,.8,.58][s]);
+  }
+  const branches=26;
+  for(let j=1;j<=branches;j++){
+    const root=length*j/(branches+1);
     if(root>front)break;
     for(const sign of [-1,1]){
       const [a,b,c]=cloud[(seed*197+j*43+sign+1)%cloud.length];
-      const limit=(length-root)*(.15+.32*a);
-      const side=Math.min(limit,Math.max(0,(age-root-2*b)*.77));
+      const limit=(length-root)*(.12+.34*a);
+      const side=Math.min(limit,Math.max(0,(age-root-1.1*b)*.78));
       if(!side)continue;
-      const dx=sign*.866025;
-      line(0,root,dx*side,root+.5*side,.94);
-      for(let k=1;k<=6;k++){
-        const from=k*limit/7;
+      const dx=sign*(.72+.22*a),dy=.48+.14*c;
+      line(0,root,dx*side,root+dy*side,.76);
+      const twigs=Math.max(2,Math.round(3+b*4));
+      for(let k=1;k<=twigs;k++){
+        const from=k*side/(twigs+1);
         if(from>=side)break;
-        const arm=Math.min((limit-from)*(.1+c*.24),side-from);
-        line(dx*from,root+.5*from,dx*from,root+.5*from+arm,.52);
-        if(b>.46)line(dx*from,root+.5*from,dx*(from+arm),root+.5*(from-arm),.42);
+        const arm=Math.min((limit-from)*(.12+.3*c),side-from)*(.55+.65*b);
+        line(dx*from,root+dy*from,dx*from,root+dy*from+arm,.5);
+        if(b>.4)line(dx*from,root+dy*from,dx*(from+arm*.9),root+dy*from-arm*.35,.4);
       }
     }
   }
@@ -108,7 +115,7 @@ function frostLayer(p,w,t,gain,center){
   p.globalCompositeOperation='screen';
   // Batch the fine strokes by width; tens of thousands of individual
   // strokes make timeline scrubbing disproportionately expensive.
-  const paths=[new Path2D(),new Path2D(),new Path2D()];
+  const paths=[new Path2D(),new Path2D(),new Path2D(),new Path2D()];
   for(let i=0;i<138;i++){
     const [a,b,c,d,e,f]=cloud[i];
     const x=wrap(a+center-.5)*w,y=c>.5?720:0;
@@ -117,16 +124,17 @@ function frostLayer(p,w,t,gain,center){
     const length=38+221*b**2;
     const reach=length*(1-Math.exp(-Math.max(0,t+1.1-f*3.6)*(.18+.35*e)));
     frostBranches(reach,length,i,(u,v,r,s,width)=>{
-      const path=paths[width>1?2:width>.6?1:0];
+      const path=paths[width>1.15?3:width>.72?2:width>.52?1:0];
       path.moveTo(x+u*cs-v*sn,y+u*sn+v*cs);
       path.lineTo(x+r*cs-s*sn,y+r*sn+s*cs);
     });
   }
-  p.strokeStyle='#e4f8ff';
-  paths.forEach((path,i)=>{
-    p.globalAlpha=gain*(.53+.085*i);
-    p.lineWidth=[.52,.86,1.4][i];p.stroke(path);
-  });
+  p.strokeStyle='#e4f8ff';p.lineJoin='round';p.lineCap='round';
+  // Soft icy glow under finer, brighter crystal lines.
+  [2.5,1].forEach((scale,pass)=>paths.forEach((path,i)=>{
+    p.globalAlpha=gain*(pass?.42+.085*i:.085);
+    p.lineWidth=[.42,.62,.88,1.25][i]*scale;p.stroke(path);
+  }));
 }
 
 // A shallow sliding slab on a constant slope. Basal friction opposes
