@@ -145,12 +145,13 @@ function lightning(w,h,t,horizon,glowOnly=false,pen=ctx){
   const cloudy=$('#phenomenon').value==='clouds'&&+$('#fxGain').value>0;
   const {event,age,light,fraction}=stormEvent(t,cloudy?+$('#fxX').value*.01:.73);
   if(!light)return;
+  const flicker=1+.3*Math.exp(-age*9)*Math.sin(age*140);
   const x=w*fraction;
   pen.save();
   pen.globalCompositeOperation='screen';
   const glow=pen.createRadialGradient(x,0,0,x,0,w*.85);
   glow.addColorStop(0,'#e5eaff');glow.addColorStop(1,'#586db4');
-  pen.globalAlpha=.68*light;pen.fillStyle=glow;pen.fillRect(0,0,w,h);
+  pen.globalAlpha=Math.min(1,.68*light*flicker);pen.fillStyle=glow;pen.fillRect(0,0,w,h);
   if(glowOnly){pen.restore();return}
   let k=event*53+1;
   const rnd=()=>particles[k++%5000][0];
@@ -178,7 +179,9 @@ function lightning(w,h,t,horizon,glowOnly=false,pen=ctx){
   }
   const start=cloudy?Math.min(.16,horizon*.4):0;
   bolt(x,h*start,(rnd()-.5)*.36,h*(horizon-start)-h*.02,h*.0034,3,1);
-  const fade=Math.exp(-age*8);
+  // A real return stroke flickers as the channel re-ignites. The pulse is a
+  // pure function of the flash age, so seeking reproduces it exactly.
+  const fade=Math.exp(-age*8)*flicker;
   pen.strokeStyle='#ecfaff';pen.shadowColor='#9cbfff';pen.shadowBlur=h*.02;
   pen.lineCap='round';pen.lineJoin='round';
   // Thin forks first, so the main channel stays on top.
@@ -286,7 +289,7 @@ function draw(){
       {t,pendants,dry:true,fogAlpha:0,fog:'#000',bolt:$('#bolt').checked,horizon:.72});
     if(!attached&&['ice','frost'].includes(fx))weatherLayer(ctx,fx,t,strength,center);
     applyShake(w,h,sliders.map(s=>+s.value));
-    foreground.guide(ctx);return;
+    foreground.guide(ctx);historySchedule();return;
   }
   const settings=sliders.map(s=>+s.value);
   if(eyeMode&&!snow){settings[8]=9;settings[10]=0;settings[11]=5}
@@ -350,6 +353,7 @@ function draw(){
   if(!snow)wetLens(ctx,t,optics,cloud,settings[10]*.01,wind);
   applyShake(w,h,settings);
   foreground.guide(ctx);
+  historySchedule();
 }
 const stamp=n=>Math.floor(n/60)+':'+(n%60).toFixed(2).padStart(5,'0');
 function refresh(){
@@ -398,7 +402,14 @@ function compare(value){
 }
 $('#compare').onclick=()=>compare(!original);
 document.addEventListener('keydown',e=>{
-  if(e.defaultPrevented||e.ctrlKey||e.metaKey)return;
+  if(e.defaultPrevented)return;
+  if((e.ctrlKey||e.metaKey)&&!e.altKey&&/^[zy]$/i.test(e.key)){
+    if(e.target.closest('input[type=text],textarea'))return;
+    e.preventDefault();
+    historyApply(e.key.toLowerCase()==='y'||e.shiftKey?1:-1);
+    return;
+  }
+  if(e.ctrlKey||e.metaKey)return;
   if(e.target.closest('input,select,textarea,button,summary,video,a'))return;
   if($('#play').disabled)return;
   if(e.code==='Space'){e.preventDefault();running?stop():play()}
@@ -448,6 +459,7 @@ function switchSource(src,label){
   roadSettings();
   $('#name').textContent=label;$('#msg').textContent='';
   video.src=src;
+  if(editHistory.ready)historyReset();
 }
 $('#file').onchange=e=>{
   const f=e.target.files[0];if(!f)return;
@@ -487,6 +499,7 @@ async function openGondola(swing,crossing=false){
     });
     if(mediaRequest!==request)return;
     applyWeatherProfile(data);
+    historyReset();
     $('#rotateTrack').checked=swing;
     $('#excludeNear').checked=true;
     $('#maskPanel').open=true;
@@ -497,6 +510,7 @@ async function openGondola(swing,crossing=false){
 let audio, destination;
 function lock(value){
   document.querySelectorAll('button,input,select').forEach(el=>el.disabled=value);
+  if(!value&&typeof historyButtons==='function')historyButtons();
 }
 $('#save').onclick=async()=>{
   foreground.cancel();$('#guide').checked=false;stop();lock(true);compare(false);
@@ -540,7 +554,7 @@ async function exportMp4(){
   const wasTracking=trackingActive;
   try{
     if(typeof VideoEncoder!=='function')throw new Error('このブラウザーは MP4 書き出しに対応していません。');
-    const fps=30, start=from, end=to;
+    const fps=+$('#mp4Fps').value, bitrate=+$('#mp4Quality').value, start=from, end=to;
     if(end-start<.05)throw new Error('書き出し区間が短すぎます。');
     const count=Math.ceil((end-start)*fps-1e-7);
     // H.264 needs even dimensions. Odd canvases are padded by one pixel.
@@ -549,7 +563,7 @@ async function exportMp4(){
     const pen=even.getContext('2d');
     let config=null;
     for(const codec of ['avc1.640028','avc1.4d0028','avc1.42001f']){
-      const option={codec,width:even.width,height:even.height,bitrate:16000000,framerate:fps,avc:{format:'avc'}};
+      const option={codec,width:even.width,height:even.height,bitrate,framerate:fps,avc:{format:'avc'}};
       const support=await VideoEncoder.isConfigSupported(option).catch(()=>null);
       if(support?.supported){config=support.config??option;break}
     }
@@ -573,7 +587,7 @@ async function exportMp4(){
       pos=time;draw();
       pen.drawImage(canvas,0,0);
       const frame=new VideoFrame(even,{timestamp:Math.round(i/fps*1e6),duration:Math.round(1e6/fps)});
-      encoder.encode(frame,{keyFrame:i%60===0});
+      encoder.encode(frame,{keyFrame:i%(fps*2)===0});
       frame.close();
       while(encoder.encodeQueueSize>6)await new Promise(resolve=>setTimeout(resolve,1));
       if(i%4===0){msg.textContent='MP4 を書き出し中です。'+Math.round(i/count*100)+'%';await new Promise(resolve=>setTimeout(resolve,0))}
@@ -623,7 +637,7 @@ async function exportMp4(){
     setTimeout(()=>URL.revokeObjectURL(link.href),60000);
     trackingActive=wasTracking;
     seek(from);
-    msg.textContent='MP4 書き出し完了'+(audio?'（音声あり）':'（音声なし）');
+    msg.textContent='MP4 書き出し完了（'+fps+' fps'+(audio?'・音声あり':'・音声なし')+'）';
   }catch(error){
     trackingActive=wasTracking;
     msg.textContent='MP4 書き出し失敗 '+error.message;
@@ -651,6 +665,46 @@ $('#whiteout').onclick=()=>{
   });
   realism.value=100;$('#level').value='100%';draw();
 };
+// Undo and redo for weather settings. A short pause groups a slider drag into
+// one step, and each snapshot is the same JSON profile that the editor saves.
+var editHistory={stack:[],index:-1,timer:0,lock:false,ready:false};
+function historyCommit(){
+  if(!editHistory||editHistory.lock||!editHistory.ready)return;
+  const snap=JSON.stringify(weatherProfile());
+  if(editHistory.index>=0&&editHistory.stack[editHistory.index]===snap)return;
+  editHistory.stack.length=editHistory.index+1;
+  editHistory.stack.push(snap);
+  if(editHistory.stack.length>50)editHistory.stack.shift();
+  editHistory.index=editHistory.stack.length-1;
+  historyButtons();
+}
+function historySchedule(){
+  if(!editHistory||editHistory.lock||!editHistory.ready)return;
+  clearTimeout(editHistory.timer);
+  editHistory.timer=setTimeout(historyCommit,260);
+}
+function historyButtons(){
+  $('#undo').disabled=editHistory.index<=0;
+  $('#redo').disabled=editHistory.index>=editHistory.stack.length-1;
+}
+function historyApply(delta){
+  clearTimeout(editHistory.timer);
+  const next=editHistory.index+delta;
+  if(next<0||next>=editHistory.stack.length)return;
+  editHistory.index=next;
+  editHistory.lock=true;
+  try{applyWeatherProfile(JSON.parse(editHistory.stack[next]));}catch{}
+  editHistory.lock=false;
+  historyButtons();
+}
+function historyReset(){
+  clearTimeout(editHistory.timer);
+  editHistory.stack=[JSON.stringify(weatherProfile())];
+  editHistory.index=0;
+  historyButtons();
+}
+$('#undo').onclick=()=>historyApply(-1);
+$('#redo').onclick=()=>historyApply(1);
 preset(false);selectView(false);refresh();
 document.querySelectorAll('[data-clip]').forEach(button=>{
   button.onclick=()=>{
@@ -693,6 +747,7 @@ async function openLandscape(bridgeView,winter=false){
     if(profile)applyWeatherProfile(profile);
     compare(false);
     refresh();
+    historyReset();
   }catch(error){$('#msg').textContent=error.message}
   finally{lock(false)}
 }

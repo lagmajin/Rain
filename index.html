@@ -4,7 +4,7 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Rain Studio</title>
 <style>
-*{box-sizing:border-box}body{margin:0;background:#101215;color:#e2e6eb;font:14px system-ui;--a:#99e8d6}header,footer,.row{display:flex;align-items:center;gap:14px}header{padding:16px 3%;border-bottom:1px solid #31353b}strong{font-size:21px;letter-spacing:2px}i{color:var(--a);font-size:24px}small,output,time{font:12px monospace;color:#aeb9c6}button,.file{cursor:pointer;border:1px solid #383f46;background:#22272e;color:inherit;font:inherit;border-radius:7px;padding:9px 16px}button:hover,.file:hover{border-color:var(--a)}.active,#save{background:var(--a);color:#102824;font-weight:bold}main{display:grid;grid-template-columns:minmax(0,1fr) 300px;max-width:1800px;margin:auto}section,aside{padding:26px}aside{background:#191c21;border-left:1px solid #31353b;min-height:90vh}canvas{display:block;width:100%;height:min(56vh,49vw);object-fit:contain;background:#080a0c;margin:16px 0}input{accent-color:var(--a);width:100%;margin:10px 0;cursor:pointer}output,#save,#info,#reset{margin-left:auto}h3{margin:26px 0 16px;font-size:14px}aside label{display:block;margin:18px 0}.row button{flex:1}#seek{height:24px}footer{margin-top:18px}#name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}#reset{font-size:12px}#msg{color:var(--a);margin-top:14px}button:disabled{opacity:.5}
+*{box-sizing:border-box}body{margin:0;background:#101215;color:#e2e6eb;font:14px system-ui;--a:#99e8d6}header,footer,.row{display:flex;align-items:center;gap:14px}header{padding:16px 3%;border-bottom:1px solid #31353b}strong{font-size:21px;letter-spacing:2px}i{color:var(--a);font-size:24px}small,output,time{font:12px monospace;color:#aeb9c6}button,.file{cursor:pointer;border:1px solid #383f46;background:#22272e;color:inherit;font:inherit;border-radius:7px;padding:9px 16px}button:hover,.file:hover{border-color:var(--a)}.active,#save{background:var(--a);color:#102824;font-weight:bold}main{display:grid;grid-template-columns:minmax(0,1fr) 300px;max-width:1800px;margin:auto}section,aside{padding:26px}aside{background:#191c21;border-left:1px solid #31353b;min-height:90vh}canvas{display:block;width:100%;height:min(56vh,49vw);object-fit:contain;background:#080a0c;margin:16px 0}input{accent-color:var(--a);width:100%;margin:10px 0;cursor:pointer}output,#save,#info,#reset{margin-left:auto}h3{margin:26px 0 16px;font-size:14px}aside label{display:block;margin:18px 0}.row button{flex:1}#seek{height:24px}footer{margin-top:18px}#name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}#reset{font-size:12px}#msg{color:var(--a);margin-top:14px}button:disabled{opacity:.5}header select{background:#22272e;color:inherit;border:1px solid #383f46;border-radius:7px;padding:8px 6px;font:12px system-ui}#undo,#redo{padding:9px 11px;font-size:15px;line-height:1}
 #shortcuts{display:block;margin-top:12px;line-height:1.7}
 body.dropping::after{content:'ここにドロップして開く';position:fixed;inset:0;display:grid;place-items:center;background:#101215d9;color:var(--a);font-size:22px;letter-spacing:2px;z-index:10;pointer-events:none}@media(max-width:850px){main{display:block}aside{min-height:auto}header,footer{flex-wrap:wrap}section{padding:14px}header small{display:none}}
 /* Keep footage visible while the inspector scrolls. */
@@ -50,7 +50,7 @@ input:focus-visible,button:focus-visible,summary:focus-visible{outline:2px solid
 #maskPanel button:disabled{pointer-events:none}
 #maskPanel [hidden]{display:none}
 </style>
-<header><i>///</i><strong>RAIN</strong><small>WEATHER STUDIO</small><button id="save">↓ 書き出し</button><button id="saveMp4">↓ MP4 書き出し</button><label class="file">＋ 動画を開く<input hidden type="file" id="file" accept="video/*"></label></header>
+<header><i>///</i><strong>RAIN</strong><small>WEATHER STUDIO</small><button id="save">↓ 書き出し</button><button id="saveMp4">↓ MP4 書き出し</button><select id="mp4Fps" aria-label="MP4 フレームレート"><option value="30">30 fps</option><option value="60">60 fps</option></select><select id="mp4Quality" aria-label="MP4 画質"><option value="16000000">標準画質</option><option value="28000000">高画質</option></select><label class="file">＋ 動画を開く<input hidden type="file" id="file" accept="video/*"></label></header>
 <main><section>
 <div class="row" style="flex-wrap:wrap"><span id="name">サンプル風景　／　霧の山脈</span><button id="scene">橋の写真で試す</button><button id="cabin">動くゴンドラ</button><button id="swing">揺れるゴンドラ</button><button id="crossing">すれ違い</button><button id="winter">雪の橋</button><small id="info"></small></div>
 <canvas width="1280" height="720"></canvas>
@@ -78,7 +78,7 @@ input:focus-visible,button:focus-visible,summary:focus-visible{outline:2px solid
 <p><small>背景　Bridge2 / Emil Persson (Humus), via three.js · <a style="color:var(--a)" href="https://creativecommons.org/licenses/by/3.0/">CC BY 3.0</a> · <a style="color:var(--a)" href="https://github.com/mrdoob/three.js/blob/dev/examples/textures/cube/Bridge2/negz.jpg">原画像</a>をトリミング・色調補正し気象効果を合成</small></p>
 </details>
 </section><aside>
-<div class="row">気象エフェクト<button style="flex:none" id="reset">初期化</button></div>
+<div class="row">気象エフェクト<button style="flex:none" id="undo" aria-label="元に戻す" title="元に戻す (Ctrl+Z)">↶</button><button style="flex:none" id="redo" aria-label="やり直す" title="やり直す (Ctrl+Shift+Z)">↷</button><button style="flex:none" id="reset">初期化</button></div>
 <details style="margin-top:16px" id="maskPanel">
 <summary style="cursor:pointer">前景マスク・追従</summary>
 <p><small>手前の物体を囲むと、その奥の雨や雪が隠れます。0 m で粒をすべて隠します。</small></p>
@@ -186,7 +186,7 @@ input:focus-visible,button:focus-visible,summary:focus-visible{outline:2px solid
 <small id="groundHint">地平線を100%未満にすると路面が有効になります。</small>
 </div>
 </div>
-<small>WebM · 30 fps 目標 · リアルタイム収録<br>MP4 · 30 fps · 1 フレームずつ H.264 で符号化</small>
+<small>WebM · 30 fps 目標 · リアルタイム収録<br>MP4 · 30／60 fps · 1 フレームずつ H.264 で符号化</small>
 </aside></main>
 <script src="surface.js"></script>
 <script src="rain.js"></script>

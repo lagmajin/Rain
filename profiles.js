@@ -59,6 +59,7 @@ async function loadProfileFile(file){
     if(file.size>16*1024*1024)throw new Error('設定ファイルのサイズが大きすぎます。');
     const data=JSON.parse(await file.text());
     applyWeatherProfile(data);
+    historyCommit();
     msg.textContent='気象設定を読み込みました。';
   }catch{
     msg.textContent='Rain Studio の設定 JSON を選んでください。';
@@ -69,3 +70,8 @@ $('#loadProfile').onchange=async event=>{
   if(!file)return;
   try{await loadProfileFile(file)}finally{event.target.value=''}
 };
+// Start the undo history once the profile helpers above exist.
+if(typeof editHistory!=='undefined'){
+  editHistory.ready=true;
+  historyCommit();
+}
