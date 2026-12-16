@@ -3,7 +3,7 @@
 // A profile contains only rendering parameters. Source media and paths stay local.
 function weatherProfile(){
   return {
-    version:1, ...layerProfile(), ...($('#physics').checked?{physics:true}:{}), ...(+cover.value?{cover:+cover.value}:{}), ...(+shake.value?{shake:+shake.value}:{}), maskEnabled:$('#maskEnabled').checked, foreground:foreground.save(), weather:snow?'snow':'rain', eyeMode, lightning:$('#bolt').checked,
+    version:1, ...layerProfile(), ...($('#physics').checked?{physics:true}:{}), ...(+cover.value?{cover:+cover.value}:{}), ...(+shake.value?{shake:+shake.value}:{}), ...($('#finish').checked?{}:{finish:false}), maskEnabled:$('#maskEnabled').checked, foreground:foreground.save(), weather:snow?'snow':'rain', eyeMode, lightning:$('#bolt').checked,
     realism:+realism.value, variation:+variation.value, wet:+wet.value,
     roadWidth:+roadWidth.value, coherence:+coherence.value, settings:sliders.map(s=>+s.value)
   };
@@ -11,7 +11,7 @@ function weatherProfile(){
 
 function applyWeatherProfile(data){
   const valid=(v,control)=>Number.isFinite(v)&&v>=+control.min&&v<=+control.max;
-  if(!data || !validLayer(data.layer) || (data.physics!==undefined&&typeof data.physics!=='boolean') || (data.shake!==undefined&&!valid(data.shake,shake)) || typeof (data.maskEnabled??true)!=='boolean' || !foreground.valid(data.foreground??[]) || data.version!==1 || !['rain','snow'].includes(data.weather) ||
+  if(!data || !validLayer(data.layer) || (data.physics!==undefined&&typeof data.physics!=='boolean') || (data.shake!==undefined&&!valid(data.shake,shake)) || (data.finish!==undefined&&typeof data.finish!=='boolean') || typeof (data.maskEnabled??true)!=='boolean' || !foreground.valid(data.foreground??[]) || data.version!==1 || !['rain','snow'].includes(data.weather) ||
      typeof data.eyeMode!=='boolean' || typeof data.lightning!=='boolean' ||
      !valid(data.coherence??0,coherence) || !valid(data.realism,realism) || !valid(data.variation,variation) ||
      !valid(data.cover??0,cover) || !valid(data.wet,wet) || !valid(data.roadWidth,roadWidth) ||
@@ -28,6 +28,7 @@ function applyWeatherProfile(data){
   });
   setLayer(data.layer);
   $('#physics').checked=data.physics===true;
+  $('#finish').checked=data.finish!==false;
   $('#bolt').checked=data.lightning;
   realism.value=data.realism;
   $('#level').value=realism.value+'%';

@@ -49,7 +49,7 @@ function makeRoad(){
       }
     }
   }
-  return function surface(target,t,horizon,width,strength,snow=false,sourceKey=null){
+  return function surface(target,t,horizon,width,strength,snow=false,sourceKey=null,flash=0){
     if(horizon>=1||strength<=0)return;
     const {width:w,height:h}=canvas;
     const line=horizon*h;
@@ -66,7 +66,8 @@ function makeRoad(){
     const out=ctx.createImageData(w,h), dst=out.data;
     for(let y=Math.ceil(line)+1;y<h;y++){
       const distance=(y-line)/h;
-      const ripple=Math.sin(t*6+y*.85)*.45;
+      const ripple=Math.sin(t*6+y*.85)*.45+Math.sin(t*3.1+y*1.7)*.22;
+      const fade=Math.min(1,(y-line)/14);
       // The source above the horizon is finite. Compress distant highlights
       // and fade the reflection toward the nearest part of the road.
       const sky=line*Math.exp(-(y-line)/line);
@@ -88,12 +89,20 @@ function makeRoad(){
           dst[i*4+3]=255*amount*edge*Math.min(1,(y-line)/14)*(.58+.39*mask[i]);
           continue;
         }
-        const v=Math.max(0,Math.min(h-1,Math.round(sky+rough*14+ripple)));
+        const raw=Math.min(1,Math.max(0,(mask[i]/fade-.27)/.64));
+        // Puddles mirror the scene; damp asphalt keeps more of its own tone.
+        const pool=raw*raw*(3-2*raw);
+        const source=sky+rough*16+ripple;
+        const v=Math.max(0,Math.min(h-1,Math.round(source)));
+        const v2=Math.max(0,Math.min(h-1,Math.round(source+2.2)));
         const u=Math.max(0,Math.min(w-1,Math.round(x+rough*5+ripple)));
-        const k=4*(v*w+u);
-        const fresnel=(.57-.48*distance)*mask[i];
+        const k=4*(v*w+u), k2=4*(v2*w+u);
+        const fresnel=(.57-.48*distance)*fade*(.10+.88*pool);
+        const shimmer=flash*fade*(.25+.75*pool);
         for(let c=0;c<3;c++){
-          dst[4*i+c]=data[4*i+c]*.68*(1-fresnel)+data[k+c]*fresnel;
+          // A short vertical average softens the reflection like wet asphalt.
+          const reflected=(data[k+c]*.66+data[k2+c]*.34)*(1+shimmer*1.4);
+          dst[4*i+c]=data[4*i+c]*.68*(1-fresnel)+reflected*fresnel+shimmer*(c===2?26:20);
         }
         dst[4*i+3]=255*Math.min(1,(y-line)/10);
       }
@@ -124,6 +133,13 @@ function impactSpray(ctx,x,y,pixels,elapsed,mm,wind,opacity,wet,seed){
       ctx.beginPath();
       ctx.ellipse(x,y,r*.42,r*.16,0,0,Math.PI*2);
       ctx.fill();
+    }
+    if(age>.22){
+      const q=(age-.22)/.78;
+      ctx.globalAlpha=opacity*wet*(1-q)*.34;
+      ctx.beginPath();
+      ctx.ellipse(x,y,r*1.55,r*Math.min(.72,pixels*.0017)*1.55,0,0,Math.PI*2);
+      ctx.stroke();
     }
   }
   ctx.globalAlpha=opacity*energy*(1-age)*.78;

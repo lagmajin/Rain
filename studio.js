@@ -197,7 +197,7 @@ function lightning(w,h,t,horizon,glowOnly=false,pen=ctx){
   }
   pen.restore();
 }
-function splashes(w,h,t,horizon,count,alpha){
+function splashes(w,h,t,horizon,count,alpha,wet=0){
   ctx.strokeStyle='#dbedff';
   for(let i=0;i<count*5;i++){
     const [a,b,c]=particles[i];
@@ -215,6 +215,17 @@ function splashes(w,h,t,horizon,count,alpha){
       ctx.moveTo(x+dx,y+dy);ctx.lineTo(x+dx+.4,y+dy+r*1.5);
     }
     ctx.stroke();
+    if(wet>0){
+      // A wet surface answers with a second, slower ripple ring.
+      const q=Math.max(0,(p-.18)/.82);
+      if(q>0){
+        ctx.globalAlpha=alpha*wet*(1-q)*.4;
+        ctx.lineWidth=Math.max(.35,r*.5);
+        ctx.beginPath();
+        ctx.ellipse(x,y,13*r*q,2.4*r*q,0,0,Math.PI*2);
+        ctx.stroke();
+      }
+    }
   }
 }
 const foreground=foregroundEditor(canvas,draw,()=>{stop();compare(false)});
@@ -266,6 +277,64 @@ function applyShake(w,h,settings){
   ctx.drawImage(shakeBuffer,-w/2,-h/2);
   ctx.restore();
 }
+// Filmic finish: soft highlight bloom, corner vignette and fine grain. All
+// steps depend only on the frame time and pixels, so seeking reproduces them.
+const bloomA=document.createElement('canvas'), bloomB=document.createElement('canvas'), bloomC=document.createElement('canvas');
+let vignette=null, vignetteKey='';
+const grainTile=(()=>{
+  const tile=document.createElement('canvas');tile.width=tile.height=128;
+  const pen=tile.getContext('2d'), img=pen.createImageData(128,128);
+  let s=9187;
+  for(let i=0;i<128*128;i++){
+    s=s*16807%2147483647;
+    const v=(s/2147483647-.5)*90;
+    img.data[i*4]=img.data[i*4+1]=img.data[i*4+2]=128+v;
+    img.data[i*4+3]=255;
+  }
+  pen.putImageData(img,0,0);
+  return tile;
+})();
+function applyFinish(w,h,t){
+  const bw=Math.max(64,Math.round(w/8)), bh=Math.max(36,Math.round(h/8));
+  if(bloomA.width!==bw||bloomA.height!==bh){
+    bloomA.width=bloomB.width=bloomC.width=bw;
+    bloomA.height=bloomB.height=bloomC.height=bh;
+  }
+  const a=bloomA.getContext('2d'), b=bloomB.getContext('2d'), c=bloomC.getContext('2d');
+  a.globalCompositeOperation='source-over';a.clearRect(0,0,bw,bh);
+  a.drawImage(canvas,0,0,bw,bh);
+  b.globalCompositeOperation='source-over';b.clearRect(0,0,bw,bh);
+  b.drawImage(bloomA,0,0);
+  // Squaring the small copy keeps mostly highlights, then blur spreads them.
+  b.globalCompositeOperation='multiply';b.drawImage(bloomA,0,0);
+  b.globalCompositeOperation='source-over';
+  c.globalCompositeOperation='source-over';c.clearRect(0,0,bw,bh);
+  if('filter' in c)c.filter='blur('+Math.max(1,bw/64)+'px)';
+  c.drawImage(bloomB,0,0);
+  c.filter='none';
+  ctx.save();
+  ctx.setTransform(1,0,0,1,0,0);
+  ctx.globalCompositeOperation='screen';
+  ctx.globalAlpha=.5;
+  ctx.drawImage(bloomC,0,0,w,h);
+  ctx.globalCompositeOperation='source-over';
+  const key=w+'x'+h;
+  if(vignetteKey!==key){
+    vignette=ctx.createRadialGradient(w/2,h*.48,Math.min(w,h)*.34,w/2,h*.48,Math.hypot(w,h)*.62);
+    vignette.addColorStop(0,'rgba(0,0,0,0)');
+    vignette.addColorStop(.62,'rgba(0,0,0,.05)');
+    vignette.addColorStop(1,'rgba(8,12,18,.4)');
+    vignetteKey=key;
+  }
+  ctx.globalAlpha=1;ctx.fillStyle=vignette;ctx.fillRect(0,0,w,h);
+  ctx.globalCompositeOperation='overlay';
+  ctx.globalAlpha=.11;
+  const frame=Math.floor(t*24);
+  ctx.translate((frame*37)%128-128,(frame*73)%128-128);
+  ctx.fillStyle=ctx.createPattern(grainTile,'repeat');
+  ctx.fillRect(-128,-128,w+256,h+256);
+  ctx.restore();
+}
 function draw(){
   showPrecipitation();
   flashLight=0;
@@ -303,8 +372,12 @@ function draw(){
   $('#groundHint').hidden=ground<100;
   // The reflection source is constant while the landscape is still and no
   // sky layer moves over it, so the readback can be reused between frames.
+  if($('#bolt').checked){
+    const cloudy=$('#phenomenon').value==='clouds'&&+$('#fxGain').value>0;
+    flashLight=stormEvent(t,cloudy?+$('#fxX').value*.01:.73).light;
+  }
   const reflectionKey=video.readyState>=2?'v'+video.currentTime:skyLayer?null:'s'+sceneVersion;
-  reflectRoad(ctx,t,horizon,widthPercent,snow?cover.value*.01:surfaceWet,snow,reflectionKey);
+  reflectRoad(ctx,t,horizon,widthPercent,snow?cover.value*.01:surfaceWet,snow,reflectionKey,flashLight);
   const fog=ctx.createLinearGradient(0,0,0,h);
   fog.addColorStop(0,'#aec2d6aa');fog.addColorStop(horizon,'#c4d5e7');fog.addColorStop(1,'#a4bed733');
   const fogAlpha=mist/100*(1-.34*blend);
@@ -348,7 +421,7 @@ function draw(){
       }
     }
   }
-  if(!snow&&ground<100&&speed>0)splashes(w,h,t,horizon,density,(1-blend)*opacity/100);
+  if(!snow&&ground<100&&speed>0)splashes(w,h,t,horizon,density,(1-blend)*opacity/100,surfaceWet);
   foreground.composite(ctx,(near,far)=>{
     if(particlesVisible)atmosphere(ctx,t,snow,settings,blend,optics,cloud,clumps,
       eyeMode,widthPercent,surfaceWet,coherence.value*.01,near,far,light,$('#physics').checked,flashLight);
@@ -357,6 +430,7 @@ function draw(){
   if(!attached&&['ice','frost'].includes(fx))weatherLayer(ctx,fx,t,strength,center);
   if(!snow)wetLens(ctx,t,optics,cloud,settings[10]*.01,wind);
   applyShake(w,h,settings);
+  if($('#finish').checked && density>0)applyFinish(w,h,t);
   foreground.guide(ctx);
   historySchedule();
 }
@@ -654,6 +728,7 @@ async function exportMp4(){
 $('#saveMp4').onclick=exportMp4;
 if(typeof VideoEncoder!=='function')$('#saveMp4').hidden=true;
 $('#bolt').onchange=draw;
+$('#finish').onchange=draw;
 for(const [name,index] of [['mixedWind',1],['mixedShutter',8],['mixedGround',7]]){
   const control=$('#'+name);
   control.oninput=()=>{
