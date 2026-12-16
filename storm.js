@@ -229,37 +229,57 @@ function makeMistBank(seed,r,g,b){
   ctx.putImageData(img,0,0);
   return tile;
 }
-// Soft beams of light through rain and mist. They drift with the wind and
-// brighten during lightning; dust uses a warm tint.
+// Distance-weighted airlight near the horizon fades distant foliage, hills
+// and road toward the sky colour. Driven by mist and the scene tone.
+function aerialPerspective(ctx,w,h,horizon,fogAlpha,tone=0){
+  const peak=Math.min(.55,fogAlpha*.85);
+  if(peak<=.004)return;
+  const col=tone===1?'150,166,188':tone===2?'214,186,146':'196,214,230';
+  const hy=Math.max(.02,Math.min(.98,horizon));
+  const g=ctx.createLinearGradient(0,0,0,h);
+  g.addColorStop(0,`rgba(${col},0)`);
+  if(hy>.46)g.addColorStop(hy-.46,`rgba(${col},0)`);
+  g.addColorStop(hy,`rgba(${col},${peak})`);
+  if(hy<.66)g.addColorStop(hy+.34,`rgba(${col},0)`);
+  g.addColorStop(1,`rgba(${col},0)`);
+  ctx.save();ctx.globalCompositeOperation='source-over';ctx.globalAlpha=1;
+  ctx.fillStyle=g;ctx.fillRect(0,0,w,h);ctx.restore();
+}
+
+// Soft beams of light through rain and mist. Near beams are wider, softer and
+// faster than far ones so the shafts read as volume between camera and scene.
 function lightShafts(ctx,w,h,t,horizon,fogAlpha,wind,tone,flash,boltX){
   const storm=tone===1,dust=tone===2;
-  const strength=Math.max(Math.min(.5,fogAlpha*.85),flash*.55);
+  const strength=Math.max(Math.min(.75,fogAlpha*1.15),flash*.55);
   if(strength<=.015)return;
   const unit=h/720,top=horizon*h;
   ctx.save();
   ctx.globalCompositeOperation='screen';
-  if('filter' in ctx)ctx.filter='blur('+Math.max(2,Math.round(7*unit))+'px)';
-  for(let i=0;i<6;i++){
+  for(let i=0;i<8;i++){
     const [a,b,c,d]=cloud[(i*37+11)%cloud.length];
-    const drift=wrap(a+t*(wind*.00018-.0015)*(.45+c)+.025*Math.sin(t*.23+i));
-    const x0=w*(.06+.88*drift);
-    const angle=(i%2?1:-1)*(.14+.24*b)+wind*.0005;
-    const len=h*(.55+.38*c),spread=w*(.03+.07*d);
+    const depth=.35+.65*((i*.618)%1);
+    const drift=wrap(a+t*(wind*.00018-.0015)*(.35+1.15*depth)+.025*Math.sin(t*.23+i));
+    const x0=w*(.04+.92*drift);
+    const angle=(i%2?1:-1)*(.12+.26*b)+wind*.0005;
+    const len=h*(.45+.45*c)*(.72+.45*depth);
+    const spread=w*(.022+.055*d)*(.7+1.1*depth);
     const pulse=.55+.45*Math.sin(t*.31+i*2.1)**2;
-    const alpha=strength*(.13+.14*pulse)*(storm?1.1:dust?.9:1);
+    const alpha=strength*(.18+.20*pulse)*(.55+.65*depth)*(storm?1.15:dust?.72:1.25);
     const x1=x0+Math.sin(angle)*len,y1=Math.min(h*1.08,top+len);
     const col=storm?'186,204,255':dust?'255,214,150':'220,236,255';
     const g=ctx.createLinearGradient(x0,0,x1,y1);
     g.addColorStop(0,`rgba(${col},0)`);
-    g.addColorStop(.16,`rgba(${col},${alpha})`);
-    g.addColorStop(.68,`rgba(${col},${alpha*.42})`);
+    g.addColorStop(.14,`rgba(${col},${alpha})`);
+    g.addColorStop(.62,`rgba(${col},${alpha*.42})`);
     g.addColorStop(1,`rgba(${col},0)`);
     ctx.fillStyle=g;
+    if('filter' in ctx)ctx.filter='blur('+Math.max(2,Math.round((4+9*depth)*unit))+'px)';
     const nx=Math.cos(angle)*spread,ny=Math.sin(angle)*spread;
     ctx.beginPath();
     ctx.moveTo(x0-nx*.16,0);ctx.lineTo(x0+nx*.16,0);
     ctx.lineTo(x1+nx,y1);ctx.lineTo(x1-nx,y1);ctx.closePath();ctx.fill();
   }
+  if('filter' in ctx)ctx.filter='blur('+Math.max(2,Math.round(6*unit))+'px)';
   if(flash>.02&&boltX!==null){
     for(let i=0;i<4;i++){
       const [a,b,c]=cloud[(i*53+7)%cloud.length];

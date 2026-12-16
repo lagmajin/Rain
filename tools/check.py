@@ -173,6 +173,25 @@ def check_static_frames(url,config):
         c=tab.evaluate('t=>frameSnap(t)',1.2)
         s=tab.evaluate('frameCompare',[a,c])
         assert s['max']>8 and s['changed']>20,s
+        # Mist, wetness and the bolt must drive the new light response.
+        tab.evaluate("()=>{sliders[6].value=0;sliders[6].oninput()}")
+        m0=tab.evaluate('t=>frameSnap(t)',1.2)
+        tab.evaluate("()=>{sliders[6].value=80;sliders[6].oninput()}")
+        m1=tab.evaluate('t=>frameSnap(t)',1.2)
+        s=tab.evaluate('frameCompare',[m0,m1])
+        assert s['max']>8 and s['changed']>20,('mist',s)
+        tab.evaluate("()=>{document.querySelector('#wet').value=0;document.querySelector('#wet').oninput()}")
+        w0=tab.evaluate('t=>frameSnap(t)',1.67)
+        tab.evaluate("()=>{document.querySelector('#wet').value=95;document.querySelector('#wet').oninput()}")
+        w1=tab.evaluate('t=>frameSnap(t)',1.67)
+        s=tab.evaluate('frameCompare',[w0,w1])
+        assert s['max']>8 and s['changed']>20,('wet',s)
+        tab.uncheck('#bolt')
+        n0=tab.evaluate('t=>frameSnap(t)',1.67)
+        tab.check('#bolt')
+        n1=tab.evaluate('t=>frameSnap(t)',1.67)
+        s=tab.evaluate('frameCompare',[n0,n1])
+        assert s['max']>8 and s['changed']>20,('bolt',s)
         assert not errors,errors
         browser.close()
 

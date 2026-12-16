@@ -163,6 +163,17 @@ function lightning(w,h,t,horizon,glowOnly=false,pen=ctx,wet=0,roadWidth=200){
   core.addColorStop(.35,'rgba(214,228,255,.55)');
   core.addColorStop(1,'rgba(140,166,246,0)');
   pen.globalAlpha=Math.min(1,.20*light*flicker);pen.fillStyle=core;pen.fillRect(0,0,w,h*.72);
+  // The strike also lights the terrain, foliage and mist near the horizon.
+  const groundGlow=pen.createRadialGradient(x,horizon*h,0,x,horizon*h,w*.65);
+  groundGlow.addColorStop(0,'rgba(214,230,255,.9)');
+  groundGlow.addColorStop(.35,'rgba(160,186,255,.42)');
+  groundGlow.addColorStop(1,'rgba(90,116,200,0)');
+  pen.globalAlpha=Math.min(1,.34*light*flicker);pen.fillStyle=groundGlow;pen.fillRect(0,0,w,h);
+  // The flash also lights the suspended mist and rain volume.
+  if(typeof mistBankStorm!=='undefined'&&mistBankStorm){
+    pen.globalAlpha=Math.min(.28,light*flicker*.22);
+    pen.drawImage(mistBankStorm,0,h*.08,w,h*.84);
+  }
   if(glowOnly){pen.restore();return}
   let k=event*53+1;
   const rnd=()=>particles[k++%5000][0];
@@ -387,7 +398,7 @@ const grainTile=(()=>{
   pen.putImageData(img,0,0);
   return tile;
 })();
-function applyFinish(w,h,t){
+function applyFinish(w,h,t,flash=0){
   const bw=Math.max(64,Math.round(w/8)), bh=Math.max(36,Math.round(h/8));
   if(bloomA.width!==bw||bloomA.height!==bh){
     bloomA.width=bloomB.width=bloomC.width=bloomD.width=bw;
@@ -421,6 +432,13 @@ function applyFinish(w,h,t){
   ctx.globalAlpha=.12;
   ctx.drawImage(bloomD,0,0,w,h);
   ctx.globalCompositeOperation='source-over';
+  // Brief exposure pullback during a lightning flash keeps highlights from
+  // clipping while the scene itself stays bright.
+  if(flash>.01){
+    const adapt=1-.10*Math.min(1,flash),v=Math.round(255*adapt);
+    ctx.save();ctx.globalCompositeOperation='multiply';ctx.globalAlpha=1;
+    ctx.fillStyle=`rgb(${v},${v},${Math.min(255,v+4)})`;ctx.fillRect(0,0,w,h);ctx.restore();
+  }
   const key=w+'x'+h;
   if(vignetteKey!==key){
     vignette=ctx.createRadialGradient(w/2,h*.48,Math.min(w,h)*.34,w/2,h*.48,Math.hypot(w,h)*.62);
@@ -479,13 +497,14 @@ function draw(){
     const cloudy=$('#phenomenon').value==='clouds'&&+$('#fxGain').value>0;
     flashLight=stormEvent(t,cloudy?+$('#fxX').value*.01:.73).light;
   }
+  const stormFog=fx==='clouds'&&strength>0,dustFog=fx==='dust'&&strength>0;
+  const boltX=$('#bolt').checked?w*stormEvent(t,stormFog?center:.73).fraction:null;
   const reflectionKey=video.readyState>=2?'v'+video.currentTime:skyLayer?null:'s'+sceneVersion;
-  reflectRoad(ctx,t,horizon,widthPercent,snow?cover.value*.01:surfaceWet,snow,reflectionKey,flashLight);
+  reflectRoad(ctx,t,horizon,widthPercent,snow?cover.value*.01:surfaceWet,snow,reflectionKey,flashLight,boltX);
   if(!snow&&ground<100&&speed>0&&surfaceWet>0)
     roadRipples(w,h,t,horizon,widthPercent,density,surfaceWet,opacity*.01*blend);
   const fog=ctx.createLinearGradient(0,0,0,h);
   // Storm haze is slate blue and dust haze is warm; fair weather stays pale.
-  const stormFog=fx==='clouds'&&strength>0,dustFog=fx==='dust'&&strength>0;
   if(stormFog){
     fog.addColorStop(0,'#8a98adc6');fog.addColorStop(horizon,'#9aa8b9');fog.addColorStop(1,'#7b8c9e52');
   }else if(dustFog){
@@ -496,7 +515,7 @@ function draw(){
   const fogAlpha=mist/100*(1-.34*blend);
   ctx.globalAlpha=fogAlpha;ctx.fillStyle=fog;ctx.fillRect(0,0,w,h);
   mistHaze(ctx,w,h,t,fogAlpha,wind,stormFog?1:dustFog?2:0);
-  const boltX=$('#bolt').checked?w*stormEvent(t,stormFog?center:.73).fraction:null;
+  aerialPerspective(ctx,w,h,horizon,fogAlpha,stormFog?1:dustFog?2:0);
   lightShafts(ctx,w,h,t,horizon,fogAlpha,wind,stormFog?1:dustFog?2:0,flashLight,boltX);
   if($('#bolt').checked)lightning(w,h,t,horizon,false,ctx,surfaceWet,widthPercent);
   // Sample the scene light before the drops are painted. Reading the canvas
@@ -546,7 +565,7 @@ function draw(){
   if(!attached&&['ice','frost'].includes(fx))weatherLayer(ctx,fx,t,strength,center);
   if(!snow)wetLens(ctx,t,optics,cloud,settings[10]*.01,wind);
   applyShake(w,h,settings);
-  if($('#finish').checked && density>0)applyFinish(w,h,t);
+  if($('#finish').checked && density>0)applyFinish(w,h,t,flashLight);
   foreground.guide(ctx);
   historySchedule();
 }

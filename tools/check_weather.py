@@ -69,6 +69,29 @@ with local_app() as url,sync_playwright() as pw:
     assert same(snap(1.72),before)
     page.uncheck('#bolt')
     assert different(snap(1.72),before)
+    # The haze and shaft passes must change with their inputs, not paint a
+    # constant overlay. Check them directly on a small offscreen frame.
+    state=page.evaluate("""()=>{
+      const c=document.createElement('canvas');c.width=160;c.height=90;
+      const x=c.getContext('2d');
+      const snap=()=>Array.from(x.getImageData(0,0,160,90).data);
+      const diff=(a,b)=>{let n=0,m=0;for(let i=0;i<a.length;i++){const d=Math.abs(a[i]-b[i]);if(d){n++;if(d>m)m=d}}return [n,m]};
+      const reset=()=>{x.fillStyle='#404850';x.fillRect(0,0,160,90);return snap()};
+      const base=reset();
+      aerialPerspective(x,160,90,.33,0,1);const hazeOff=snap();
+      aerialPerspective(x,160,90,.33,.5,1);const hazeOn=snap();
+      reset();
+      lightShafts(x,160,90,1.2,.33,0,20,0,0,null);const shaftOff=snap();
+      lightShafts(x,160,90,1.2,.33,.5,20,0,0,null);const shaftOn=snap();
+      reset();
+      lightShafts(x,160,90,1.2,.33,.5,20,0,.8,.5);const shaftFlash=snap();
+      reset();
+      lightShafts(x,160,90,1.2,.33,.5,20,2,0,null);const shaftDust=snap();
+      return {hazeOff:diff(base,hazeOff),hazeOn:diff(base,hazeOn),shaftOff:diff(base,shaftOff),shaftOn:diff(base,shaftOn),shaftFlash:diff(shaftOn,shaftFlash),shaftTone:diff(shaftOn,shaftDust)};
+    }""")
+    assert state['hazeOff'][1]==0 and state['hazeOn'][1]>8,state
+    assert state['shaftOff'][1]==0 and state['shaftOn'][1]>2,state
+    assert state['shaftFlash'][1]>2 and state['shaftTone'][1]>2,state
     assert not errors,errors
     print('Weather checks passed')
     b.close()

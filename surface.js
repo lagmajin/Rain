@@ -74,7 +74,7 @@ function makeRoad(){
       rows[j]=xs.length?Int16Array.from(xs):null;
     }
   }
-  return function surface(target,t,horizon,width,strength,snow=false,sourceKey=null,flash=0){
+  return function surface(target,t,horizon,width,strength,snow=false,sourceKey=null,flash=0,boltX=null){
     if(horizon>=1||strength<=0)return;
     const {width:w,height:h}=canvas;
     const line=horizon*h;
@@ -132,10 +132,14 @@ function makeRoad(){
         // Bright sky and foliage above the road stretch into vertical specular
         // streaks on the wet surface, strongest in the puddles.
         const streak=Math.max(0,data[k3+1]-142)/113*poolArr[i]*(.55+.35*Math.sin(y*.63+x*.11+rough*5));
+        // The discharge reflects as a rippled column at the strike position,
+        // strongest in puddles and fading toward the near road.
+        const boltCol=boltX!==null&&flash>0?Math.exp(-(((x-boltX*w)/(w*.12))**2)):0;
+        const boltRef=boltCol*flash*(.45+.55*poolArr[i])*(1-.35*(y-line)/(h-line))*(.82+.18*Math.sin(y*.9+t*7+x*.2));
         for(let c=0;c<3;c++){
           // A short vertical average softens the reflection like wet asphalt.
           const reflected=(data[k+c]*.66+data[k2+c]*.34)*(1+shimmer*1.4);
-          dst[4*i+c]=data[i*4+c]*.68*(1-fresnel)+reflected*fresnel+shimmer*(c===2?26:20)+streak*72;
+          dst[4*i+c]=data[i*4+c]*.68*(1-fresnel)+reflected*fresnel+shimmer*(c===2?26:20)+streak*72+boltRef*(c===2?150:125);
         }
         dst[4*i+3]=alphaWet;
       }
