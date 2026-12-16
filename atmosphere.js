@@ -72,7 +72,7 @@ function rainGroups(time,rate,density,variation,cloud){
 // a round-capped line look the same, and one stroke replaces thousands of
 // scaled drawImage calls and transforms.
 const streakBuckets=new Map();
-function atmosphere(ctx,t,snow,settings,blend,optics,cloud,variation=0,eyeMode=false,roadWidth=200,wet=0,coherence=0,near=0,far=Infinity,light=null,physics=false){
+function atmosphere(ctx,t,snow,settings,blend,optics,cloud,variation=0,eyeMode=false,roadWidth=200,wet=0,coherence=0,near=0,far=Infinity,light=null,physics=false,flash=0){
   streakBuckets.clear();
   const [density,wind,speed,size,opacity,blur,,ground,shutter,turbulence,,focusDistance]=settings;
   const gust=turbulence*.01;
@@ -182,7 +182,7 @@ function atmosphere(ctx,t,snow,settings,blend,optics,cloud,variation=0,eyeMode=f
         const stretch=Math.sqrt(1+(mx*mx+my*my)*.68);
         const k=.68/(stretch+1);
         const a11=1+k*mx*mx,a22=1+k*my*my,a12=k*mx*my;
-        ctx.globalAlpha=amount*lighting*(.54+.46*roll)*(.34+.9*b)/((1+focus*3.4)*stretch);
+        ctx.globalAlpha=Math.min(1,amount*lighting*(.54+.46*roll)*(.34+.9*b)/((1+focus*3.4)*stretch)*(1+flash*1.8));
         ctx.setTransform(cos*radius*a11-sin*ry*a12,sin*radius*a11+cos*ry*a12,
           cos*radius*a12-sin*ry*a22,sin*radius*a12+cos*ry*a22,u-dx*.5,centerY-dy*.5);
         ctx.drawImage(optics.flakes[i%16][focus<.07?0:focus<.21?1:2],-1,-1,2,2);
@@ -221,7 +221,8 @@ function atmosphere(ctx,t,snow,settings,blend,optics,cloud,variation=0,eyeMode=f
         // Real rain reads bright against dark scenery and turns into a faint
         // dark refraction against a bright sky. Use the scene behind the drop.
         const sky=Math.max(0,Math.min(1,(luminance-.32)/.48));
-        const intensity=amount*lighting*contrast*glint*(.48+.22*mm)*clarity*sheet*backlight*(1-.34*sky)*(eyeMode?1.7:1);
+        // A lightning flash lights the drops from behind as well as the scene.
+        const intensity=amount*lighting*contrast*glint*(.48+.22*mm)*clarity*sheet*backlight*(1-.34*sky)*(eyeMode?1.7:1)*(1+flash*2.4);
         const round=Math.min(1,Math.max(0,1.45-length/(radius*3)));
         if(round>0 && !contact){
           // Surface tension keeps small drops round. Large drops flatten slightly.

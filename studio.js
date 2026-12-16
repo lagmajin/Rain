@@ -33,7 +33,7 @@ const cloud=Array.from({length:9500},()=>Array.from({length:6},random));
 const realism=$('#realism');
 $('#physics').onchange=()=>{if($('#physics').checked && +realism.value===0){realism.value=100;$('#level').value='100%'}draw()};
 realism.oninput=()=>{$('#level').value=realism.value+'%';draw()};
-let useBridge=false;
+let useBridge=false, sceneVersion=0, flashLight=0;
 let snow=false, original=false, running=false, pos=0, from=0, to=10, lengthSec=10, last=0, recorder;
 const controls=[['密度',0,100],['風速',-100,100],['落下速度',10,200],['粒の大きさ',10,200],['不透明度',0,100],['被写界深度のぼけ',0,100],['霞',0,100],['地平線 ％（100で地面なし）',10,100],['露光時間 ms',.1,40],['風の乱れ',0,150],['レンズの水滴',0,100],['ピント位置 m',.5,20]];
 const sliders=controls.map(([title,min,max],index)=>{
@@ -145,6 +145,7 @@ function lightning(w,h,t,horizon,glowOnly=false,pen=ctx){
   const cloudy=$('#phenomenon').value==='clouds'&&+$('#fxGain').value>0;
   const {event,age,light,fraction}=stormEvent(t,cloudy?+$('#fxX').value*.01:.73);
   if(!light)return;
+  if(light>flashLight)flashLight=light;
   const flicker=1+.3*Math.exp(-age*9)*Math.sin(age*140);
   const x=w*fraction;
   pen.save();
@@ -267,6 +268,7 @@ function applyShake(w,h,settings){
 }
 function draw(){
   showPrecipitation();
+  flashLight=0;
   const w=canvas.width,h=canvas.height,t=pos;
   ctx.globalAlpha=1;
   ctx.drawImage(video.readyState>=2?video:scenery,0,0,w,h);
@@ -299,7 +301,10 @@ function draw(){
   const horizon=ground/100;
   const surfaceWet=wet.value*.01, widthPercent=+roadWidth.value;
   $('#groundHint').hidden=ground<100;
-  reflectRoad(ctx,t,horizon,widthPercent,snow?cover.value*.01:surfaceWet,snow);
+  // The reflection source is constant while the landscape is still and no
+  // sky layer moves over it, so the readback can be reused between frames.
+  const reflectionKey=video.readyState>=2?'v'+video.currentTime:skyLayer?null:'s'+sceneVersion;
+  reflectRoad(ctx,t,horizon,widthPercent,snow?cover.value*.01:surfaceWet,snow,reflectionKey);
   const fog=ctx.createLinearGradient(0,0,0,h);
   fog.addColorStop(0,'#aec2d6aa');fog.addColorStop(horizon,'#c4d5e7');fog.addColorStop(1,'#a4bed733');
   const fogAlpha=mist/100*(1-.34*blend);
@@ -346,7 +351,7 @@ function draw(){
   if(!snow&&ground<100&&speed>0)splashes(w,h,t,horizon,density,(1-blend)*opacity/100);
   foreground.composite(ctx,(near,far)=>{
     if(particlesVisible)atmosphere(ctx,t,snow,settings,blend,optics,cloud,clumps,
-      eyeMode,widthPercent,surfaceWet,coherence.value*.01,near,far,light,$('#physics').checked);
+      eyeMode,widthPercent,surfaceWet,coherence.value*.01,near,far,light,$('#physics').checked,flashLight);
     if(mixed)mixedWeather(ctx,t,iceOptions,near,far);
   },{t,pendants,settings,snow,cloud,blend,physics:$('#physics').checked,coherence:coherence.value*.01,fogAlpha,fog,horizon,bolt:$('#bolt').checked});
   if(!attached&&['ice','frost'].includes(fx))weatherLayer(ctx,fx,t,strength,center);
@@ -755,6 +760,7 @@ $('#scene').onclick=()=>openLandscape(!useBridge);
 $('#winter').onclick=()=>openLandscape(true,true);
 function setLandscape(bridgeView){
   invalidateLight();
+  sceneVersion++;
   useBridge=bridgeView;
   if(useBridge){
     g.filter='saturate(29%) brightness(72%) contrast(115%)';

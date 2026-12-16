@@ -28,6 +28,9 @@ function makeRoad(){
     return (1-v)*(noise[c+a]*(1-u)+noise[c+b]*u)+v*(noise[d+a]*(1-u)+noise[d+b]*u);
   }
   let cachedKey;
+  // A still background gives the same source pixels every frame. Keep the
+  // small readback and only redo it when the scene or video frame changes.
+  let cachedSource=null,cachedSourceKey=null;
   const mask=new Float32Array(canvas.width*canvas.height);
   function prepare(line,width){
     const key=line+':'+width;
@@ -46,13 +49,20 @@ function makeRoad(){
       }
     }
   }
-  return function surface(target,t,horizon,width,strength,snow=false){
+  return function surface(target,t,horizon,width,strength,snow=false,sourceKey=null){
     if(horizon>=1||strength<=0)return;
     const {width:w,height:h}=canvas;
     const line=horizon*h;
     prepare(line,width);
-    ctx.drawImage(target.canvas,0,0,w,h);
-    const src=ctx.getImageData(0,0,w,h), data=src.data;
+    let src;
+    if(sourceKey!==null&&sourceKey===cachedSourceKey&&cachedSource){
+      src=cachedSource;
+    }else{
+      ctx.drawImage(target.canvas,0,0,w,h);
+      src=ctx.getImageData(0,0,w,h);
+      if(sourceKey!==null){cachedSource=src;cachedSourceKey=sourceKey;}
+    }
+    const data=src.data;
     const out=ctx.createImageData(w,h), dst=out.data;
     for(let y=Math.ceil(line)+1;y<h;y++){
       const distance=(y-line)/h;
