@@ -29,34 +29,56 @@ def verify(kind, frames, fps, dry, height):
         page.evaluate("""([fps,h])=>{
           trackingActive=true;
           canvas.height=h;canvas.width=Math.round(h*16/9);
-          window.layerHash=async frame=>{
+          window.knownPixels={};
+          window.layerPixels=async frame=>{
             pos=frame/fps;
             await trackingSeek(video,frameTime(pos,video.duration));
             draw();
-            const pixels=ctx.getImageData(0,0,canvas.width,canvas.height).data;
-            return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',pixels)));
+            return ctx.getImageData(0,0,canvas.width,canvas.height).data;
+          };
+          window.layerCompare=(a,b)=>{
+            let changed=0,max=0,sum=0;
+            for(let i=0;i<a.length;i+=4){
+              let d=0;
+              for(let c=0;c<3;c++){const v=Math.abs(a[i+c]-b[i+c]);if(v>d)d=v;}
+              if(d){changed++;sum+=d;if(d>max)max=d;}
+            }
+            return {changed,max,sum,total:a.length/4};
+          };
+          window.layerDistinct=()=>{
+            const keys=Object.keys(window.knownPixels),out=[];
+            for(let i=0;i<keys.length;i++)for(let j=i+1;j<keys.length;j++){
+              const s=window.layerCompare(window.knownPixels[keys[i]],window.knownPixels[keys[j]]);
+              out.push([keys[i],keys[j],s.max,s.changed/s.total]);
+            }
+            return out;
           };
         }""",[fps,height])
         page.evaluate('v=>applyWeatherProfile(v)',profile)
         assert page.evaluate('weatherProfile()')==profile
         indices=[round(i*(10*fps-1)/(frames-1)) for i in range(frames)]
         rng=random.Random(71)
-        known={}
+        # GPU rasterisation can differ by a few levels between seek orders.
+        # Allow that numeric jitter, but reject any real layer or frame change.
+        def same(s):
+            return s['max']<=4 and s['sum']/max(1,s['changed'])<=2.5
         for phase in ['linear','shuffled']:
             if phase=='shuffled':
                 page.evaluate('()=>{foreground.load([]);setLayer();preset(true)}')
                 page.evaluate('v=>applyWeatherProfile(v)',profile)
                 rng.shuffle(indices)
             for n,i in enumerate(indices):
-                digest=tuple(page.evaluate('layerHash',i))
                 if phase=='linear':
-                    known[i]=digest
+                    page.evaluate('i=>{window.knownPixels[i]=null}',i)
+                    page.evaluate('async i=>{window.knownPixels[i]=await window.layerPixels(i)}',i)
                 else:
-                    assert digest==known[i],(kind,i)
+                    stats=page.evaluate('async i=>window.layerCompare(await window.layerPixels(i),window.knownPixels[i])',i)
+                    assert same(stats),(kind,i,stats)
                 if not n%60:
                     print(kind,height,phase,n,'/',frames,flush=True)
             assert not errors,errors
-        assert len(set(known.values()))==frames
+        pairs=page.evaluate('layerDistinct()')
+        assert all(mx>6 or frac>.005 for _,_,mx,frac in pairs),(kind,pairs)
         print(kind,'frames verified',frames,flush=True)
         browser.close()
 

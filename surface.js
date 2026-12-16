@@ -111,7 +111,8 @@ function makeRoad(){
           // Tyres pack the snow into darker slush lines along the lanes.
           const rutA=(relative-.4)/.1,rutB=(relative-.73)/.085;
           const ruts=(.82*Math.exp(-rutA*rutA)+.68*Math.exp(-rutB*rutB))*(.72+.56*(rough+.5));
-          const luma=122+Math.min(84,shade*1.08)+rough*6+mask[i]*22-ruts*38;
+          const glint=rough>.43?Math.pow((rough-.43)/.07,2)*(16+24*mask[i]):0;
+          const luma=122+Math.min(84,shade*1.08)+rough*6+mask[i]*22-ruts*38+glint;
           const amount=Math.min(1,Math.max(0,3.35*strength+mask[i]*.55-1.42+rough*.15-ruts*.44));
           dst[i*4]=luma-13-5*ruts;
           dst[i*4+1]=luma-1*ruts;
@@ -124,13 +125,17 @@ function makeRoad(){
         const v=Math.max(0,Math.min(h-1,Math.round(source)));
         const v2=Math.max(0,Math.min(h-1,Math.round(source+2.2)));
         const u=Math.max(0,Math.min(w-1,Math.round(x+rough5[i]+ripple)));
-        const k=4*(v*w+u), k2=4*(v2*w+u);
+        const v3=Math.max(0,Math.min(h-1,Math.round(source+5.2)));
+        const k=4*(v*w+u), k2=4*(v2*w+u), k3=4*(v3*w+u);
         const fresnel=baseArr[i]*poolArr[i];
         const shimmer=fadeFlash*shCoefArr[i];
+        // Bright sky and foliage above the road stretch into vertical specular
+        // streaks on the wet surface, strongest in the puddles.
+        const streak=Math.max(0,data[k3+1]-142)/113*poolArr[i]*(.55+.35*Math.sin(y*.63+x*.11+rough*5));
         for(let c=0;c<3;c++){
           // A short vertical average softens the reflection like wet asphalt.
           const reflected=(data[k+c]*.66+data[k2+c]*.34)*(1+shimmer*1.4);
-          dst[4*i+c]=data[i*4+c]*.68*(1-fresnel)+reflected*fresnel+shimmer*(c===2?26:20);
+          dst[4*i+c]=data[i*4+c]*.68*(1-fresnel)+reflected*fresnel+shimmer*(c===2?26:20)+streak*72;
         }
         dst[4*i+3]=alphaWet;
       }

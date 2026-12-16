@@ -22,15 +22,35 @@ def check(frames, clip='alpine', physics=False):
         page.wait_for_function('video.readyState>=2 && canvas.width===1920')
         page.evaluate('''()=>{
           trackingActive=true;
-          window.frameHash=async frame=>{
+          window.expected={};
+          window.framePixels=async frame=>{
             pos=frame/30;
             await trackingSeek(video,frameTime(pos,video.duration));
             draw();
-            const pixels=ctx.getImageData(0,0,canvas.width,canvas.height).data;
-            const hash=await crypto.subtle.digest('SHA-256',pixels);
-            return Array.from(new Uint8Array(hash));
+            return ctx.getImageData(0,0,canvas.width,canvas.height).data;
+          };
+          window.frameCompare=(a,b)=>{
+            let changed=0,max=0,sum=0;
+            for(let i=0;i<a.length;i+=4){
+              let d=0;
+              for(let c=0;c<3;c++){const v=Math.abs(a[i+c]-b[i+c]);if(v>d)d=v;}
+              if(d){changed++;sum+=d;if(d>max)max=d;}
+            }
+            return {changed,max,sum,total:a.length/4};
+          };
+          window.frameDistinct=()=>{
+            const keys=Object.keys(window.expected),out=[];
+            for(let i=0;i<keys.length;i++)for(let j=i+1;j<keys.length;j++){
+              const s=window.frameCompare(window.expected[keys[i]],window.expected[keys[j]]);
+              out.push([keys[i],keys[j],s.max,s.changed/s.total]);
+            }
+            return out;
           };
         }''')
+        # GPU rasterisation can differ by a few levels between seek orders.
+        # Allow that numeric jitter, but reject any real frame change.
+        def same(s):
+            return s['max']<=4 and s['sum']/max(1,s['changed'])<=2.5
         timelines = {}
         for mode in ['rain','snow']:
             name = 'particle' if physics and clip == 'crossing' else clip
@@ -43,16 +63,20 @@ def check(frames, clip='alpine', physics=False):
         indices = [round(i*299/(frames-1)) for i in range(frames)]
         for mode, config in timelines.items():
             page.evaluate('v=>applyWeatherProfile(v)',config)
-            expected = {i: page.evaluate('frameHash',i) for i in indices}
-            assert len({tuple(digest) for digest in expected.values()}) == frames
+            page.evaluate('()=>{window.expected={}}')
+            for i in indices:
+                page.evaluate('async i=>{window.expected[i]=await window.framePixels(i)}',i)
+            pairs = page.evaluate('frameDistinct()')
+            assert all(mx>6 or frac>.005 for _,_,mx,frac in pairs),(mode,pairs)
             page.evaluate('()=>{foreground.load([]);preset(!snow)}')
             page.evaluate('v=>applyWeatherProfile(v)',config)
             order = indices.copy()
             random.Random(117).shuffle(order)
             for i in order:
-                assert page.evaluate('frameHash',i) == expected[i], (mode,i)
+                stats = page.evaluate('async i=>window.frameCompare(await window.framePixels(i),window.expected[i])',i)
+                assert same(stats), (mode,i,stats)
             assert not errors, errors
-            print(mode,frames,'frame hashes reproduced',flush=True)
+            print(mode,frames,'frames reproduced',flush=True)
         browser.close()
 
 

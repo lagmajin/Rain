@@ -13,6 +13,30 @@ def run():
         errors=[]
         tab.on('pageerror',lambda e:errors.append(str(e)))
         tab.goto(url)
+        tab.evaluate("""()=>{
+          window._snaps=[];
+          window.snapCanvas=()=>{window._snaps.push(ctx.getImageData(0,0,canvas.width,canvas.height).data);return window._snaps.length-1};
+          window.snapCompare=([a,b])=>{
+            const x=window._snaps[a],y=window._snaps[b];
+            let changed=0,max=0,sum=0;
+            for(let i=0;i<x.length;i+=4){
+              let d=0;
+              for(let c=0;c<3;c++){const v=Math.abs(x[i+c]-y[i+c]);if(v>d)d=v;}
+              if(d){changed++;sum+=d;if(d>max)max=d;}
+            }
+            return {changed,max,sum,total:x.length/4};
+          };
+        }""")
+        def snap(): return tab.evaluate('snapCanvas()')
+        def stats(a,b): return tab.evaluate('snapCompare',[a,b])
+        # A redraw can differ by a few levels from GPU rounding and video
+        # presentation timing. Allow that noise, but reject real changes.
+        def same(a,b):
+            s=stats(a,b)
+            return s['max']<=4 and s['sum']/max(1,s['changed'])<=2.5
+        def different(a,b):
+            s=stats(a,b)
+            return s['max']>8 and s['changed']>20
         tab.click('#cabin')
         tab.wait_for_function('video.readyState>=2 && !document.querySelector("#cabin").disabled')
         assert tab.evaluate('foreground.save()[0].keys.length')>1
@@ -85,16 +109,16 @@ def run():
         tab.evaluate('seek(4)')
         tab.wait_for_function('!video.seeking')
         tab.uncheck('#guide')
-        original=tab.evaluate('canvas.toDataURL()')
+        original=snap()
         tab.fill('#contact','0')
-        assert tab.evaluate('canvas.toDataURL()')!=original
+        assert different(snap(),original)
         tab.fill('#contact','88')
         for i in [8,11]:
             assert tab.evaluate('i=>!!sliders[i].offsetWidth',i)
             tab.evaluate('i=>{sliders[i].value=.5; sliders[i].oninput()}',i)
-            assert tab.evaluate('canvas.toDataURL()')!=original
+            assert different(snap(),original)
             tab.evaluate('i=>{sliders[i].value=i===8?16:4.8; sliders[i].oninput()}',i)
-            assert tab.evaluate('canvas.toDataURL()')==original
+            assert same(snap(),original)
         tab.click('#winter')
         tab.wait_for_function('useBridge && !video.src && snow && !document.querySelector("#winter").disabled')
         assert tab.evaluate('canvas.width===1280 && pos===0 && foreground.save().length===12')
@@ -129,11 +153,11 @@ def run():
         assert tab.evaluate('weatherProfile().foreground[0].runoff')==93
         tab.evaluate('seek(5)')
         tab.wait_for_function('!video.seeking')
-        drips=tab.evaluate('canvas.toDataURL()')
+        drips=snap()
         tab.fill('#runoff','0')
-        assert tab.evaluate('canvas.toDataURL()')!=drips
+        assert different(snap(),drips)
         tab.fill('#runoff','93')
-        assert tab.evaluate('canvas.toDataURL()')==drips
+        assert same(snap(),drips)
         assert not tab.evaluate('foreground.valid([{...foreground.save()[0],runoff:101}])')
         assert not errors,errors
         print('Tracking, cancellation, motion edits, profile validation and snow passed')

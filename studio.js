@@ -157,12 +157,12 @@ function lightning(w,h,t,horizon,glowOnly=false,pen=ctx,wet=0,roadWidth=200){
   glow.addColorStop(.26,'rgba(190,204,255,.78)');
   glow.addColorStop(.58,'rgba(110,130,212,.30)');
   glow.addColorStop(1,'rgba(56,72,138,0)');
-  pen.globalAlpha=Math.min(1,.36*light*flicker);pen.fillStyle=glow;pen.fillRect(0,0,w,h);
+  pen.globalAlpha=Math.min(1,.28*light*flicker);pen.fillStyle=glow;pen.fillRect(0,0,w,h);
   const core=pen.createRadialGradient(x,0,0,x,0,w*.27);
   core.addColorStop(0,'rgba(255,255,255,.95)');
   core.addColorStop(.35,'rgba(214,228,255,.55)');
   core.addColorStop(1,'rgba(140,166,246,0)');
-  pen.globalAlpha=Math.min(1,.28*light*flicker);pen.fillStyle=core;pen.fillRect(0,0,w,h*.72);
+  pen.globalAlpha=Math.min(1,.20*light*flicker);pen.fillStyle=core;pen.fillRect(0,0,w,h*.72);
   if(glowOnly){pen.restore();return}
   let k=event*53+1;
   const rnd=()=>particles[k++%5000][0];
@@ -200,7 +200,7 @@ function lightning(w,h,t,horizon,glowOnly=false,pen=ctx,wet=0,roadWidth=200){
   strike.addColorStop(0,'rgba(246,251,255,.92)');
   strike.addColorStop(.34,'rgba(170,196,255,.48)');
   strike.addColorStop(1,'rgba(90,116,200,0)');
-  pen.globalAlpha=Math.min(1,fade*.62);pen.fillStyle=strike;
+  pen.globalAlpha=Math.min(1,fade*.52);pen.fillStyle=strike;
   pen.fillRect(tip[0]-pool,tip[1]-pool,pool*2,pool*2);
   // The wet road mirrors the discharge as a rippled vertical streak.
   if(wet>0&&horizon<1){
@@ -496,6 +496,8 @@ function draw(){
   const fogAlpha=mist/100*(1-.34*blend);
   ctx.globalAlpha=fogAlpha;ctx.fillStyle=fog;ctx.fillRect(0,0,w,h);
   mistHaze(ctx,w,h,t,fogAlpha,wind,stormFog?1:dustFog?2:0);
+  const boltX=$('#bolt').checked?w*stormEvent(t,stormFog?center:.73).fraction:null;
+  lightShafts(ctx,w,h,t,horizon,fogAlpha,wind,stormFog?1:dustFog?2:0,flashLight,boltX);
   if($('#bolt').checked)lightning(w,h,t,horizon,false,ctx,surfaceWet,widthPercent);
   // Sample the scene light before the drops are painted. Reading the canvas
   // back later would also wait for every rain tile already queued on the GPU.
