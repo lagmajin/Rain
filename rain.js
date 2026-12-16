@@ -56,21 +56,25 @@ function rainOptics(tile){
   // Half-resolution sample plate: beads are blurred anyway, and the smaller
   // readback is four times cheaper each frame.
   const plate=tile(320,180).getContext('2d',{willReadFrequently:true});
-  const bead=tile(48,48);
-  const patch=bead.getContext('2d').createImageData(48,48);
-  // Precompute a curved refraction map in local coordinates.
+  // Beads are only a few pixels wide on screen, so a 24x24 refraction map
+  // looks the same as 48x48 and costs a quarter of the per-pixel work.
+  const bead=tile(24,24);
+  const beadPen=bead.getContext('2d');
+  const patch=beadPen.createImageData(24,24);
+  // Precompute a curved refraction map in local coordinates as a flat
+  // array: [pixel index, u, v, highlight, shade] per sample.
   const rays=[];
-  for(let y=0;y<48;y++)for(let x=0;x<48;x++){
-    const u=(x-23.5)/24,v=(y-23.5)/24;
+  for(let y=0;y<24;y++)for(let x=0;x<24;x++){
+    const u=(x-11.5)/12,v=(y-11.5)/12;
     const r2=u*u+v*v;
     if(r2>=1)continue;
     const bend=1/Math.sqrt(1.3-r2);
     const highlight=Math.exp(-((u+.31)**2+(v+.59)**2)*23);
     const shade=.93+.27*v-.23*r2;
-    rays.push([4*(y*48+x),u*bend,v*bend,highlight*82,shade]);
-    patch.data[4*(y*48+x)+3]=215*Math.min(1,(1-r2)*3);
+    rays.push(4*(y*24+x),u*bend,v*bend,highlight*82,shade);
+    patch.data[4*(y*24+x)+3]=215*Math.min(1,(1-r2)*3);
   }
-  return {drop,lens,meter,plate,bead,patch,rays};
+  return {drop,lens,meter,plate,bead,beadPen,patch,rays:new Float32Array(rays)};
 }
 
 // A still landscape gives the same light every frame, so keep the last grid.
@@ -112,7 +116,7 @@ function sampleLight(ctx,optics,scene,fogAlpha=0){
 function wetLens(ctx,t,optics,cloud,strength,wind){
   if(strength<=0)return;
   const {width:w,height:h}=ctx.canvas;
-  const {plate,bead,patch,rays}=optics;
+  const {plate,bead,beadPen,patch,rays}=optics;
   plate.drawImage(ctx.canvas,0,0,320,180);
   const pixels=plate.getImageData(0,0,320,180).data;
   ctx.save();
@@ -127,7 +131,8 @@ function wetLens(ctx,t,optics,cloud,strength,wind){
     const distance=h*slip**2*c**6*1.6;
     // Express the curve as a function of distance. A sliding drop can leave
     // a stationary film even after seeking directly to the middle of a shot.
-    const track=s=>x0+s*wind*.00066+.52*r*(Math.sin(s/h*39+f*6)-Math.sin(f*6));
+    const wave=Math.sin(f*6);
+    const track=s=>x0+s*wind*.00066+.52*r*(Math.sin(s/h*39+f*6)-wave);
     const x=track(distance), y=y0+distance;
     const alpha=Math.min(1,(1-age)*6)*.82;
     if(distance>r*.6){
@@ -154,13 +159,17 @@ function wetLens(ctx,t,optics,cloud,strength,wind){
       const radius=(24+33*c)*.5;
       const cx=x/w*319,cy=y/h*179;
       const data=patch.data;
-      for(const [index,u,v,spec,shade] of rays){
-        const px=Math.max(0,Math.min(319,Math.round(cx-u*radius)));
-        const py=Math.max(0,Math.min(179,Math.round(cy-v*radius)));
+      for(let ri=0;ri<rays.length;ri+=5){
+        const index=rays[ri],u=rays[ri+1],v=rays[ri+2],spec=rays[ri+3],shade=rays[ri+4];
+        let px=Math.round(cx-u*radius),py=Math.round(cy-v*radius);
+        px=px<0?0:px>319?319:px;
+        py=py<0?0:py>179?179:py;
         const k=4*(py*320+px);
-        for(let j=0;j<3;j++)data[index+j]=pixels[k+j]*shade+spec;
+        data[index]=pixels[k]*shade+spec;
+        data[index+1]=pixels[k+1]*shade+spec;
+        data[index+2]=pixels[k+2]*shade+spec;
       }
-      bead.getContext('2d').putImageData(patch,0,0);
+      beadPen.putImageData(patch,0,0);
       ctx.globalAlpha=alpha;
       ctx.drawImage(bead,-1,-1,2,2);
     }
