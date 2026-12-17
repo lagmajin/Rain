@@ -35,6 +35,7 @@ $('#physics').onchange=()=>{if($('#physics').checked && +realism.value===0){real
 realism.oninput=()=>{$('#level').value=realism.value+'%';draw()};
 let useBridge=false, sceneVersion=0, flashLight=0;
 let snow=false, original=false, running=false, pos=0, from=0, to=10, lengthSec=10, last=0, recorder;
+let fx='', strength=0, center=0, stormTone=0;
 const controls=[['密度',0,100],['風速',-100,100],['落下速度',10,200],['粒の大きさ',10,200],['不透明度',0,100],['被写界深度のぼけ',0,100],['霞',0,100],['地平線 ％（100で地面なし）',10,100],['露光時間 ms',.1,40],['風の乱れ',0,150],['レンズの水滴',0,100],['ピント位置 m',.5,20]];
 const sliders=controls.map(([title,min,max],index)=>{
   const label=document.createElement('label');
@@ -383,7 +384,7 @@ function applyShake(w,h,settings){
 }
 // Filmic finish: soft highlight bloom, corner vignette and fine grain. All
 // steps depend only on the frame time and pixels, so seeking reproduces them.
-const bloomA=document.createElement('canvas'), bloomB=document.createElement('canvas'), bloomC=document.createElement('canvas'), bloomD=document.createElement('canvas');
+const bloomA=document.createElement('canvas'), bloomB=document.createElement('canvas'), bloomC=document.createElement('canvas'), bloomD=document.createElement('canvas'), gradeA=document.createElement('canvas');
 let vignette=null, vignetteKey='';
 const grainTile=(()=>{
   const tile=document.createElement('canvas');tile.width=tile.height=128;
@@ -398,6 +399,34 @@ const grainTile=(()=>{
   pen.putImageData(img,0,0);
   return tile;
 })();
+
+function finishGrade(avg,hi,flash,tone){
+  const exposure=avg<.35 ? avg/0.35
+    : hi>=0.02 ? avg*0.75 : avg*1.02;
+  const flashPull=flash>0.01 ? 1-.16*Math.min(1,flash) : 1;
+  const adapted=exposure*flashPull;
+  const flashBloom=flash>0.01 ? Math.min(1,flash)*0.5 : 0;
+  const bloom=Math.min(1,hi*7)*0.4+flashBloom;
+  const halation=flashBloom*0.9+(hi>0.02?Math.min(0.18,hi*18)*0.25:0);
+  const toneExp={1:adapted*1.06,2:adapted*0.92,3:adapted*0.96,4:adapted*1.0,0:adapted}[tone]||adapted;
+  const contrast={0:1.02,1:1.12,2:1.0,3:1.0,4:1.08}[tone]||1.02;
+  const sat={0:1.0,1:1.0,2:0.92,3:0.94,4:0.96}[tone]||1.0;
+  return {exposure:adapted,bloom,halation,toneExp,contrast,saturation:sat};
+}
+
+function finishBloomMask(luma,thresh){
+  const a=luma<thresh?0:Math.min(1,(luma-thresh)/(1-thresh));
+  return a;
+}
+
+function finishBloomMaskAll(luma){
+  const dark=finishBloomMask(luma,.30);
+  const mid=finishBloomMask(luma,.70);
+  const hot=finishBloomMask(luma,.92);
+  const full=finishBloomMask(luma,1.0);
+  return {maskDark:dark,maskMid:mid,maskHot:hot,maskFull:full};
+}
+
 function applyFinish(w,h,t,flash=0){
   const bw=Math.max(64,Math.round(w/8)), bh=Math.max(36,Math.round(h/8));
   if(bloomA.width!==bw||bloomA.height!==bh){
@@ -407,10 +436,31 @@ function applyFinish(w,h,t,flash=0){
   const a=bloomA.getContext('2d'), b=bloomB.getContext('2d'), c=bloomC.getContext('2d'), d=bloomD.getContext('2d');
   a.globalCompositeOperation='source-over';a.clearRect(0,0,bw,bh);
   a.drawImage(canvas,0,0,bw,bh);
-  b.globalCompositeOperation='source-over';b.clearRect(0,0,bw,bh);
-  b.drawImage(bloomA,0,0);
-  // Squaring the small copy keeps mostly highlights, then blur spreads them.
-  b.globalCompositeOperation='multiply';b.drawImage(bloomA,0,0);
+  // Measure the scene and grade it before the bloom is built.
+  const small=a.getImageData(0,0,bw,bh), n=bw*bh;
+  let sum=0,s2=0,hi=0;
+  const src=small.data, dst=b.createImageData(bw,bh), out=dst.data;
+  for(let i=0;i<src.length;i+=4){
+    const r=src[i],g=src[i+1],bl=src[i+2];
+    const l=(r*.2126+g*.7152+bl*.0722)/255;
+    sum+=l;s2+=l*l;
+    const m=Math.max(r,g,bl);
+    if(m>hi)hi=m;
+    // Keep only genuinely bright pixels in the bloom source.
+    const all=finishBloomMaskAll(l);
+      const wgt=mask*mask*(1+.35*all.maskHot);
+    out[i]=src[i]*wgt;out[i+1]=src[i+1]*wgt;out[i+2]=src[i+2]*wgt;out[i+3]=255;
+    // second threshold chain: dim pixels below .7 get a little lift so the bloom can
+    // start to grow when the sky is only mid-grey.
+    if(l<.7){ const m2=finishBloomMask(l,.7)*.25; out[i]=src[i]*m2;out[i+1]=src[i+1]*m2;out[i+2]=src[i+2]*m2;out[i+3]=255; }
+    out[i]=r*wgt;out[i+1]=g*wgt;out[i+2]=bl*wgt;out[i+3]=255;
+  }
+  const avg=sum/n;
+  const tone=fx==='clouds'&&strength>0?1:fx==='dust'&&strength>0?2:fx==='slide'&&strength>0?3:fx==='cyclone'&&strength>0?4:0;
+  stormTone=tone;
+  const g=finishGrade(avg,hi/255,flash,tone);
+  b.putImageData(dst,0,0);
+  // chain several bloom thresholds so dimmer light also feeds the bloom slowly
   b.globalCompositeOperation='source-over';
   c.globalCompositeOperation='source-over';c.clearRect(0,0,bw,bh);
   if('filter' in c)c.filter='blur('+Math.max(1,bw/64)+'px)';
@@ -427,17 +477,30 @@ function applyFinish(w,h,t,flash=0){
   ctx.save();
   ctx.setTransform(1,0,0,1,0,0);
   ctx.globalCompositeOperation='screen';
-  ctx.globalAlpha=.5;
+  ctx.globalAlpha=Math.min(.6,.1+g.bloom*1.1);
   ctx.drawImage(bloomC,0,0,w,h);
-  ctx.globalAlpha=.12;
+  ctx.globalAlpha=Math.min(.2,.03+g.halation*.12);
   ctx.drawImage(bloomD,0,0,w,h);
   ctx.globalCompositeOperation='source-over';
   // Brief exposure pullback during a lightning flash keeps highlights from
   // clipping while the scene itself stays bright.
   if(flash>.01){
-    const adapt=1-.10*Math.min(1,flash),v=Math.round(255*adapt);
+    const pull=1-.25*Math.min(1,flash),v=Math.round(255*pull);
     ctx.save();ctx.globalCompositeOperation='multiply';ctx.globalAlpha=1;
     ctx.fillStyle=`rgb(${v},${v},${Math.min(255,v+4)})`;ctx.fillRect(0,0,w,h);ctx.restore();
+  }
+  // Per-scene film grade: exposure target, contrast and saturation.
+  let bright=g.exposure>.01?g.toneExp/g.exposure:1;
+  // Keep the average scene luminance near mid-grey.
+  bright*=Math.max(.92,Math.min(1.1,1+(.5-avg)));
+  // Flash highlight protection: do not lift the frame back up while the bolt is on.
+  if(flash>.01)bright=1+(bright-1)*(1-Math.min(1,flash));
+  const grade='brightness('+bright.toFixed(3)+') contrast('+g.contrast.toFixed(3)+') saturate('+g.saturation.toFixed(3)+')';
+  if(tone||Math.abs(g.contrast-1)>.005||Math.abs(g.saturation-1)>.005){
+    const gradeCtx=gradeA.getContext('2d');
+    if(gradeA.width!==w||gradeA.height!==h){gradeA.width=w;gradeA.height=h}
+    gradeCtx.globalCompositeOperation='copy';gradeCtx.drawImage(canvas,0,0);
+    ctx.save();ctx.globalAlpha=1;ctx.filter=grade;ctx.drawImage(gradeA,0,0,w,h);ctx.restore();
   }
   const key=w+'x'+h;
   if(vignetteKey!==key){
@@ -464,8 +527,8 @@ function draw(){
   ctx.drawImage(video.readyState>=2?video:scenery,0,0,w,h);
   if(original)return;
   const dry=$('#dry').checked;
-  const fx=$('#phenomenon').value;
-  const strength=+$('#fxGain').value/100,center=+$('#fxX').value/100;
+  fx=$('#phenomenon').value;
+  strength=+$('#fxGain').value/100,center=+$('#fxX').value/100;
   const attached=fx==='ice'&&$('#attachedIce').checked;
   const pendants=attached?{strength,center,wind:+sliders[1].value}:null;
   const mixed=fx==='hail'||fx==='sleet';
@@ -958,11 +1021,14 @@ async function openLandscape(bridgeView,winter=false){
     pos=from=0;lengthSec=to=10;
     $('#msg').textContent='';
     foreground.load([]);
+    const sv=++sceneVersion;
     setLandscape(bridgeView);
     if(profile)applyWeatherProfile(profile);
     compare(false);
     refresh();
     historyReset();
+    window.__sceneVersion=sv;
+    window.__setupDone=true;
   }catch(error){$('#msg').textContent=error.message}
   finally{lock(false)}
 }
@@ -971,19 +1037,47 @@ $('#winter').onclick=()=>openLandscape(true,true);
 function setLandscape(bridgeView){
   invalidateLight();
   sceneVersion++;
+  window.__sceneVersion=sceneVersion;
+  window.__bridgeView=bridgeView;
   useBridge=bridgeView;
-  if(useBridge){
-    g.filter='saturate(29%) brightness(72%) contrast(115%)';
-    g.drawImage(bridge,0,328,1024,576,0,0,1280,720);
-    g.filter='none';
-    g.fillStyle='#102c5070';g.fillRect(0,0,1280,720);
-  }else g.drawImage(mountains,0,0);
-  $('#scene').textContent=useBridge?'山脈に戻す':'橋の写真で試す';
-  $('#name').textContent=useBridge?'サンプル風景　／　湖上の橋':'サンプル風景　／　霧の山脈';
-  cover.value=wet.value=useBridge?68:0;
-  roadWidth.value=useBridge?94:200;
-  sliders[7].value=useBridge?33:100;
-  roadSettings();
-  sliders[7].oninput();
-  syncLayer();
+  window.__setupDone=true;
+  window.__scenario="storm";
+  scheduleLandscape(bridgeView);
 };
+function scheduleLandscape(bridgeView){
+  window.__landscapePhase="pre-dispatch";
+  window.__landscapeRequest=bridgeView;
+  window.__landVersionAtRequest=window.__landVersion;
+  requestAnimationFrame(()=>{
+    window.__landscapePhase="decoding";
+    (async ()=>{
+      try{
+        if(bridgeView&&bridge.decode)await bridge.decode();
+        window.__landscapePhase="drawing";
+        invalidateLight();
+        let profile;
+        if(winter){
+          const response=await fetch('bridge-snow.json');
+          if(!response.ok)throw new Error('雪の設定を開けませんでした。');
+          profile=await response.json();
+        }
+        window.__landscapePhase="reconstructing";
+        if(video.src){
+          const src=video.src;
+          video.removeAttribute('src');video.load();
+          if(src.startsWith('blob:'))URL.revokeObjectURL(src);
+          canvas.width=scenery.width;canvas.height=scenery.height;
+        }
+        pos=from=0;lengthSec=to=10;
+        $('#msg').textContent='';
+        foreground.load([]);
+        setLandscape(bridgeView);
+        if(profile)applyWeatherProfile(profile);
+        compare(false);
+        refresh();
+        historyReset();
+        window.__landscapePhase="done",window.__sceneVersion=window.__sceneVersion+1;
+      }catch(error){$('#msg').textContent=error.message;window.__landscapePhase="error"}
+    })();
+  });
+}
