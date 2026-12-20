@@ -1,6 +1,6 @@
 <!doctype html>
 <meta charset="utf-8">
-<title>3D rain prototype v10 (research, pro video look)</title>
+<title>3D rain prototype v11 (research, pro video look)</title>
 <style>html,body{margin:0;background:#000}canvas{display:block}</style>
 <canvas id="gl" width="1280" height="720"></canvas>
 <script>
@@ -48,17 +48,23 @@ const viewM=mul(view,M), vpM=mul(proj,viewM);
 const eyeM=[eye[0],-eye[1],eye[2]], fwdM=[fwd[0],-fwd[1],fwd[2]], rightM=[right[0],-right[1],right[2]], upM=[up[0],-up[1],up[2]];
 
 // ---- rain drops ----
-const COUNT=14000, H_TOP=12.0, VFALL=9.2, WIND=[-1.15,0,0.30], SHUTTER=1/48;
+const COUNT=14000, H_TOP=12.0, VFALL=9.2, WIND=[-1.15,0,0.30], SHUTTER=1/75;
 function mulberry(seed){let a=seed>>>0;return()=>{a=(a+0x6D2B79F5)>>>0;let t=Math.imul(a^(a>>>15),1|a);t=(t+Math.imul(t^(t>>>7),61|t))^t;return((t^(t>>>14))>>>0)/4294967296}}
-const base=new Float32Array(COUNT*4), param=new Float32Array(COUNT*2);
+const base=new Float32Array(COUNT*4), param=new Float32Array(COUNT*3);
 {const r=mulberry(31337);
  for(let i=0;i<COUNT;i++){
    base[i*4]= -10+r()*20;
    base[i*4+1]= r()*H_TOP;
    base[i*4+2]= 1.0+28.0*Math.pow(r(),1.7); // more drops far away
    base[i*4+3]= r();
-   param[i*2]= 0.88+r()*0.24;
-   param[i*2+1]= 0.65+r()*0.7;
+   param[i*3]= 0.70+r()*0.60;    // fall speed
+   param[i*3+1]= 0.55+r()*0.90;  // drop size
+   param[i*3+2]= 0.55+r()*0.80;  // streak length (shutter)
+ }
+ // a few big near drops that pass close to the lens
+ for(let i=0;i<160;i++){
+   base[i*4]= -4+r()*8; base[i*4+2]= 0.6+r()*4.5; base[i*4+3]= r();
+   param[i*3]= 0.80+r()*0.40; param[i*3+1]= 1.25+r()*0.75; param[i*3+2]= 0.5+r()*0.5;
  }}
 
 // ---- splash cells (rain hitting the road) ----
@@ -79,7 +85,7 @@ const rainVS=`#version 300 es
 precision highp float;
 layout(location=0) in vec2 aCorner;
 layout(location=1) in vec4 aBase;
-layout(location=2) in vec2 aParam;
+layout(location=2) in vec3 aParam;
 uniform mat4 uVP;
 uniform float uT,H_TOP,VFALL,SHUTTER;
 uniform vec3 uWind,uLamp;
@@ -93,10 +99,13 @@ void main(){
   float age=(H_TOP-y)/v;
   vec3 head=vec3(aBase.x+uWind.x*age, y, aBase.z+uWind.z*age);
   // small per-drop drift so streaks do not all point the same way
-  vec3 jit=vec3((fract(aBase.w*7.31)-0.5)*0.55, 0.0, (fract(aBase.w*3.17)-0.5)*0.45);
+  vec3 jit=vec3((fract(aBase.w*7.31)-0.5)*1.5, 0.0, (fract(aBase.w*3.17)-0.5)*1.1);
   vec3 vel=vec3(uWind.x,-v,uWind.z)+jit;
-  vec3 tail=head-vel*SHUTTER;
-  vec4 ch=uVP*vec4(head,1.0), ct=uVP*vec4(tail,1.0);
+  vec4 ch=uVP*vec4(head,1.0);
+  // near drops pass the lens quickly: shorten their streak so they read as round drops, not bars
+  float trail=SHUTTER*aParam.z*(0.22+0.78*smoothstep(0.4,5.0,ch.w));
+  vec3 tail=head-vel*trail;
+  vec4 ct=uVP*vec4(tail,1.0);
   if(ch.w<=0.06||ct.w<=0.06){gl_Position=vec4(2.,2.,2.,1.);return;}
   vec2 nh=ch.xy/ch.w, nt=ct.xy/ct.w;
   vec2 ph=(nh*0.5+0.5)*uRes, pt=(nt*0.5+0.5)*uRes;
@@ -107,14 +116,14 @@ void main(){
   float focal=uRes.y*0.5/tan(44.0*PI/360.0);
   float geod=0.0034*focal/dist*aParam.y;       // geometric streak diameter in px
   float soft=clamp(1.55-dist*0.55,0.0,1.0);    // analytic defocus for near drops
-  float widen=1.0+2.6*soft;
+  float widen=1.0+3.4*soft;
   float hw=max(0.85,geod*0.5*widen);           // min full width 1.7 px
-  float energy=pow(min(1.0,(geod*0.5)/hw),2.0);
+  float energy=pow(min(1.0,(geod*0.5)/hw),1.2);
   vec2 baseP=mix(pt,ph,aCorner.x);
   vec2 p=baseP+perp*aCorner.y*hw;
   gl_Position=vec4((p/uRes)*2.0-1.0,0.,1.);
   vEnergy=energy; vSoft=soft;
-  vFog=exp(-dist/30.0);
+  vFog=exp(-dist/24.0);
   float dl=distance(head,uLamp);
   float cosD=(uLamp.y-head.y)/max(dl,1e-3);
   vLamp=(1.0/(1.0+(dl/2.0)*(dl/2.0)))*(0.22+0.78*smoothstep(0.30,0.75,cosD));
@@ -128,10 +137,10 @@ void main(){
   float y=clamp(abs(vUv.y),0.,1.);
   float across=1.0-smoothstep(0.45,1.0,y);
   float along=smoothstep(0.,0.16,vUv.x)*smoothstep(1.,0.86,vUv.x)*mix(0.62,1.16,vUv.x);
-  float a=across*along*(0.34+0.20*vLamp)*vEnergy*vFog/(1.0+1.4*vSoft);
+  float a=across*along*(0.20+0.42*vLamp)*vEnergy*vFog/(1.0+0.6*vSoft);
   a*=smoothstep(0.02,0.30,vY);
-  vec3 col=mix(vec3(0.50,0.63,0.92),vec3(1.0,0.80,0.52),clamp(vLamp*1.5,0.,1.));
-  col*=0.54+3.2*vLamp;
+  vec3 col=mix(vec3(0.46,0.59,0.90),vec3(1.0,0.80,0.52),clamp(vLamp*1.5,0.,1.));
+  col*=0.58+3.4*vLamp;
   o=vec4(col*a,1.0);
 }`;
 
@@ -490,7 +499,7 @@ function drawRain(t,vpm,rw,rh){
   gl.useProgram(rainP);
   gl.bindBuffer(gl.ARRAY_BUFFER,cornerBuf);gl.enableVertexAttribArray(0);gl.vertexAttribPointer(0,2,gl.FLOAT,false,0,0);gl.vertexAttribDivisor(0,0);
   gl.bindBuffer(gl.ARRAY_BUFFER,baseBuf);gl.enableVertexAttribArray(1);gl.vertexAttribPointer(1,4,gl.FLOAT,false,0,0);gl.vertexAttribDivisor(1,1);
-  gl.bindBuffer(gl.ARRAY_BUFFER,paramBuf);gl.enableVertexAttribArray(2);gl.vertexAttribPointer(2,2,gl.FLOAT,false,0,0);gl.vertexAttribDivisor(2,1);
+  gl.bindBuffer(gl.ARRAY_BUFFER,paramBuf);gl.enableVertexAttribArray(2);gl.vertexAttribPointer(2,3,gl.FLOAT,false,0,0);gl.vertexAttribDivisor(2,1);
   gl.uniformMatrix4fv(loc(rainP,'uVP'),false,vpm);
   gl.uniform1f(loc(rainP,'uT'),t);
   gl.uniform1f(loc(rainP,'H_TOP'),H_TOP);
@@ -601,7 +610,7 @@ window.renderAt=renderAt;
 const dbgP=program(fsVS,`#version 300 es
 precision highp float;in vec2 vUv;out vec4 o;uniform sampler2D uTex;void main(){vec3 c=texture(uTex,vUv).rgb;o=vec4(pow(c/(1.0+max(c,0.0)),vec3(1./2.2)),1.);}`);
 window.debugRT=(name)=>{const rt=name==='refl'?reflRT:name==='main'?mainRT:name==='bloom'?bloomA:null;bindTarget(null);gl.useProgram(dbgP);gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,rt.tex);gl.uniform1i(loc(dbgP,'uTex'),0);drawFullscreen();gl.finish();};
-window.rain3dInfo={version:10,drops:COUNT,splashes:NSPL,height:H_TOP,fallSpeed:VFALL,wind:WIND,shutter:SHUTTER,lamp,
+window.rain3dInfo={version:11,drops:COUNT,splashes:NSPL,height:H_TOP,fallSpeed:VFALL,wind:WIND,shutter:SHUTTER,lamp,
   passes:['reflection(640x360)','main HDR(1280x720)+depth MRT','bloom(320x180)+wide bloom(160x90)','composite(DoF+bloom+grade)']};
 renderAt(0);
 </script>
