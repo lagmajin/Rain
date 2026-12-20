@@ -1,6 +1,6 @@
 <!doctype html>
 <meta charset="utf-8">
-<title>3D rain prototype v16 (research, pro video look)</title>
+<title>3D rain prototype v17 (research, pro video look)</title>
 <style>html,body{margin:0;background:#000}canvas{display:block}</style>
 <canvas id="gl" width="1280" height="720"></canvas>
 <script>
@@ -62,7 +62,7 @@ const eyeM=[eye[0],-eye[1],eye[2]], fwdM=[fwd[0],-fwd[1],fwd[2]], rightM=[right[
 
 // ---- rain drops ----
 const COUNT=STORM?30000:14000, H_TOP=12.0, VFALL=STORM?11.0:9.2, WIND=STORM?[-2.6,0,0.70]:[-1.15,0,0.30], SHUTTER=STORM?1/60:1/75;
-const NEAR=STORM?320:160;
+const NEAR=STORM?520:320, NEAR_D=2.8;
 function mulberry(seed){let a=seed>>>0;return()=>{a=(a+0x6D2B79F5)>>>0;let t=Math.imul(a^(a>>>15),1|a);t=(t+Math.imul(t^(t>>>7),61|t))^t;return((t^(t>>>14))>>>0)/4294967296}}
 const base=new Float32Array(COUNT*4), param=new Float32Array(COUNT*3);
 {const r=mulberry(31337);
@@ -75,10 +75,10 @@ const base=new Float32Array(COUNT*4), param=new Float32Array(COUNT*3);
    param[i*3+1]= 0.55+r()*0.90;  // drop size
    param[i*3+2]= 0.55+r()*0.80;  // streak length (shutter)
  }
- // a few big near drops that pass close to the lens
+ // big near drops that pass close to the lens (inside NEAR_D so they render as refracting sprites)
  for(let i=0;i<NEAR;i++){
-   base[i*4]= -4+r()*8; base[i*4+2]= 0.6+r()*4.5; base[i*4+3]= r();
-   param[i*3]= 0.80+r()*0.40; param[i*3+1]= 1.25+r()*0.75; param[i*3+2]= 0.5+r()*0.5;
+   base[i*4]= -0.8+r()*2.8; base[i*4+2]= 0.35+r()*2.45; base[i*4+3]= r();
+   param[i*3]= 0.80+r()*0.40; param[i*3+1]= 1.35+r()*0.95; param[i*3+2]= 0.5+r()*0.5;
  }}
 
 // ---- splash cells (rain hitting the road) ----
@@ -104,7 +104,8 @@ uniform mat4 uVP;
 uniform float uT,H_TOP,VFALL,SHUTTER;
 uniform vec3 uWind,uLamp;
 uniform vec2 uRes;
-out vec2 vUv; out float vEnergy,vFog,vLamp,vY,vSoft;
+uniform int uMode;   // 0 = reflection additive, 1 = main far drops, 2 = near refracting sprites
+out vec2 vUv; out float vEnergy,vFog,vLamp,vY,vSoft,vHw,vNear;
 const float PI=3.14159265359;
 void main(){
   float v=VFALL*aParam.x;
@@ -133,15 +134,29 @@ void main(){
   float widen=1.0+3.4*soft;
   float hw=max(0.85,geod*0.5*widen);           // min full width 1.7 px
   float energy=pow(min(1.0,(geod*0.5)/hw),1.2);
-  vec2 baseP=mix(pt,ph,aCorner.x);
-  vec2 p=baseP+perp*aCorner.y*hw;
-  gl_Position=vec4((p/uRes)*2.0-1.0,0.,1.);
-  vEnergy=energy; vSoft=soft;
+  // near drops (closer than NEAR_D) become refracting ball sprites in a separate pass
+  float nearMix=smoothstep(${NEAR_D.toFixed(2)},2.0,dist);
+  if(uMode==1 && nearMix>=0.999){gl_Position=vec4(2.,2.,2.,1.);return;}
+  if(uMode==2 && nearMix<=0.01){gl_Position=vec4(2.,2.,2.,1.);return;}
+  float hwN=hw*1.15;
+  vec2 q=vec2(aCorner.x*2.0-1.0,aCorner.y);
+  if(uMode==2){
+    vec2 p=ph+q*hwN;
+    gl_Position=vec4((p/uRes)*2.0-1.0,0.,1.);
+    vUv=q;
+  }else{
+    vec2 baseP=mix(pt,ph,aCorner.x);
+    vec2 p=baseP+perp*aCorner.y*hw;
+    gl_Position=vec4((p/uRes)*2.0-1.0,0.,1.);
+    vUv=aCorner;
+    if(uMode==1) energy*=1.0-nearMix;
+  }
+  vEnergy=energy; vSoft=soft; vHw=hwN; vNear=nearMix;
   vFog=exp(-dist/${RAIN_FOG.toFixed(1)});
   float dl=distance(head,uLamp);
   float cosD=(uLamp.y-head.y)/max(dl,1e-3);
   vLamp=(1.0/(1.0+(dl/2.0)*(dl/2.0)))*(0.22+0.78*smoothstep(0.30,0.75,cosD));
-  vY=y; vUv=aCorner;
+  vY=y;
 }`;
 const rainFS=`#version 300 es
 precision highp float;
@@ -157,6 +172,40 @@ void main(){
   vec3 col=mix(vec3(0.42,0.55,0.88),vec3(1.0,0.80,0.52),clamp(vLamp*1.8,0.,1.));
   col*=0.40+4.0*vLamp;
   o=vec4(col*a,1.0);
+}`;
+
+// ---- near refracting drop shader (ball lens sprites, alpha-blended over the scene copy) ----
+const nearFS=`#version 300 es
+precision highp float;
+in vec2 vUv; in float vEnergy,vFog,vLamp,vSoft,vHw,vNear;
+uniform sampler2D uScene; uniform vec2 uRes;
+out vec4 o;
+void main(){
+  float r=length(vUv);
+  float edge=1.0-smoothstep(0.70,1.0,r);
+  if(edge<=0.001||vNear<=0.01) discard;
+  // a water drop acts like a small ball lens: it shows an inverted, slightly shrunk view of what is behind it
+  float k=0.80;
+  vec2 base=gl_FragCoord.xy-vUv*vHw*k;
+  float rad=0.6+vSoft*1.4;                  // defocus gather grows with softness
+  vec3 refr=texture(uScene,base/uRes).rgb;
+  for(int i=0;i<6;i++){
+    float fi=float(i);
+    float a=fi*1.047+0.4;
+    refr+=texture(uScene,(base+vec2(cos(a),sin(a))*rad)/uRes).rgb;
+  }
+  refr/=7.0;
+  // darken the curved rim slightly, and add the sky/lamp light the rim mirrors (Fresnel)
+  float rim=pow(smoothstep(0.35,1.0,r),2.0);
+  float side=smoothstep(-0.3,0.9,dot(vUv,vec2(0.55,0.83))); // toward the lamp (up-right)
+  vec3 col=refr*0.95*(1.0-0.28*rim);
+  col+=rim*(vec3(.10,.13,.20)*(0.25+0.75*side)+vec3(1.0,.78,.50)*(0.35+1.8*vLamp)*pow(side,2.0))*vEnergy;
+  float hl=exp(-pow((vUv.x-0.30)/0.26,2.0)-pow((vUv.y-0.32)/0.26,2.0)); // warm glint on the lamp side
+  col+=vec3(1.0,0.80,0.52)*(0.14+1.5*vLamp)*hl*vEnergy;
+  col+=vec3(0.42,0.55,0.88)*(0.06+0.14*vLamp)*vEnergy*edge;            // faint light scattered inside the drop
+  col*=vFog;
+  float a=edge*vNear*(0.80+0.20*vSoft);
+  o=vec4(col*a,a);
 }`;
 
 // ---- splash shader (crown droplets, instanced, additive) ----
@@ -521,7 +570,7 @@ function makeRT(w,h){
   return {tex,fbo,w,h};
 }
 const REW=W/2, REH=H/2, BW=W/4, BH=H/4;
-const reflRT=makeRT(REW,REH), mainRT=makeRT(W,H), depthRT=makeRT(W,H), bloomA=makeRT(BW,BH), bloomB=makeRT(BW,BH);
+const reflRT=makeRT(REW,REH), mainRT=makeRT(W,H), sceneRT=makeRT(W,H), depthRT=makeRT(W,H), bloomA=makeRT(BW,BH), bloomB=makeRT(BW,BH);
 const WW=Math.round(W/8), WH=Math.round(H/8);
 const wideA=makeRT(WW,WH), wideB=makeRT(WW,WH);
 // main HDR target + depth target as MRT (attachment 1 = linear view depth for DoF)
@@ -530,8 +579,10 @@ gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT1,gl.TEXTURE_2D,depthR
 if(gl.checkFramebufferStatus(gl.FRAMEBUFFER)!==gl.FRAMEBUFFER_COMPLETE)throw new Error('main MRT incomplete');
 gl.bindFramebuffer(gl.FRAMEBUFFER,null);
 
-const rainP=program(rainVS,rainFS), splP=program(splVS,splFS), bgP=program(fsVS,bgFS),
-      brightP=program(fsVS,brightFS), blurP=program(fsVS,blurFS), compP=program(fsVS,compFS);
+const rainP=program(rainVS,rainFS), nearP=program(rainVS,nearFS), splP=program(splVS,splFS), bgP=program(fsVS,bgFS),
+      brightP=program(fsVS,brightFS), blurP=program(fsVS,blurFS), compP=program(fsVS,compFS),
+      copyP=program(fsVS,`#version 300 es
+precision highp float;in vec2 vUv;out vec4 o;uniform sampler2D uTex;void main(){o=vec4(texture(uTex,vUv).rgb,1.0);}`);
 
 // ---- optional HDRI background (Radiance .hdr RGBE decoder) ----
 function decodeHDR(s){
@@ -593,19 +644,22 @@ const splExtraBuf=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,splExtraBuf);g
 const loc=(p,n)=>gl.getUniformLocation(p,n);
 function bindFullscreen(){gl.bindBuffer(gl.ARRAY_BUFFER,bq);const l=gl.getAttribLocation(bgP,'pos');gl.enableVertexAttribArray(l);gl.vertexAttribPointer(l,2,gl.FLOAT,false,0,0);}
 function drawFullscreen(){gl.drawArrays(gl.TRIANGLE_STRIP,0,4);}
-function drawRain(t,vpm,rw,rh){
-  gl.useProgram(rainP);
+function drawRain(t,vpm,rw,rh,mode){
+  const p=mode===2?nearP:rainP;
+  gl.useProgram(p);
   gl.bindBuffer(gl.ARRAY_BUFFER,cornerBuf);gl.enableVertexAttribArray(0);gl.vertexAttribPointer(0,2,gl.FLOAT,false,0,0);gl.vertexAttribDivisor(0,0);
   gl.bindBuffer(gl.ARRAY_BUFFER,baseBuf);gl.enableVertexAttribArray(1);gl.vertexAttribPointer(1,4,gl.FLOAT,false,0,0);gl.vertexAttribDivisor(1,1);
   gl.bindBuffer(gl.ARRAY_BUFFER,paramBuf);gl.enableVertexAttribArray(2);gl.vertexAttribPointer(2,3,gl.FLOAT,false,0,0);gl.vertexAttribDivisor(2,1);
-  gl.uniformMatrix4fv(loc(rainP,'uVP'),false,vpm);
-  gl.uniform1f(loc(rainP,'uT'),t);
-  gl.uniform1f(loc(rainP,'H_TOP'),H_TOP);
-  gl.uniform1f(loc(rainP,'VFALL'),VFALL);
-  gl.uniform1f(loc(rainP,'SHUTTER'),SHUTTER);
-  gl.uniform3fv(loc(rainP,'uWind'),WIND);
-  gl.uniform3fv(loc(rainP,'uLamp'),lamp);
-  gl.uniform2f(loc(rainP,'uRes'),rw,rh);
+  gl.uniformMatrix4fv(loc(p,'uVP'),false,vpm);
+  gl.uniform1f(loc(p,'uT'),t);
+  gl.uniform1f(loc(p,'H_TOP'),H_TOP);
+  gl.uniform1f(loc(p,'VFALL'),VFALL);
+  gl.uniform1f(loc(p,'SHUTTER'),SHUTTER);
+  gl.uniform3fv(loc(p,'uWind'),WIND);
+  gl.uniform3fv(loc(p,'uLamp'),lamp);
+  gl.uniform2f(loc(p,'uRes'),rw,rh);
+  gl.uniform1i(loc(p,'uMode'),mode);
+  if(mode===2){gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,sceneRT.tex);gl.uniform1i(loc(p,'uScene'),0);}
   gl.drawArraysInstanced(gl.TRIANGLE_STRIP,0,4,COUNT);
 }
 function drawSplashes(t,vpm,weight){
@@ -667,7 +721,7 @@ function renderAt(t){
   gl.disable(gl.BLEND);
   drawBG(t,{eye:eyeM,fwd:fwdM,right:rightM,up:upM},true,null,vpM);
   gl.enable(gl.BLEND);gl.blendFunc(gl.ONE,gl.ONE);
-  drawRain(t,vpM,REW,REH);
+  drawRain(t,vpM,REW,REH,0);
 
   // ---- pass 2: main scene ----
   bindTarget(mainRT);
@@ -677,7 +731,16 @@ function renderAt(t){
   gl.enable(gl.BLEND);gl.blendFunc(gl.ONE,gl.ONE);
   // splash motion blur: 3 sub-samples across the shutter time (analytic shutter blur)
   for(let k=-1;k<=1;k++) drawSplashes(t+k*SHUTTER/3,vp,1/3);
-  drawRain(t,vp,W,H);
+  drawRain(t,vp,W,H,1);
+  // ---- pass 2b: near drops as refracting ball sprites ----
+  // copy the finished scene so the sprites can bend it without a read/write feedback loop
+  bindTarget(sceneRT);gl.useProgram(copyP);
+  gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,mainRT.tex);gl.uniform1i(loc(copyP,'uTex'),0);
+  drawFullscreen();
+  bindTarget(mainRT);
+  gl.drawBuffers([gl.COLOR_ATTACHMENT0,gl.NONE]);
+  gl.enable(gl.BLEND);gl.blendFunc(gl.ONE,gl.ONE_MINUS_SRC_ALPHA);
+  drawRain(t,vp,W,H,2);
 
   // ---- pass 3: bloom ----
   bindTarget(bloomA);gl.useProgram(brightP);
@@ -712,7 +775,7 @@ window.renderAt=renderAt;
 const dbgP=program(fsVS,`#version 300 es
 precision highp float;in vec2 vUv;out vec4 o;uniform sampler2D uTex;void main(){vec3 c=texture(uTex,vUv).rgb;o=vec4(pow(c/(1.0+max(c,0.0)),vec3(1./2.2)),1.);}`);
 window.debugRT=(name)=>{const rt=name==='refl'?reflRT:name==='main'?mainRT:name==='bloom'?bloomA:null;bindTarget(null);gl.useProgram(dbgP);gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,rt.tex);gl.uniform1i(loc(dbgP,'uTex'),0);drawFullscreen();gl.finish();};
-window.rain3dInfo={version:16,mode:STORM?'storm':'rain',bg:bgReady?BGNAME:null,drops:COUNT,splashes:NSPL,height:H_TOP,fallSpeed:VFALL,wind:WIND,shutter:SHUTTER,lamp,
-  passes:['reflection(640x360)','main HDR(1280x720)+depth MRT','bloom(320x180)+wide bloom(160x90)','composite(DoF+bloom+grade)']};
+window.rain3dInfo={version:17,mode:STORM?'storm':'rain',bg:bgReady?BGNAME:null,drops:COUNT,splashes:NSPL,height:H_TOP,fallSpeed:VFALL,wind:WIND,shutter:SHUTTER,lamp,
+  passes:['reflection(640x360)','main HDR(1280x720)+depth MRT','near drop refraction(1280x720)','bloom(320x180)+wide bloom(160x90)','composite(DoF+bloom+grade)']};
 renderAt(0);
 </script>
