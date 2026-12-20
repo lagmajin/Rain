@@ -27,7 +27,7 @@ const MISTK=STORM?1.7:1.0;                                // rain mist density g
 const RAIN_AMB=STORM?0.085:0.055, RAIN_FOG=STORM?22.0:18.0;
 // optional real HDRI background: ?bg=vignaioli_night loads bg/<name>.hdr (CC0, Poly Haven)
 const BGNAME=new URLSearchParams(location.search).get('bg');
-const BG_ROT=0.25, BG_GAIN=0.045;
+const BG_ROT=0.3004, BG_GAIN=0.06;
 
 // ---- math ----
 function perspective(fovy,asp,n,f){const t=1/Math.tan(fovy/2);return new Float32Array([t/asp,0,0,0, 0,t,0,0, 0,0,(f+n)/(n-f),-1, 0,0,2*f*n/(n-f),0])}
@@ -48,9 +48,11 @@ const proj=perspective(fov,W/H,0.08,250);
 const vp=mul(proj,view);
 const fwd=norm([camTarget[0]-eye[0],camTarget[1]-eye[1],camTarget[2]-eye[2]]);
 const right=norm(cross(fwd,[0,1,0])), up=cross(right,fwd), tanH=Math.tan(fov/2);
-const lamp=[2.8,3.25,9.8];
+// with the HDRI background the lamp is raised so its bulb lines up with a real lamp in the panorama
+const LAMP_Y=BGNAME?3.695:3.25;
+const lamp=[2.8,LAMP_Y,9.8];
 const pole=[3.7,9.8]; // x,z of the lamp pole
-const ARM_Y=3.29, POLE_TOP=3.40;
+const ARM_Y=LAMP_Y+0.04, POLE_TOP=LAMP_Y+0.15;
 // mirrored camera (planar reflection about y=0)
 const M=new Float32Array([1,0,0,0, 0,-1,0,0, 0,0,1,0, 0,0,0,1]);
 const viewM=mul(view,M), vpM=mul(proj,viewM);
@@ -241,7 +243,8 @@ float fbm3(vec2 p){float s=0.,a=.5;for(int i=0;i<3;i++){s+=a*n(p);p=p*2.03+vec2(
 vec3 skyCol(vec3 d){
   if(uHasBg>0.5){
     vec2 tuv=vec2(atan(d.z,d.x)*0.15915494+uBgRot,acos(clamp(d.y,-1.,1.))*0.31830989);
-    return textureLod(uBgTex,tuv,0.0).rgb*uBgGain;
+    vec3 c=textureLod(uBgTex,tuv,0.0).rgb*uBgGain;
+    return c/(1.0+0.30*c);   // soft knee: keeps the lamp cores in the HDRI from clipping
   }
   vec2 cp=d.xz/(d.y+.14);
   float c=fbm(cp*1.1+vec2(.7,2.3)+uT*.010)*.62+fbm(cp*3.3+vec2(4.1,1.2)+uT*.004)*.38;
@@ -374,7 +377,8 @@ void main(){
   // lamp atmosphere: small HDR bulb + soft halo (the head hides the upper part)
   vec3 tl=lamp-eye;float dl=length(tl);
   float ang=acos(clamp(dot(d,tl/dl),-1.,1.));
-  lin+=vec3(1.0,.70,.36)*(4.5*exp(-ang*ang/.000012)+.40*exp(-ang*ang/.0016)+.010*exp(-ang/.22))*(1.0-covHead);
+  // with the HDRI background the real lamp in the panorama is the bright source, so the procedural halo is off
+  lin+=vec3(1.0,.70,.36)*(4.5*exp(-ang*ang/.000012)+.40*exp(-ang*ang/.0016)+.010*exp(-ang/.22))*(1.0-covHead)*(1.0-uHasBg);
   // volumetric rain mist lit by the lamp (light shaft)
   if(uReflect<0.5 && d.y<0.32){
     float tMax=min(d.y<0.? groundT : 26.0, 16.0);

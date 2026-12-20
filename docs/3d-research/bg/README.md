@@ -14,5 +14,7 @@ Source file: `https://dl.polyhaven.org/file/ph-assets/HDRIs/hdr/2k/vignaioli_nig
 - The page reads `bg/<name>.hdr` with a synchronous `XMLHttpRequest`. A local `file://` page
   needs the Chromium flag `--allow-file-access-from-files` (the render script sets it), or
   serve `docs/3d-research` with a local HTTP server.
-- Tuning: `BG_ROT` turns the panorama around the vertical axis; `BG_GAIN` scales its brightness
-  (the HDRI is much brighter than the procedural sky, so the default is 0.045).
+- Tuning: `BG_ROT = 0.3004` turns the panorama so the lamp at u = 0.506 sits at the camera lamp's azimuth;
+  `BG_GAIN = 0.06` scales the HDRI brightness (the HDRI is much brighter than the procedural sky).
+- With the HDRI background the procedural lamp is raised so its bulb lines up with that real lamp,
+  and the procedural halo is turned off, so the real lamp core is the bright source.
