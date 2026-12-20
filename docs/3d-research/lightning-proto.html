@@ -1,0 +1,273 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>3D lightning prototype (research, v2)</title>
+<style>html,body{margin:0;background:#000}canvas{display:block}</style>
+<canvas id="gl" width="1280" height="720"></canvas>
+<script>
+// Research prototype v2 for docs/3d-research/07-lightning.md and
+// 08-lightning-details.md. Applies the three fixes from chapter 8:
+//   1) screen-space capsule distance with minimum width and energy scaling
+//   2) two-stage cloud glow kept in linear HDR, then filmic tonemap
+//   3) mirrored bolt geometry below the horizon as the wet-road reflection
+// App code is not used. Deterministic: renderAt(t) depends only on t.
+const canvas=document.getElementById('gl');
+const gl=canvas.getContext('webgl2');
+if(!gl)throw new Error('WebGL2 unavailable');
+
+function mulberry(seed){let a=seed>>>0;return()=>{a=(a+0x6D2B79F5)>>>0;let t=Math.imul(a^(a>>>15),1|a);t=(t+Math.imul(t^(t>>>7),61|t))^t;return((t^(t>>>14))>>>0)/4294967296}}
+
+// ---- flash timeline (chapter 4) ----
+const STROKES=[{t:0,A:1},{t:.062,A:.55},{t:.128,A:.40}];
+const TR=1.5e-6, TD=60e-6;
+function strokeShape(dt){if(dt<0)return 0;return (1-Math.exp(-dt/TR))*Math.exp(-dt/TD)}
+function flashLight(t){
+  let L=0;
+  for(const s of STROKES){
+    L+=s.A*strokeShape(t-s.t);
+    L+=s.A*.03*Math.exp(-Math.max(0,t-s.t)/.09)*(t>=s.t?1:0);
+  }
+  return L;
+}
+
+// ---- camera ----
+const W=canvas.width,H=canvas.height;
+const eye=[0,1.7,0], fov=55*Math.PI/180, aspect=W/H;
+const target=[420,330,-2600];
+function norm(v){const l=Math.hypot(...v);return v.map(x=>x/l)}
+function cross(a,b){return[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]]}
+const fwd=norm([target[0]-eye[0],target[1]-eye[1],target[2]-eye[2]]);
+const right=norm(cross(fwd,[0,1,0])), up=cross(right,fwd);
+const tanH=Math.tan(fov/2);
+function project(p){
+  const d=[p[0]-eye[0],p[1]-eye[1],p[2]-eye[2]];
+  const z=d[0]*fwd[0]+d[1]*fwd[1]+d[2]*fwd[2];
+  if(z<=.1)return null;
+  const x=(d[0]*right[0]+d[1]*right[1]+d[2]*right[2])/(z*tanH*aspect);
+  const y=(d[0]*up[0]+d[1]*up[1]+d[2]*up[2])/(z*tanH);
+  return {px:(x*.5+.5)*W, py:(y*.5+.5)*H, z};
+}
+// horizon pixel height for the reflection clip
+const horizonProj=project([eye[0]+fwd[0]*1e6, eye[1], eye[2]+fwd[2]*1e6]);
+const horizonPy=horizonProj?horizonProj.py:H*.5;
+
+// ---- 3D channel by midpoint displacement ----
+function midpointPath(a,b,depth,rough,rand,out){
+  if(depth===0){out.push(b);return}
+  const mid=a.map((v,i)=>(v+b[i])/2);
+  const seg=b.map((v,i)=>v-a[i]),len=Math.hypot(...seg);
+  const perp1=norm(cross(seg,[0,1,0]));
+  const perp2=norm(cross(seg,perp1));
+  const amp=len*rough*Math.pow(2,-.8);
+  for(const p of [perp1,perp2]){
+    if(p===perp1||Math.abs(p[1])>.01){
+      const o=(rand()-.5)*2*amp;
+      for(let i=0;i<3;i++)mid[i]+=p[i]*o;
+    }
+  }
+  midpointPath(a,mid,depth-1,rough,rand,out);
+  midpointPath(mid,b,depth-1,rough,rand,out);
+}
+function buildBolt(){
+  const rand=mulberry(1337);
+  const tip=[420,0,-2600], root=[300,1100,-2750];
+  const main=[root]; midpointPath(root,tip,5,.62,rand,main);
+  const channels=[{pts:main,width:1,alpha:1,branch:false}];
+  for(const f of [.28,.40,.55,.68,.8]){
+    const i=Math.max(2,Math.floor((main.length-1)*f));
+    const p=main[i], above=main[i-3]||root;
+    const tan=norm([p[0]-above[0],p[1]-above[1],p[2]-above[2]]);
+    const ang=(15+rand()*30)*Math.PI/180;
+    const side=rand()<.5?-1:1;
+    const h=norm([tan[0]*Math.cos(ang)+side*.6, -Math.cos(ang), tan[2]*Math.cos(ang)+(rand()-.5)*.5]);
+    const len=(tip[1]-p[1])*(.2+rand()*.2)+80;
+    const end=[p[0]+h[0]*len,p[1]+h[1]*len,p[2]+h[2]*len];
+    if(end[1]<5)end[1]=5;
+    const pts=[p]; midpointPath(p,end,4,.55,rand,pts);
+    channels.push({pts,width:.45+.15*rand(),alpha:.5+.2*rand(),branch:true});
+  }
+  return channels;
+}
+const channels=buildBolt();
+
+// ---- shaders ----
+function compile(type,src){const s=gl.createShader(type);gl.shaderSource(s,src);gl.compileShader(s);if(!gl.getShaderParameter(s,gl.COMPILE_STATUS))throw new Error(gl.getShaderInfoLog(s));return s}
+function program(vs,fs){const p=gl.createProgram();gl.attachShader(p,compile(gl.VERTEX_SHADER,vs));gl.attachShader(p,compile(gl.FRAGMENT_SHADER,fs));gl.linkProgram(p);if(!gl.getProgramParameter(p,gl.LINK_STATUS))throw new Error(gl.getProgramInfoLog(p));return p}
+
+const bgVS=`#version 300 es
+in vec2 pos;out vec2 uv;
+void main(){uv=pos;gl_Position=vec4(pos,0.,1.);}`;
+const bgFS=`#version 300 es
+precision highp float;
+in vec2 uv;out vec4 o;
+uniform vec3 eye,fwd,right,up,rootDir,midDir,strike;
+uniform float tanH,aspect,light;
+float h(vec2 p){return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453);}
+float n(vec2 p){vec2 i=floor(p),f=fract(p);f=f*f*(3.-2.*f);
+  return mix(mix(h(i),h(i+vec2(1,0)),f.x),mix(h(i+vec2(0,1)),h(i+vec2(1,1)),f.x),f.y);}
+float fbm(vec2 p){float s=0.,a=.5;for(int i=0;i<5;i++){s+=a*n(p);p=p*2.03+vec2(7.1,3.3);a*=.5;}return s;}
+vec3 filmic(vec3 x){return clamp((x*(2.51*x+.03))/(x*(2.43*x+.59)+.14),0.,1.);}
+float lobe(float ang,float s){return exp(-pow(ang/s,2.));}
+void main(){
+  vec3 d=normalize(fwd+right*uv.x*aspect*tanH+up*uv.y*tanH);
+  vec3 lin;
+  if(d.y>0.){
+    vec2 cp=d.xz/(d.y+.18);
+    float c=fbm(cp*1.6+vec2(1.7,4.2))*.75+fbm(cp*4.1)*.25;
+    float deck=smoothstep(0.,.22,d.y+.08*(c-.5));
+    lin=mix(vec3(.045,.055,.08),vec3(.07,.085,.12),clamp(d.y*2.4,0.,1.));
+    lin=mix(lin,vec3(.10,.115,.155)*(.6+.7*c),deck*.8);
+    // two-stage glow: narrow inner + wide multiple-scattered halo (chapter 8.2)
+    float a1=acos(clamp(dot(d,normalize(rootDir)),-1.,1.));
+    float a2=acos(clamp(dot(d,normalize(midDir)),-1.,1.));
+    float glow=.65*(1.1*lobe(a1,.05)+.22*lobe(a1,.32))
+              +.35*(.8*lobe(a2,.05)+.18*lobe(a2,.45));
+    lin+=vec3(.72,.80,1.)*light*glow*deck*(.35+.65*c);
+  }else{
+    float t=-eye.y/d.y;
+    vec3 hit=eye+d*t;
+    lin=vec3(.012,.015,.02)+vec3(.02,.024,.032)*exp(-t/9000.);
+    // broad wet sheen under the flash; the mirrored bolt is drawn separately
+    float s=exp(-pow((hit.x-strike.x)/(240.+t*.25),2.))*exp(-t/7000.);
+    lin+=vec3(.30,.38,.62)*light*s*.10;
+    o=vec4(pow(filmic(lin*1.4),vec3(1./2.2)),1.);
+    return;
+  }
+  o=vec4(pow(filmic(lin*1.4),vec3(1./2.2)),1.);
+}`;
+
+// Capsule-distance bolt: one quad per chunk, min distance to all segments in
+// that chunk, round joins with no double brightness, minimum pixel width.
+const boltVS=`#version 300 es
+in vec2 pos;
+void main(){gl_Position=vec4(pos,0.,1.);}`;
+const boltFS=`#version 300 es
+precision highp float;
+out vec4 o;
+uniform vec4 segs[12];   // segment endpoints in pixels
+uniform int segCount;
+uniform float coreHalf,haloHalf,alpha,light,clipBelow;
+uniform int mirrored;
+float sdSeg(vec2 p,vec2 a,vec2 b){
+  vec2 pa=p-a,ba=b-a;
+  float t=clamp(dot(pa,ba)/max(dot(ba,ba),1e-6),0.,1.);
+  return length(pa-ba*t);
+}
+void main(){
+  vec2 p=gl_FragCoord.xy;
+  if(mirrored==1&&p.y>clipBelow)discard;
+  float d=1e6;
+  for(int i=0;i<12;i++){
+    if(i>=segCount)break;
+    d=min(d,sdSeg(p,segs[i].xy,segs[i].zw));
+  }
+  float cov=clamp(coreHalf+.5-d,0.,1.);
+  float halo=exp(-pow(d/haloHalf,2.));
+  float coreI=mirrored==1?.0:1.;
+  vec3 col=vec3(.96,.98,1.)*cov*coreI+vec3(.42,.52,1.)*halo*.32;
+  col+=vec3(.02,.02,.02)*0.;
+  o=vec4(col*alpha*light,1.);
+}`;
+
+const bg=program(bgVS,bgFS), bp=program(boltVS,boltFS);
+const quad=gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER,quad);
+gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,1,-1,-1,1,1,1]),gl.STATIC_DRAW);
+const vquad=gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER,vquad);
+gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,1,-1,-1,1,1,1]),gl.STATIC_DRAW);
+
+function drawChunk(segs, quadNdc, coreHalf, haloHalf, alpha, light, mirrored){
+  gl.bindBuffer(gl.ARRAY_BUFFER,vquad);
+  gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(quadNdc),gl.DYNAMIC_DRAW);
+  const loc=gl.getAttribLocation(bp,'pos');gl.enableVertexAttribArray(loc);gl.vertexAttribPointer(loc,2,gl.FLOAT,false,0,0);
+  const arr=new Float32Array(48);
+  for(let i=0;i<segs.length;i++){arr[i*4]=segs[i][0];arr[i*4+1]=segs[i][1];arr[i*4+2]=segs[i][2];arr[i*4+3]=segs[i][3];}
+  gl.uniform4fv(gl.getUniformLocation(bp,'segs'),arr);
+  gl.uniform1i(gl.getUniformLocation(bp,'segCount'),segs.length);
+  gl.uniform1f(gl.getUniformLocation(bp,'coreHalf'),coreHalf);
+  gl.uniform1f(gl.getUniformLocation(bp,'haloHalf'),haloHalf);
+  gl.uniform1f(gl.getUniformLocation(bp,'alpha'),alpha);
+  gl.uniform1f(gl.getUniformLocation(bp,'light'),light);
+  gl.uniform1f(gl.getUniformLocation(bp,'clipBelow'),horizonPy);
+  gl.uniform1i(gl.getUniformLocation(bp,'mirrored'),mirrored?1:0);
+  gl.drawArrays(gl.TRIANGLE_STRIP,0,4);
+}
+
+function drawChannel(ch, light, t, branchFade, mirror){
+  const pts=ch.pts.map(p=>mirror?[p[0],-p[1],p[2]]:p);
+  const proj=pts.map(project);
+  if(proj.some(p=>!p))return;
+  // min width and energy conservation (chapter 8.1)
+  const dist=proj[Math.floor(proj.length/2)].z;
+  const baseHalf=(ch.branch?.62:1.05)*(1800/2600)*(dist/1800); // 1080p-like px
+  const geoHalf=Math.max(.35,baseHalf);
+  const minHalf=ch.branch?.6:.8;                 // full width >= 1.2 / 1.6 px
+  let coreHalf=Math.max(minHalf,geoHalf);
+  if(mirror)coreHalf*=1.9;                       // vertical smear
+  const energy=Math.min(1,(geoHalf/Math.max(minHalf,geoHalf))**2);
+  const haloHalf=coreHalf*(mirror?5.5:4.0)+1.0;
+  const alpha=(ch.branch?ch.alpha*branchFade:1)*(mirror?.42:1);
+  const pix=proj.map((p,i)=>{
+    let x=p.px,y=p.py;
+    if(mirror){ // ripple sway grows away from the horizon (chapter 8.3.4)
+      const depth=Math.max(0,p.py-horizonPy)/H;
+      x+=Math.sin(p.py*.11+t*6.0)*4.0*depth;
+      x+=Math.sin(p.py*.23-t*3.1)*1.6*depth;
+    }
+    return [x,y,p.z,pts[i][1]];
+  });
+  const CH=6;
+  for(let s=0;s<pix.length-1;s+=CH){
+    const end=Math.min(pix.length-1,s+CH);
+    const segs=[];
+    for(let i=s;i<end;i++)segs.push([pix[i][0],pix[i][1],pix[i+1][0],pix[i+1][1]]);
+    if(!segs.length)continue;
+    let x0=1e9,y0=1e9,x1=-1e9,y1=-1e9;
+    for(let i=s;i<=end;i++){const p=pix[i];x0=Math.min(x0,p[0]);x1=Math.max(x1,p[0]);y0=Math.min(y0,p[1]);y1=Math.max(y1,p[1]);}
+    const m=haloHalf+2;
+    const nx0=Math.max(-1,(x0-m)/W*2-1),nx1=Math.min(1,(x1+m)/W*2-1);
+    const ny0=Math.max(-1,(y0-m)/H*2-1),ny1=Math.min(1,(y1+m)/H*2-1);
+    // brightness falls toward the cloud base (chapter 7)
+    const midAlt=pts[Math.floor((s+end)/2)][1]/1100;
+    const alt=Math.max(.25,1-.55*Math.max(0,Math.min(1,midAlt)));
+    const off=mirror?.35:.55;
+    drawChunk(segs,[nx0,ny0,nx1,ny0,nx0,ny1,nx1,ny1],coreHalf,haloHalf,alpha*energy*alt*off,Math.min(1.6,light),mirror);
+  }
+}
+
+function renderAt(t){
+  const light=flashLight(t);
+  const branchFade=.3+.7*Math.exp(-Math.max(0,t)/.05);
+  gl.viewport(0,0,W,H);gl.disable(gl.DEPTH_TEST);gl.disable(gl.BLEND);
+  gl.clearColor(0,0,0,1);gl.clear(gl.COLOR_BUFFER_BIT);
+  gl.useProgram(bg);
+  gl.bindBuffer(gl.ARRAY_BUFFER,quad);
+  const loc=gl.getAttribLocation(bg,'pos');gl.enableVertexAttribArray(loc);gl.vertexAttribPointer(loc,2,gl.FLOAT,false,0,0);
+  const main=channels[0].pts;
+  const root=main[0], tip=main[main.length-1], mid=main[Math.floor(main.length*.35)];
+  const dirOf=p=>norm([p[0]-eye[0],p[1]-eye[1],p[2]-eye[2]]);
+  gl.uniform3fv(gl.getUniformLocation(bg,'eye'),eye);
+  gl.uniform3fv(gl.getUniformLocation(bg,'fwd'),fwd);
+  gl.uniform3fv(gl.getUniformLocation(bg,'right'),right);
+  gl.uniform3fv(gl.getUniformLocation(bg,'up'),up);
+  gl.uniform3fv(gl.getUniformLocation(bg,'rootDir'),dirOf(root));
+  gl.uniform3fv(gl.getUniformLocation(bg,'midDir'),dirOf(mid));
+  gl.uniform3fv(gl.getUniformLocation(bg,'strike'),tip);
+  gl.uniform1f(gl.getUniformLocation(bg,'tanH'),tanH);
+  gl.uniform1f(gl.getUniformLocation(bg,'aspect'),aspect);
+  gl.uniform1f(gl.getUniformLocation(bg,'light'),Math.min(1.4,light));
+  gl.drawArrays(gl.TRIANGLE_STRIP,0,4);
+  if(light>.002){
+    gl.enable(gl.BLEND);gl.blendFunc(gl.ONE,gl.ONE);
+    gl.useProgram(bp);
+    // mirrored main channel first (wet-road reflection), then branches and main
+    drawChannel(channels[0],light,t,branchFade,true);
+    for(const c of channels)drawChannel(c,light,t,branchFade,false);
+  }
+  gl.finish();
+  return {t,light,horizonPy};
+}
+window.renderAt=renderAt;
+window.flashInfo={strokes:STROKES,channels:channels.length,horizonPy};
+renderAt(0.00002);
+</script>

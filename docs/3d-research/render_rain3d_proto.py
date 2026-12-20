@@ -1,0 +1,34 @@
+"""Render two research frames of the 3D rain prototype (docs/3d-research)."""
+import json, os, sys
+from pathlib import Path
+from playwright.sync_api import sync_playwright
+
+HERE = Path(__file__).resolve().parent
+HTML = HERE / 'rain3d-proto.html'
+OUT = HERE / 'renders'
+CHROMIUM = Path(os.environ['LOCALAPPDATA']) / 'ms-playwright' / 'chromium-1259' / 'chrome-win64' / 'chrome.exe'
+
+def main():
+    OUT.mkdir(exist_ok=True)
+    # Two frames 1/30 s apart: drops move ~0.3 m, so streaks shift between frames.
+    frames = [(1.0, 'rain3d-frame1.png'), (1.0333, 'rain3d-frame2.png')]
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(executable_path=str(CHROMIUM),
+                                     args=['--use-gl=angle', '--enable-unsafe-swiftshader'])
+        page = browser.new_page(viewport={'width': 1280, 'height': 720})
+        errors = []
+        page.on('pageerror', lambda e: errors.append(str(e)))
+        page.goto(HTML.as_uri())
+        page.wait_for_function('window.renderAt !== undefined', timeout=15000)
+        print('rain3d info:', json.dumps(page.evaluate('window.rain3dInfo')))
+        for t, name in frames:
+            stats = page.evaluate(f'window.renderAt({t})')
+            page.locator('#gl').screenshot(path=str(OUT / name))
+            print(name, json.dumps(stats))
+        if errors:
+            print('page errors:', errors)
+            sys.exit(1)
+        browser.close()
+
+if __name__ == '__main__':
+    main()
