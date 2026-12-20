@@ -18,8 +18,9 @@ def main():
         page = browser.new_page(viewport={'width': 1280, 'height': 720})
         errors = []
         page.on('pageerror', lambda e: errors.append(str(e)))
-        page.goto(HTML.as_uri())
-        page.wait_for_function('window.renderAt !== undefined', timeout=15000)
+        # shader compile can be slow on a busy machine, so use a generous timeout
+        page.goto(HTML.as_uri(), wait_until='commit', timeout=120000)
+        page.wait_for_function('window.renderAt !== undefined', timeout=120000)
         print('rain3d info:', json.dumps(page.evaluate('window.rain3dInfo')))
         for t, name in frames:
             stats = page.evaluate(f'window.renderAt({t})')
