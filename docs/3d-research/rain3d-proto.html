@@ -1,6 +1,6 @@
 <!doctype html>
 <meta charset="utf-8">
-<title>3D rain prototype v5 (research, pro video look)</title>
+<title>3D rain prototype v7 (research, pro video look)</title>
 <style>html,body{margin:0;background:#000}canvas{display:block}</style>
 <canvas id="gl" width="1280" height="720"></canvas>
 <script>
@@ -70,7 +70,7 @@ const splSeed=new Float32Array(NSPL*4), splExtra=new Float32Array(NSPL*2);
    splSeed[i*4+1]= 1.4+11.0*Math.pow(r(),1.2);
    splSeed[i*4+2]= r();               // phase
    splSeed[i*4+3]= 0.30+r()*0.75;     // period
-   splExtra[i*2]= 0.8+r()*0.55;       // scale
+   splExtra[i*2]= 0.62+r()*0.9;       // scale
    splExtra[i*2+1]= r();              // seed
  }}
 
@@ -92,7 +92,9 @@ void main(){
   float y=s*H_TOP;
   float age=(H_TOP-y)/v;
   vec3 head=vec3(aBase.x+uWind.x*age, y, aBase.z+uWind.z*age);
-  vec3 vel=vec3(uWind.x,-v,uWind.z);
+  // small per-drop drift so streaks do not all point the same way
+  vec3 jit=vec3((fract(aBase.w*7.31)-0.5)*0.55, 0.0, (fract(aBase.w*3.17)-0.5)*0.45);
+  vec3 vel=vec3(uWind.x,-v,uWind.z)+jit;
   vec3 tail=head-vel*SHUTTER;
   vec4 ch=uVP*vec4(head,1.0), ct=uVP*vec4(tail,1.0);
   if(ch.w<=0.06||ct.w<=0.06){gl_Position=vec4(2.,2.,2.,1.);return;}
@@ -125,7 +127,7 @@ out vec4 o;
 void main(){
   float y=clamp(abs(vUv.y),0.,1.);
   float across=1.0-smoothstep(0.45,1.0,y);
-  float along=smoothstep(0.,0.20,vUv.x)*smoothstep(1.,0.80,vUv.x);
+  float along=smoothstep(0.,0.16,vUv.x)*smoothstep(1.,0.86,vUv.x)*mix(0.62,1.16,vUv.x);
   float a=across*along*(0.34+0.20*vLamp)*vEnergy*vFog/(1.0+1.4*vSoft);
   a*=smoothstep(0.02,0.30,vY);
   vec3 col=mix(vec3(0.50,0.63,0.92),vec3(1.0,0.80,0.52),clamp(vLamp*1.5,0.,1.));
@@ -170,23 +172,29 @@ float h1(float n){return fract(sin(n*127.1)*43758.5453);}
 void main(){
   float a=vA;
   float sum=0.;
-  for(int i=0;i<8;i++){
+  for(int i=0;i<10;i++){
     float fi=float(i);
     float r1=h1(vSeed*13.7+fi*3.17), r2=h1(vSeed*7.3+fi*5.71);
     float ang=mix(-1.15,1.15,r1);
-    float sp=mix(0.75,1.15,r2);
+    float sp=mix(0.70,1.20,r2);
     float ay=cos(ang)*sp*2.1*a-2.75*a*a;
     if(ay<0.0) continue;
     vec2 dv=vLocal-vec2(sin(ang)*sp*a*0.085, ay*0.085+0.004);
-    float rad=0.0018+0.0010*r2;
+    float rad=0.0020+0.0012*r2;
     sum+=exp(-dot(dv,dv)/(rad*rad))*(0.7+0.6*r1);
   }
+  // central rebound jet with a bead on top (the crown column of a drop hit)
+  float jh=0.135*a*(1.0-0.42*a);
+  float jx=exp(-pow(vLocal.x/(0.0017*(1.0-0.45*a)),2.0));
+  float jy=smoothstep(-0.002,0.004,vLocal.y)*smoothstep(jh,jh-0.012,vLocal.y);
+  float jet=jx*jy;
+  float bead=exp(-dot(vLocal-vec2(0.,jh),vLocal-vec2(0.,jh))/(0.0024*0.0024))*step(0.02,jh);
   // small spray ring at the impact point
   float rr=length(vLocal*vec2(1.0,2.2));
   float ring=exp(-pow((rr-0.050*a)/0.006,2.))*smoothstep(0.0,0.22,a);
   // ground glint at impact
   float glint=exp(-dot(vLocal,vLocal)/(0.018*0.018))*smoothstep(0.0,0.08,a)*smoothstep(0.55,0.12,a);
-  float b=(sum*1.7+ring*0.10+glint*0.40)*(1.0-smoothstep(0.70,1.0,a));
+  float b=(sum*1.8+jet*0.60+bead*1.3+ring*0.10+glint*0.40)*(1.0-smoothstep(0.70,1.0,a));
   vec3 col=mix(vec3(0.55,0.66,0.90),vec3(1.0,0.82,0.56),clamp(vLight*2.2,0.,1.))*(0.10+1.1*vLight);
   o=vec4(col*b*0.42*uWeight,1.0);
 }`;
@@ -213,6 +221,8 @@ vec3 skyCol(vec3 d){
   vec3 base=mix(vec3(.014,.019,.030),vec3(.004,.006,.012),clamp(d.y*2.0,0.,1.));
   vec3 cloud=vec3(.020,.026,.038)*(.30+1.0*c);
   base=mix(base,cloud,smoothstep(.15,.90,c)*.35*smoothstep(-.06,.30,d.y+.08*(c-.5)));
+  // faint light pollution glow along the horizon
+  base+=vec3(.009,.006,.004)*exp(-max(d.y,0.)*16.0);
   return base;
 }
 // rain ripple field: 4 nearest cells. xy = slope-like displacement, z = ring strength
@@ -284,11 +294,17 @@ void main(){
     ruv+=wob*vec2(mix(.010,.024,puddle),mix(.006,.014,puddle));
     float rough=1.0-puddle;
     // rough wet asphalt stretches the mirror image vertically; puddles stay sharp
-    float sy=0.0014+0.030*rough;
-    vec3 refl=texture(uReflTex,ruv).rgb*0.32;
-    refl+=(texture(uReflTex,ruv+vec2(0.,sy*0.33)).rgb+texture(uReflTex,ruv-vec2(0.,sy*0.33)).rgb)*0.16;
-    refl+=(texture(uReflTex,ruv+vec2(0.,sy*0.66)).rgb+texture(uReflTex,ruv-vec2(0.,sy*0.66)).rgb)*0.11;
-    refl+=(texture(uReflTex,ruv+vec2(0.,sy)).rgb+texture(uReflTex,ruv-vec2(0.,sy)).rgb)*0.07;
+    float sy=0.0014+0.045*rough;
+    // 9-tap gaussian along the vertical: rough asphalt smears the mirror image smoothly
+    vec3 refl=vec3(0.);
+    float wsum=0.;
+    for(int k=-4;k<=4;k++){
+      float fk=float(k)/4.0;
+      float w=exp(-fk*fk*2.2);
+      refl+=texture(uReflTex,ruv+vec2(0.,fk*sy)).rgb*w;
+      wsum+=w;
+    }
+    refl/=wsum;
     float cosT=clamp(-d.y,0.,1.);
     float F=0.02+0.98*pow(1.-cosT,5.0);
     vec3 reflMul=vec3(1.0,0.94+0.06*puddle,0.88+0.12*puddle)*(0.35+0.65*puddle)*(0.55+0.45*F)*1.75;
@@ -302,6 +318,14 @@ void main(){
     col=mix(vec3(.022,.03,.045),col,exp(-dist/42.0));
     lin=col;
   }
+  // lamp head (lampshade): dark housing above the bulb that also cuts the upper halo
+  float covHead=0.,headDepth=400.;
+  {
+    vec3 hc=lamp+vec3(0.,0.155,0.)-eye;
+    float bh=dot(hc,d), ch=dot(hc,hc)-0.135*0.135;
+    float dh=bh*bh-ch;
+    if(dh>0.0){float th=-bh-sqrt(dh); if(th>0.0&&th<groundT){covHead=1.0;headDepth=th;}}
+  }
   // overlay pole and arm with AA coverage
   float cov=max(covPole,covArm);
   if(cov>0.0){
@@ -309,14 +333,18 @@ void main(){
     lin=mix(lin,pc,cov);
     depthV=mix(depthV, covArm>covPole?armDepth:poleDepth, cov);
   }
-  // lamp atmosphere: small HDR bulb + soft halo
+  if(covHead>0.5){
+    lin=vec3(.016,.015,.014)+vec3(.5,.32,.14)*.22*exp(-pow((hitY-3.30)/0.16,2.));
+    depthV=headDepth;
+  }
+  // lamp atmosphere: small HDR bulb + soft halo (the head hides the upper part)
   vec3 tl=lamp-eye;float dl=length(tl);
   float ang=acos(clamp(dot(d,tl/dl),-1.,1.));
-  lin+=vec3(1.0,.70,.36)*(4.5*exp(-ang*ang/.000012)+.40*exp(-ang*ang/.0016)+.010*exp(-ang/.22));
+  lin+=vec3(1.0,.70,.36)*(4.5*exp(-ang*ang/.000012)+.40*exp(-ang*ang/.0016)+.010*exp(-ang/.22))*(1.0-covHead);
   // volumetric rain mist lit by the lamp (light shaft)
   if(uReflect<0.5 && d.y<0.32){
     float tMax=min(d.y<0.? groundT : 26.0, 16.0);
-    const int STEPS=10;
+    const int STEPS=14;
     float dt=(tMax-0.25)/float(STEPS);
     float jit=h(gl_FragCoord.xy+vec2(uT*13.0,7.0));
     vec3 acc=vec3(0.);
@@ -377,7 +405,7 @@ vec3 filmic(vec3 x){return clamp((x*(2.51*x+.03))/(x*(2.43*x+.59)+.14),0.,1.);}
 void main(){
   // chromatic aberration: red and blue slightly shifted toward the frame corners
   vec2 dv=vUv-0.5;
-  vec2 off=dv*dot(dv,dv)*0.014;
+  vec2 off=dv*dot(dv,dv)*0.009;
   vec3 c;
   c.r=texture(uScene,vUv+off).r;
   c.g=texture(uScene,vUv).g;
@@ -567,7 +595,7 @@ window.renderAt=renderAt;
 const dbgP=program(fsVS,`#version 300 es
 precision highp float;in vec2 vUv;out vec4 o;uniform sampler2D uTex;void main(){vec3 c=texture(uTex,vUv).rgb;o=vec4(pow(c/(1.0+max(c,0.0)),vec3(1./2.2)),1.);}`);
 window.debugRT=(name)=>{const rt=name==='refl'?reflRT:name==='main'?mainRT:name==='bloom'?bloomA:null;bindTarget(null);gl.useProgram(dbgP);gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,rt.tex);gl.uniform1i(loc(dbgP,'uTex'),0);drawFullscreen();gl.finish();};
-window.rain3dInfo={version:5,drops:COUNT,splashes:NSPL,height:H_TOP,fallSpeed:VFALL,wind:WIND,shutter:SHUTTER,lamp,
+window.rain3dInfo={version:7,drops:COUNT,splashes:NSPL,height:H_TOP,fallSpeed:VFALL,wind:WIND,shutter:SHUTTER,lamp,
   passes:['reflection(640x360)','main HDR(1280x720)+depth MRT','bloom(320x180)+wide bloom(160x90)','composite(DoF+bloom+grade)']};
 renderAt(0);
 </script>
