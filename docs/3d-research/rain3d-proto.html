@@ -1,6 +1,6 @@
 <!doctype html>
 <meta charset="utf-8">
-<title>3D rain prototype v14 (research, pro video look)</title>
+<title>3D rain prototype v15 (research, pro video look)</title>
 <style>html,body{margin:0;background:#000}canvas{display:block}</style>
 <canvas id="gl" width="1280" height="720"></canvas>
 <script>
@@ -25,6 +25,9 @@ const PUD_LO=STORM?0.44:0.485, PUD_HI=STORM?0.56:0.585;   // puddle mask edges
 const RIPPLE_T=STORM?2.15:1.55;                           // ripple ring speed
 const MISTK=STORM?1.7:1.0;                                // rain mist density gain
 const RAIN_AMB=STORM?0.085:0.055, RAIN_FOG=STORM?22.0:18.0;
+// optional real HDRI background: ?bg=vignaioli_night loads bg/<name>.hdr (CC0, Poly Haven)
+const BGNAME=new URLSearchParams(location.search).get('bg');
+const BG_ROT=0.25, BG_GAIN=0.045;
 
 // ---- math ----
 function perspective(fovy,asp,n,f){const t=1/Math.tan(fovy/2);return new Float32Array([t/asp,0,0,0, 0,t,0,0, 0,0,(f+n)/(n-f),-1, 0,0,2*f*n/(n-f),0])}
@@ -228,12 +231,18 @@ uniform vec3 eye,fwd,right,up,lamp,pole;
 uniform float tanH,aspect,uT,uReflect,POLE_TOP,ARM_Y;
 uniform mat4 uVPM;
 uniform sampler2D uReflTex;
+uniform sampler2D uBgTex;
+uniform float uHasBg,uBgRot,uBgGain;
 float h(vec2 p){return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453);}
 float n(vec2 p){vec2 i=floor(p),f=fract(p);f=f*f*(3.-2.*f);
   return mix(mix(h(i),h(i+vec2(1,0)),f.x),mix(h(i+vec2(0,1)),h(i+vec2(1,1)),f.x),f.y);}
 float fbm(vec2 p){float s=0.,a=.5;for(int i=0;i<5;i++){s+=a*n(p);p=p*2.02+vec2(3.7,1.9);a*=.5;}return s;}
 float fbm3(vec2 p){float s=0.,a=.5;for(int i=0;i<3;i++){s+=a*n(p);p=p*2.03+vec2(3.7,1.9);a*=.5;}return s;}
 vec3 skyCol(vec3 d){
+  if(uHasBg>0.5){
+    vec2 tuv=vec2(atan(d.z,d.x)*0.15915494+uBgRot,acos(clamp(d.y,-1.,1.))*0.31830989);
+    return textureLod(uBgTex,tuv,0.0).rgb*uBgGain;
+  }
   vec2 cp=d.xz/(d.y+.14);
   float c=fbm(cp*1.1+vec2(.7,2.3)+uT*.010)*.62+fbm(cp*3.3+vec2(4.1,1.2)+uT*.004)*.38;
   vec3 base=mix(vec3(.014,.019,.030),vec3(.004,.006,.012),clamp(d.y*2.0,0.,1.));
@@ -494,6 +503,55 @@ gl.bindFramebuffer(gl.FRAMEBUFFER,null);
 const rainP=program(rainVS,rainFS), splP=program(splVS,splFS), bgP=program(fsVS,bgFS),
       brightP=program(fsVS,brightFS), blurP=program(fsVS,blurFS), compP=program(fsVS,compFS);
 
+// ---- optional HDRI background (Radiance .hdr RGBE decoder) ----
+function decodeHDR(s){
+  let pos=0;
+  const line=()=>{let t='';while(pos<s.length){const c=s.charCodeAt(pos++)&255;if(c===10)break;t+=String.fromCharCode(c);}return t};
+  let l=line();while(l!==''&&l.indexOf('FORMAT=32-bit_rle_rgbe')<0&&pos<s.length)l=line();
+  if(l!==''){while(l!=='')l=line();}
+  const res=line().trim().split(/\s+/), h=parseInt(res[1]), w=parseInt(res[3]);
+  const out=new Float32Array(w*h*4), scan=new Uint8Array(w*4);
+  let p=0;
+  for(let y=0;y<h;y++){
+    const b0=s.charCodeAt(pos)&255,b1=s.charCodeAt(pos+1)&255,b2=s.charCodeAt(pos+2)&255,b3=s.charCodeAt(pos+3)&255;
+    if(b0===2&&b1===2&&((b2<<8)|b3)===w){
+      pos+=4;
+      for(let ch=0;ch<4;ch++){
+        let x=0;
+        while(x<w){
+          const c=s.charCodeAt(pos++)&255;
+          if(c>128){const n=c-128,v=s.charCodeAt(pos++)&255;for(let k=0;k<n;k++)scan[ch*w+x++]=v;}
+          else{for(let k=0;k<c;k++)scan[ch*w+x++]=s.charCodeAt(pos++)&255;}
+        }
+      }
+      for(let x=0;x<w;x++){const e=scan[3*w+x],f=e>0?Math.pow(2,e-136):0;out[p++]=scan[x]*f;out[p++]=scan[w+x]*f;out[p++]=scan[2*w+x]*f;out[p++]=1;}
+    }else{
+      for(let x=0;x<w;x++){const e=s.charCodeAt(pos+3)&255,f=e>0?Math.pow(2,e-136):0;
+        out[p++]=(s.charCodeAt(pos)&255)*f;out[p++]=(s.charCodeAt(pos+1)&255)*f;out[p++]=(s.charCodeAt(pos+2)&255)*f;out[p++]=1;pos+=4;}
+    }
+  }
+  return {w,h,data:out};
+}
+let bgTex=gl.createTexture(), bgReady=false;
+gl.bindTexture(gl.TEXTURE_2D,bgTex);
+gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,1,1,0,gl.RGBA,gl.UNSIGNED_BYTE,new Uint8Array([0,0,0,255]));
+if(BGNAME){
+  try{
+    // file:// fetch needs the browser flag --allow-file-access-from-files (the render script sets it)
+    const x=new XMLHttpRequest();
+    x.open('GET','bg/'+BGNAME+'.hdr',false);
+    x.overrideMimeType('text/plain; charset=x-user-defined');
+    x.send();
+    const img=decodeHDR(x.responseText);
+    gl.bindTexture(gl.TEXTURE_2D,bgTex);
+    gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA16F,img.w,img.h,0,gl.RGBA,gl.FLOAT,img.data);
+    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.REPEAT);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
+    bgReady=true;
+    console.log('bg loaded',BGNAME,img.w+'x'+img.h);
+  }catch(err){console.warn('bg load failed',err);}
+}
+
 const bq=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,bq);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,1,-1,-1,1,1,1]),gl.STATIC_DRAW);
 const cornerBuf=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,cornerBuf);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([0,-1, 1,-1, 0,1, 1,1]),gl.STATIC_DRAW);
 const baseBuf=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,baseBuf);gl.bufferData(gl.ARRAY_BUFFER,base,gl.STATIC_DRAW);
@@ -550,6 +608,10 @@ function drawBG(t,cam,reflect,reflTex,vpm){
   gl.uniformMatrix4fv(loc(bgP,'uVPM'),false,vpm);
   gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,reflTex?reflTex.tex:null);
   gl.uniform1i(loc(bgP,'uReflTex'),0);
+  gl.activeTexture(gl.TEXTURE1);gl.bindTexture(gl.TEXTURE_2D,bgTex);gl.uniform1i(loc(bgP,'uBgTex'),1);
+  gl.uniform1f(loc(bgP,'uHasBg'),bgReady?1:0);
+  gl.uniform1f(loc(bgP,'uBgRot'),BG_ROT);
+  gl.uniform1f(loc(bgP,'uBgGain'),BG_GAIN);
   drawFullscreen();
 }
 function bindTarget(rt){
@@ -620,7 +682,7 @@ window.renderAt=renderAt;
 const dbgP=program(fsVS,`#version 300 es
 precision highp float;in vec2 vUv;out vec4 o;uniform sampler2D uTex;void main(){vec3 c=texture(uTex,vUv).rgb;o=vec4(pow(c/(1.0+max(c,0.0)),vec3(1./2.2)),1.);}`);
 window.debugRT=(name)=>{const rt=name==='refl'?reflRT:name==='main'?mainRT:name==='bloom'?bloomA:null;bindTarget(null);gl.useProgram(dbgP);gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,rt.tex);gl.uniform1i(loc(dbgP,'uTex'),0);drawFullscreen();gl.finish();};
-window.rain3dInfo={version:14,mode:STORM?'storm':'rain',drops:COUNT,splashes:NSPL,height:H_TOP,fallSpeed:VFALL,wind:WIND,shutter:SHUTTER,lamp,
+window.rain3dInfo={version:15,mode:STORM?'storm':'rain',bg:bgReady?BGNAME:null,drops:COUNT,splashes:NSPL,height:H_TOP,fallSpeed:VFALL,wind:WIND,shutter:SHUTTER,lamp,
   passes:['reflection(640x360)','main HDR(1280x720)+depth MRT','bloom(320x180)+wide bloom(160x90)','composite(DoF+bloom+grade)']};
 renderAt(0);
 </script>

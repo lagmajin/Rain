@@ -10,15 +10,20 @@ CHROMIUM = Path(os.environ['LOCALAPPDATA']) / 'ms-playwright' / 'chromium-1259' 
 
 def main():
     OUT.mkdir(exist_ok=True)
-    # optional preset: `python render_rain3d_proto.py storm` opens the page with ?mode=storm
-    mode = sys.argv[1] if len(sys.argv) > 1 else ''
-    prefix = 'rain3d-storm' if mode == 'storm' else 'rain3d'
-    url = HTML.as_uri() + (f'?mode={mode}' if mode else '')
+    # optional presets: `python render_rain3d_proto.py storm` opens ?mode=storm,
+    # `... vignaioli_night` opens ?bg=vignaioli_night (both can be combined).
+    args = sys.argv[1:]
+    mode = 'storm' if 'storm' in args else ''
+    bg = next((a for a in args if a != 'storm'), '')
+    prefix = 'rain3d' + ('-storm' if mode else '') + ('-bg' if bg else '')
+    query = '&'.join(q for q in [f'mode={mode}' if mode else '', f'bg={bg}' if bg else ''] if q)
+    url = HTML.as_uri() + (f'?{query}' if query else '')
     # Two frames 1/30 s apart: drops move ~0.3 m, so streaks shift between frames.
     frames = [(1.0, f'{prefix}-frame1.png'), (1.0333, f'{prefix}-frame2.png')]
     with sync_playwright() as pw:
         browser = pw.chromium.launch(executable_path=str(CHROMIUM),
-                                     args=['--use-gl=angle', '--enable-unsafe-swiftshader'])
+                                     args=['--use-gl=angle', '--enable-unsafe-swiftshader',
+                                           '--allow-file-access-from-files'])
         page = browser.new_page(viewport={'width': 1280, 'height': 720})
         errors = []
         page.on('pageerror', lambda e: errors.append(str(e)))
