@@ -28,6 +28,8 @@ const RAIN_AMB=STORM?0.085:0.055, RAIN_FOG=STORM?22.0:18.0;
 // optional real HDRI background: ?bg=vignaioli_night loads bg/<name>.hdr (CC0, Poly Haven)
 const BGNAME=new URLSearchParams(location.search).get('bg');
 const BG_ROT=0.3004, BG_GAIN=0.06;
+// horizon mist band in front of the HDRI buildings: storm uses a taller, denser, slightly darker mist
+const BG_MIST=STORM?0.80:0.65, BG_MISTW=STORM?0.070:0.050, BG_MISTG=STORM?0.90:1.00;
 
 // ---- math ----
 function perspective(fovy,asp,n,f){const t=1/Math.tan(fovy/2);return new Float32Array([t/asp,0,0,0, 0,t,0,0, 0,0,(f+n)/(n-f),-1, 0,0,2*f*n/(n-f),0])}
@@ -246,14 +248,14 @@ vec3 skyCol(vec3 d){
     vec3 c=textureLod(uBgTex,tuv,0.0).rgb*uBgGain;
     c=c/(1.0+0.30*c);   // soft knee: keeps the lamp cores in the HDRI from clipping
     // low mist band in front of the buildings: hides their base and joins them to the wet road
-    float band=exp(-max(d.y,0.0)/0.050);
+    float band=exp(-max(d.y,0.0)/${BG_MISTW.toFixed(3)});
     float mn=fbm(vec2(atan(d.z,d.x)*2.2,d.y*22.0)+vec2(0.0,uT*0.02));
-    vec3 mist=vec3(.045,.041,.037)*(0.80+0.40*mn);
+    vec3 mist=vec3(.045,.041,.037)*(0.80+0.40*mn)*${BG_MISTG.toFixed(2)};
     // the mist glows warmer near the lamp azimuth
     vec2 dh=normalize(vec2(d.x,d.z)), lh=normalize(vec2(lamp.x-eye.x,lamp.z-eye.z));
     float la=acos(clamp(dot(dh,lh),-1.,1.));
     mist+=vec3(.030,.020,.010)*exp(-la*la/0.35);
-    c=mix(c,mist,band*0.65);
+    c=mix(c,mist,band*${BG_MIST.toFixed(2)});
     return c;
   }
   vec2 cp=d.xz/(d.y+.14);
