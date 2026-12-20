@@ -244,7 +244,17 @@ vec3 skyCol(vec3 d){
   if(uHasBg>0.5){
     vec2 tuv=vec2(atan(d.z,d.x)*0.15915494+uBgRot,acos(clamp(d.y,-1.,1.))*0.31830989);
     vec3 c=textureLod(uBgTex,tuv,0.0).rgb*uBgGain;
-    return c/(1.0+0.30*c);   // soft knee: keeps the lamp cores in the HDRI from clipping
+    c=c/(1.0+0.30*c);   // soft knee: keeps the lamp cores in the HDRI from clipping
+    // low mist band in front of the buildings: hides their base and joins them to the wet road
+    float band=exp(-max(d.y,0.0)/0.050);
+    float mn=fbm(vec2(atan(d.z,d.x)*2.2,d.y*22.0)+vec2(0.0,uT*0.02));
+    vec3 mist=vec3(.045,.041,.037)*(0.80+0.40*mn);
+    // the mist glows warmer near the lamp azimuth
+    vec2 dh=normalize(vec2(d.x,d.z)), lh=normalize(vec2(lamp.x-eye.x,lamp.z-eye.z));
+    float la=acos(clamp(dot(dh,lh),-1.,1.));
+    mist+=vec3(.030,.020,.010)*exp(-la*la/0.35);
+    c=mix(c,mist,band*0.65);
+    return c;
   }
   vec2 cp=d.xz/(d.y+.14);
   float c=fbm(cp*1.1+vec2(.7,2.3)+uT*.010)*.62+fbm(cp*3.3+vec2(4.1,1.2)+uT*.004)*.38;
