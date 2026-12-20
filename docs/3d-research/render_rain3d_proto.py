@@ -10,8 +10,12 @@ CHROMIUM = Path(os.environ['LOCALAPPDATA']) / 'ms-playwright' / 'chromium-1259' 
 
 def main():
     OUT.mkdir(exist_ok=True)
+    # optional preset: `python render_rain3d_proto.py storm` opens the page with ?mode=storm
+    mode = sys.argv[1] if len(sys.argv) > 1 else ''
+    prefix = 'rain3d-storm' if mode == 'storm' else 'rain3d'
+    url = HTML.as_uri() + (f'?mode={mode}' if mode else '')
     # Two frames 1/30 s apart: drops move ~0.3 m, so streaks shift between frames.
-    frames = [(1.0, 'rain3d-frame1.png'), (1.0333, 'rain3d-frame2.png')]
+    frames = [(1.0, f'{prefix}-frame1.png'), (1.0333, f'{prefix}-frame2.png')]
     with sync_playwright() as pw:
         browser = pw.chromium.launch(executable_path=str(CHROMIUM),
                                      args=['--use-gl=angle', '--enable-unsafe-swiftshader'])
@@ -19,7 +23,7 @@ def main():
         errors = []
         page.on('pageerror', lambda e: errors.append(str(e)))
         # shader compile can be slow on a busy machine, so use a generous timeout
-        page.goto(HTML.as_uri(), wait_until='commit', timeout=120000)
+        page.goto(url, wait_until='commit', timeout=120000)
         page.wait_for_function('window.renderAt !== undefined', timeout=120000)
         print('rain3d info:', json.dumps(page.evaluate('window.rain3dInfo')))
         for t, name in frames:

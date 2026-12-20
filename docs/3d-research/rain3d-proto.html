@@ -1,6 +1,6 @@
 <!doctype html>
 <meta charset="utf-8">
-<title>3D rain prototype v13 (research, pro video look)</title>
+<title>3D rain prototype v14 (research, pro video look)</title>
 <style>html,body{margin:0;background:#000}canvas{display:block}</style>
 <canvas id="gl" width="1280" height="720"></canvas>
 <script>
@@ -19,6 +19,12 @@ const gl=canvas.getContext('webgl2');
 if(!gl)throw new Error('WebGL2 unavailable');
 if(!gl.getExtension('EXT_color_buffer_float'))throw new Error('EXT_color_buffer_float unavailable');
 const W=canvas.width,H=canvas.height;
+// preset: ?mode=storm gives heavy rain (more, faster, wind-driven drops; fuller mist; flooded road)
+const STORM=new URLSearchParams(location.search).get('mode')==='storm';
+const PUD_LO=STORM?0.44:0.485, PUD_HI=STORM?0.56:0.585;   // puddle mask edges
+const RIPPLE_T=STORM?2.15:1.55;                           // ripple ring speed
+const MISTK=STORM?1.7:1.0;                                // rain mist density gain
+const RAIN_AMB=STORM?0.085:0.055, RAIN_FOG=STORM?22.0:18.0;
 
 // ---- math ----
 function perspective(fovy,asp,n,f){const t=1/Math.tan(fovy/2);return new Float32Array([t/asp,0,0,0, 0,t,0,0, 0,0,(f+n)/(n-f),-1, 0,0,2*f*n/(n-f),0])}
@@ -48,7 +54,8 @@ const viewM=mul(view,M), vpM=mul(proj,viewM);
 const eyeM=[eye[0],-eye[1],eye[2]], fwdM=[fwd[0],-fwd[1],fwd[2]], rightM=[right[0],-right[1],right[2]], upM=[up[0],-up[1],up[2]];
 
 // ---- rain drops ----
-const COUNT=14000, H_TOP=12.0, VFALL=9.2, WIND=[-1.15,0,0.30], SHUTTER=1/75;
+const COUNT=STORM?30000:14000, H_TOP=12.0, VFALL=STORM?11.0:9.2, WIND=STORM?[-2.6,0,0.70]:[-1.15,0,0.30], SHUTTER=STORM?1/60:1/75;
+const NEAR=STORM?320:160;
 function mulberry(seed){let a=seed>>>0;return()=>{a=(a+0x6D2B79F5)>>>0;let t=Math.imul(a^(a>>>15),1|a);t=(t+Math.imul(t^(t>>>7),61|t))^t;return((t^(t>>>14))>>>0)/4294967296}}
 const base=new Float32Array(COUNT*4), param=new Float32Array(COUNT*3);
 {const r=mulberry(31337);
@@ -62,13 +69,13 @@ const base=new Float32Array(COUNT*4), param=new Float32Array(COUNT*3);
    param[i*3+2]= 0.55+r()*0.80;  // streak length (shutter)
  }
  // a few big near drops that pass close to the lens
- for(let i=0;i<160;i++){
+ for(let i=0;i<NEAR;i++){
    base[i*4]= -4+r()*8; base[i*4+2]= 0.6+r()*4.5; base[i*4+3]= r();
    param[i*3]= 0.80+r()*0.40; param[i*3+1]= 1.25+r()*0.75; param[i*3+2]= 0.5+r()*0.5;
  }}
 
 // ---- splash cells (rain hitting the road) ----
-const NSPL=1500;
+const NSPL=STORM?3200:1500;
 const splSeed=new Float32Array(NSPL*4), splExtra=new Float32Array(NSPL*2);
 {const r=mulberry(90210);
  for(let i=0;i<NSPL;i++){
@@ -123,7 +130,7 @@ void main(){
   vec2 p=baseP+perp*aCorner.y*hw;
   gl_Position=vec4((p/uRes)*2.0-1.0,0.,1.);
   vEnergy=energy; vSoft=soft;
-  vFog=exp(-dist/18.0);
+  vFog=exp(-dist/${RAIN_FOG.toFixed(1)});
   float dl=distance(head,uLamp);
   float cosD=(uLamp.y-head.y)/max(dl,1e-3);
   vLamp=(1.0/(1.0+(dl/2.0)*(dl/2.0)))*(0.22+0.78*smoothstep(0.30,0.75,cosD));
@@ -138,7 +145,7 @@ void main(){
   float across=1.0-smoothstep(0.45,1.0,y);
   float along=smoothstep(0.,0.16,vUv.x)*smoothstep(1.,0.86,vUv.x)*mix(0.62,1.16,vUv.x);
   // rain is lit by the lamp, not self-luminous: outside the light cone it almost disappears
-  float a=across*along*(0.055+0.50*vLamp)*vEnergy*vFog/(1.0+0.6*vSoft);
+  float a=across*along*(${RAIN_AMB.toFixed(3)}+0.50*vLamp)*vEnergy*vFog/(1.0+0.6*vSoft);
   a*=smoothstep(0.02,0.30,vY);
   vec3 col=mix(vec3(0.42,0.55,0.88),vec3(1.0,0.80,0.52),clamp(vLamp*1.8,0.,1.));
   col*=0.40+4.0*vLamp;
@@ -246,7 +253,7 @@ vec3 ripples(vec2 xz,float t){
     vec2 id=cell+vec2(float(i),float(j));
     float r1=h(id*1.37+vec2(3.1,7.7)), r2=h(id*2.11+vec2(9.2,1.3)), r3=h(id*0.73+vec2(5.5,2.2));
     vec2 ctr=(id+0.25+0.5*vec2(r1,r2))*cs;
-    float age=fract(t*1.55+r3*7.3);
+    float age=fract(t*${RIPPLE_T.toFixed(2)}+r3*7.3);
     float radius=age*0.27;
     vec2 dv=xz-ctr;float r=length(dv)+1e-4;
     float fade=(1.-age)*(1.-age)*step(age,0.92);
@@ -296,7 +303,7 @@ void main(){
     // warp the puddle noise with a slow second noise: breaks the regular bands the
     // perspective squeezes together near the horizon
     vec2 pw=hit.xz+vec2(fbm(hit.xz*.09+vec2(5.2,1.7)),fbm(hit.xz*.09+vec2(9.4,4.1)))*2.6;
-    float puddle=smoothstep(.485,.585,fbm(pw*.32+vec2(1.3,8.1)));
+    float puddle=smoothstep(${PUD_LO.toFixed(3)},${PUD_HI.toFixed(3)},fbm(pw*.32+vec2(1.3,8.1)));
     // far road: puddles blend into one wet sheen, so hard blotches do not pile up at the horizon
     puddle=mix(0.55,puddle,exp(-dist/55.0));
     // wet asphalt base
@@ -378,11 +385,11 @@ void main(){
       float downCos=toL.y/max(dL,1e-3);      // 1 = straight down from the lamp
       float shaft=smoothstep(0.42,0.82,downCos); // lampshade: light goes down only
       float rf=exp(-tt/9.0);
-      float sc=hf*(0.40+0.80*dn)*att*shaft*(1.0+1.5*shaft)*dt*rf;
+      float sc=hf*(0.40+0.80*dn)*att*shaft*(1.0+1.5*shaft)*dt*rf*${MISTK.toFixed(2)};
       float dens=hf*(0.4+0.6*dn)*dt*rf;
       acc+=vec3(1.0,.70,.42)*sc;
-      acc+=vec3(.020,.028,.045)*dens*0.20; // ambient mist
-      tau+=dens*0.016;                     // extinction (front mist veils the back)
+      acc+=vec3(.020,.028,.045)*dens*0.20*${MISTK.toFixed(2)}; // ambient mist
+      tau+=dens*0.016*${MISTK.toFixed(2)};                     // extinction (front mist veils the back)
     }
     lin=lin*exp(-tau)+acc*vec3(0.13,0.13,0.13);
   }
@@ -613,7 +620,7 @@ window.renderAt=renderAt;
 const dbgP=program(fsVS,`#version 300 es
 precision highp float;in vec2 vUv;out vec4 o;uniform sampler2D uTex;void main(){vec3 c=texture(uTex,vUv).rgb;o=vec4(pow(c/(1.0+max(c,0.0)),vec3(1./2.2)),1.);}`);
 window.debugRT=(name)=>{const rt=name==='refl'?reflRT:name==='main'?mainRT:name==='bloom'?bloomA:null;bindTarget(null);gl.useProgram(dbgP);gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,rt.tex);gl.uniform1i(loc(dbgP,'uTex'),0);drawFullscreen();gl.finish();};
-window.rain3dInfo={version:13,drops:COUNT,splashes:NSPL,height:H_TOP,fallSpeed:VFALL,wind:WIND,shutter:SHUTTER,lamp,
+window.rain3dInfo={version:14,mode:STORM?'storm':'rain',drops:COUNT,splashes:NSPL,height:H_TOP,fallSpeed:VFALL,wind:WIND,shutter:SHUTTER,lamp,
   passes:['reflection(640x360)','main HDR(1280x720)+depth MRT','bloom(320x180)+wide bloom(160x90)','composite(DoF+bloom+grade)']};
 renderAt(0);
 </script>
