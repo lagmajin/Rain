@@ -1,6 +1,6 @@
 <!doctype html>
 <meta charset="utf-8">
-<title>3D rain prototype v19 (research, pro video look)</title>
+<title>3D rain prototype v20 (research, pro video look)</title>
 <style>html,body{margin:0;background:#000}canvas{display:block}</style>
 <canvas id="gl" width="1280" height="720"></canvas>
 <script>
@@ -21,7 +21,7 @@ if(!gl.getExtension('EXT_color_buffer_float'))throw new Error('EXT_color_buffer_
 const W=canvas.width,H=canvas.height;
 // preset: ?mode=storm gives heavy rain (more, faster, wind-driven drops; fuller mist; flooded road)
 const STORM=new URLSearchParams(location.search).get('mode')==='storm';
-const PUD_LO=STORM?0.44:0.485, PUD_HI=STORM?0.56:0.585;   // puddle mask edges
+const PUD_LO=STORM?0.490:0.485, PUD_HI=STORM?0.592:0.585;   // puddle mask edges
 const RIPPLE_T=STORM?2.15:1.55;                           // ripple ring speed
 const MISTK=STORM?1.7:1.0;                                // rain mist density gain
 const RAIN_AMB=STORM?0.085:0.055, RAIN_FOG=STORM?22.0:18.0;
@@ -847,7 +847,7 @@ window.renderAt=renderAt;
 const dbgP=program(fsVS,`#version 300 es
 precision highp float;in vec2 vUv;out vec4 o;uniform sampler2D uTex;void main(){vec3 c=texture(uTex,vUv).rgb;o=vec4(pow(c/(1.0+max(c,0.0)),vec3(1./2.2)),1.);}`);
 window.debugRT=(name)=>{const rt=name==='refl'?reflRT:name==='main'?mainRT:name==='bloom'?bloomA:null;bindTarget(null);gl.useProgram(dbgP);gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,rt.tex);gl.uniform1i(loc(dbgP,'uTex'),0);drawFullscreen();gl.finish();};
-window.rain3dInfo={version:19,mode:STORM?'storm':'rain',bg:bgReady?BGNAME:null,drops:COUNT,splashes:NSPL,height:H_TOP,fallSpeed:VFALL,wind:WIND,shutter:SHUTTER,lamp,
+window.rain3dInfo={version:20,mode:STORM?'storm':'rain',bg:bgReady?BGNAME:null,drops:COUNT,splashes:NSPL,height:H_TOP,fallSpeed:VFALL,wind:WIND,shutter:SHUTTER,lamp,
   passes:['reflection(640x360)','main HDR(1280x720)+depth MRT','near drop refraction(1280x720)','bloom(320x180)+wide bloom(160x90)','composite(DoF+bloom+grade)']};
 renderAt(0);
 </script>
