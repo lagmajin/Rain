@@ -4,9 +4,9 @@ These files are used by `rain3d-proto.html` with `?bg=<name>`.
 
 | File | Name | Source | License |
 |---|---|---|---|
-| `vignaioli_night.hdr` (2K, 6.8 MB) | Vignaioli Night by Greg Zaal | https://polyhaven.com/a/vignaioli_night | CC0 (public domain, no credit needed) |
+| `vignaioli_night.hdr` (4K, 26.9 MB) | Vignaioli Night by Greg Zaal | https://polyhaven.com/a/vignaioli_night | CC0 (public domain, no credit needed) |
 
-Source file: `https://dl.polyhaven.org/file/ph-assets/HDRIs/hdr/2k/vignaioli_night_2k.hdr`
+Source file: `https://dl.polyhaven.org/file/ph-assets/HDRIs/hdr/4k/vignaioli_night_4k.hdr` (4096x2048). The earlier 2K file (6.8 MB) was used up to prototype v26.
 
 ## Usage
 
