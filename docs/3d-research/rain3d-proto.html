@@ -1,6 +1,6 @@
 <!doctype html>
 <meta charset="utf-8">
-<title>3D rain prototype v22 (research, pro video look)</title>
+<title>3D rain prototype v23 (research, pro video look)</title>
 <style>html,body{margin:0;background:#000}canvas{display:block}</style>
 <canvas id="gl" width="1280" height="720"></canvas>
 <script>
@@ -26,6 +26,7 @@ const RIPPLE_T=STORM?2.15:1.55;                           // ripple ring speed
 const MISTK=STORM?1.7:1.0;                                // rain mist density gain
 const RAIN_AMB=STORM?0.085:0.055, RAIN_FOG=STORM?22.0:18.0;
 const RAIN_MIST=0.045, RAIN_MIST_H=3.0;                    // low mist hides far rain: extinction per metre at ground, height falloff (m)
+const RAIN_SOFT=4.6, RAIN_SOFT_W=2.6;                      // near drops drift out of focus: analytic defocus reaches 0 at RAIN_SOFT m
 // optional real HDRI background: ?bg=vignaioli_night loads bg/<name>.hdr (CC0, Poly Haven)
 const BGNAME=new URLSearchParams(location.search).get('bg');
 const BG_ROT=0.3004, BG_GAIN=0.06;
@@ -146,9 +147,10 @@ void main(){
   float dist=ch.w;
   float focal=uRes.y*0.5/tan(44.0*PI/360.0);
   float geod=0.0052*focal/dist*aParam.y;       // geometric streak diameter in px (near drops read as larger, fat drops)
-  float soft=clamp(1.55-dist*0.55,0.0,1.0);    // analytic defocus for near drops
-  float widen=1.0+3.4*soft;
-  float hw=max(0.85,geod*0.5*widen);           // min full width 1.7 px
+  float soft=clamp((${RAIN_SOFT.toFixed(1)}-dist)/${RAIN_SOFT_W.toFixed(1)},0.0,1.0); // analytic defocus for near drops
+  float farSoft=smoothstep(9.0,26.0,dist);     // far drops drift out of focus too (wider, fainter)
+  float widen=1.0+4.5*soft;
+  float hw=max(0.85*(1.0+0.9*farSoft),geod*0.5*widen); // min full width 1.7 px near, up to ~1.6 px far
   float energy=pow(min(1.0,(geod*0.5)/hw),1.2);
   // near drops (closer than NEAR_D) become refracting ball sprites in a separate pass
   float nearMix=smoothstep(${NEAR_D.toFixed(2)},2.0,dist);
@@ -860,7 +862,7 @@ window.renderAt=renderAt;
 const dbgP=program(fsVS,`#version 300 es
 precision highp float;in vec2 vUv;out vec4 o;uniform sampler2D uTex;void main(){vec3 c=texture(uTex,vUv).rgb;o=vec4(pow(c/(1.0+max(c,0.0)),vec3(1./2.2)),1.);}`);
 window.debugRT=(name)=>{const rt=name==='refl'?reflRT:name==='main'?mainRT:name==='bloom'?bloomA:null;bindTarget(null);gl.useProgram(dbgP);gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,rt.tex);gl.uniform1i(loc(dbgP,'uTex'),0);drawFullscreen();gl.finish();};
-window.rain3dInfo={version:22,mode:STORM?'storm':'rain',bg:bgReady?BGNAME:null,drops:COUNT,splashes:NSPL,height:H_TOP,fallSpeed:VFALL,wind:WIND,shutter:SHUTTER,lamp,
+window.rain3dInfo={version:23,mode:STORM?'storm':'rain',bg:bgReady?BGNAME:null,drops:COUNT,splashes:NSPL,height:H_TOP,fallSpeed:VFALL,wind:WIND,shutter:SHUTTER,lamp,
   passes:['reflection(640x360)','main HDR(1280x720)+depth MRT','near drop refraction(1280x720)','bloom(320x180)+wide bloom(160x90)','composite(DoF+bloom+grade)']};
 renderAt(0);
 </script>
