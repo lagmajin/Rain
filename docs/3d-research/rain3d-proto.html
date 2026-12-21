@@ -1,6 +1,6 @@
 <!doctype html>
 <meta charset="utf-8">
-<title>3D rain prototype v30 (research, pro video look)</title>
+<title>3D rain prototype v31 (research, pro video look)</title>
 <style>html,body{margin:0;background:#000}canvas{display:block}</style>
 <canvas id="gl" width="1280" height="720"></canvas>
 <script>
@@ -694,6 +694,45 @@ void main(){
     }
     c=mix(c,acc/9.0,smoothstep(0.4,1.6,coc));
   }
+  // lens water drops: a sparse set of beads on the front element (static, deterministic).
+  // Each bead bends the picture into a small inverted, slightly blurred image and adds a faint highlight.
+  {
+    vec2 asp=vec2(uRes.x/uRes.y,1.0);
+    vec2 sp=vUv*asp;
+    for(int L=0;L<2;L++){
+      float cs=L==0?0.046:0.165;
+      float prob=L==0?0.34:0.30;
+      vec2 ci=floor(sp/cs);
+      for(int j=0;j<2;j++)for(int i=0;i<2;i++){
+        vec2 cid=ci+vec2(float(i),float(j));
+        float p1=h(cid*1.31+vec2(7.2+float(L)*11.3,3.4));
+        if(p1>prob) continue;
+        float p2=h(cid*2.17+vec2(1.9,8.6));
+        float p3=h(cid*0.77+vec2(4.4,2.8));
+        vec2 ctr=(cid+vec2(0.18)+0.64*vec2(p2,p3))*cs;
+        float rad=(L==0?0.0028:0.0075)+(L==0?0.0035:0.0120)*p1/prob;
+        vec2 dv=sp-ctr;
+        float ang=atan(dv.y,dv.x);
+        float rw=rad*(1.0+0.10*sin(ang*3.0+p2*6.2832)+0.06*sin(ang*5.0+p3*6.2832));
+        float dd=length(dv)/rw;
+        if(dd<1.0){
+          float edge=smoothstep(1.0,0.78,dd);
+          vec2 off=-dv*(0.50+0.30*p3)/asp;
+          vec2 op=vec2(dv.y,-dv.x)/asp;
+          float br=L==0?0.0010:0.0032;
+          vec3 s=texture(uScene,vUv+off).rgb*0.36;
+          s+=texture(uScene,vUv+off+op*br).rgb*0.16;
+          s+=texture(uScene,vUv+off-op*br).rgb*0.16;
+          s+=texture(uScene,vUv+off+vec2(op.y,-op.x)*br).rgb*0.16;
+          s+=texture(uScene,vUv+off-vec2(op.y,-op.x)*br).rgb*0.16;
+          s*=0.90+0.10*smoothstep(0.9,0.2,dd);
+          float hs=smoothstep(0.26,0.06,length(dv/rw-vec2(-0.34,-0.40)));
+          s+=vec3(1.0,.84,.64)*hs*0.10;
+          c=mix(c,s,edge*0.92);
+        }
+      }
+    }
+  }
   vec3 bl=texture(uBloom,vUv).rgb;
   c+=bl*vec3(1.0,0.85,0.68)*0.50;
   c+=texture(uBloom2,vUv).rgb*vec3(1.0,0.86,0.70)*0.48;
@@ -963,7 +1002,7 @@ window.renderAt=renderAt;
 const dbgP=program(fsVS,`#version 300 es
 precision highp float;in vec2 vUv;out vec4 o;uniform sampler2D uTex;void main(){vec3 c=texture(uTex,vUv).rgb;o=vec4(pow(c/(1.0+max(c,0.0)),vec3(1./2.2)),1.);}`);
 window.debugRT=(name)=>{const rt=name==='refl'?reflRT:name==='main'?mainRT:name==='bloom'?bloomA:null;bindTarget(null);gl.useProgram(dbgP);gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,rt.tex);gl.uniform1i(loc(dbgP,'uTex'),0);drawFullscreen();gl.finish();};
-window.rain3dInfo={version:30,mode:STORM?'storm':'rain',bg:bgReady?BGNAME:null,drops:COUNT,splashes:NSPL,height:H_TOP,fallSpeed:VFALL,wind:WIND,shutter:SHUTTER,lamp,
+window.rain3dInfo={version:31,mode:STORM?'storm':'rain',bg:bgReady?BGNAME:null,drops:COUNT,splashes:NSPL,height:H_TOP,fallSpeed:VFALL,wind:WIND,shutter:SHUTTER,lamp,
   passes:['reflection(640x360)','main HDR(1280x720)+depth MRT','near drop refraction(1280x720)','bloom(320x180)+wide bloom(160x90)','composite(DoF+bloom+grade)']};
 renderAt(0);
 </script>
