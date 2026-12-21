@@ -1,6 +1,6 @@
 <!doctype html>
 <meta charset="utf-8">
-<title>3D rain prototype v33 (research, pro video look)</title>
+<title>3D rain prototype v34 (research, pro video look)</title>
 <style>html,body{margin:0;background:#000}canvas{display:block}</style>
 <canvas id="gl" width="1280" height="720"></canvas>
 <script>
@@ -21,7 +21,7 @@ if(!gl.getExtension('EXT_color_buffer_float'))throw new Error('EXT_color_buffer_
 const W=canvas.width,H=canvas.height;
 // preset: ?mode=storm gives heavy rain (more, faster, wind-driven drops; fuller mist; flooded road)
 const STORM=new URLSearchParams(location.search).get('mode')==='storm';
-const PUD_LO=STORM?0.490:0.485, PUD_HI=STORM?0.592:0.585;   // puddle mask edges
+const PUD_LO=STORM?0.510:0.505, PUD_HI=STORM?0.612:0.605;   // puddle mask edges
 const RIPPLE_T=STORM?2.15:1.55;                           // ripple ring speed
 const MISTK=STORM?1.7:1.0;                                // rain mist density gain
 const RAIN_AMB=STORM?0.085:0.055, RAIN_FOG=STORM?22.0:18.0;
@@ -447,16 +447,10 @@ void main(){
     // warp the puddle noise with a slow second noise: breaks the regular bands the
     // perspective squeezes together near the horizon
     vec2 pw=hit.xz+vec2(fbm(hit.xz*.09+vec2(5.2,1.7)),fbm(hit.xz*.09+vec2(9.4,4.1)))*2.6;
-    float pn=fbm(pw*.32+vec2(1.3,8.1));
-    float puddle=smoothstep(${PUD_LO.toFixed(3)},${PUD_HI.toFixed(3)},pn);
-    // thin water film just outside each puddle edge: wetter, slightly sharper and brighter than bare asphalt
-    float film=smoothstep(${(PUD_LO-0.045).toFixed(3)},${PUD_LO.toFixed(3)},pn)*(1.0-smoothstep(${PUD_LO.toFixed(3)},${PUD_HI.toFixed(3)},pn))*exp(-dist/40.0);
-    // far road: puddles blend into one wet sheen, so hard blotches do not pile up at the horizon
-    puddle=mix(0.55,puddle,exp(-dist/55.0));
+    float pnC=fbm(pw*.32+vec2(1.3,8.1));                      // large puddle mask
     // road micro detail: fine aggregate grain and tiny noise slopes (irregular, no visible tiling)
     float grain=fbm(hit.xz*57.0+vec2(2.1,7.4));
     vec2 mslope=vec2(fbm(hit.xz*15.0+vec2(3.7,1.1)),fbm(hit.xz*17.0+vec2(8.3,5.9)))-0.5;
-    float bare=clamp(1.0-puddle-film*0.75,0.0,1.0);
     // stone pavers: staggered rows of rounded setts. Joints between stones, a small random tilt
     // and a wetness per stone. The stone tone is warm grey-brown to match the HDRI street stones.
     float pLod=exp(-dist/26.0);
@@ -474,10 +468,25 @@ void main(){
     float sTone=h(pid+vec2(3.3,8.8));                         // per-stone tone
     vec2 sTilt=vec2(h(pid+vec2(6.7,2.1)),h(pid+vec2(4.9,7.5)))-0.5;
     float stoneWet=mix(0.28+0.72*sWet,1.0,pjoint);            // joints hold water
+    // puddle shape: large mask + medium-scale breakup + fine smooth unevenness (noise at stone scale,
+    // so the edge breaks along the paving instead of one smooth amoeba). Joints keep a little more water.
+    float pnF=fbm(pw*1.9+vec2(7.2,1.3));
+    float pnS=n(hit.xz*vec2(5.2,7.1)+vec2(3.3,8.8));
+    float pn=pnC+(pnF-0.48)*0.28+(pnS-0.5)*0.045+(pjoint-0.30)*0.030*pLod;
+    float puddle=smoothstep(${PUD_LO.toFixed(3)},${PUD_HI.toFixed(3)},pn);
+    // thin water film just outside each puddle edge: wetter, slightly sharper and brighter than bare asphalt
+    float film=smoothstep(${(PUD_LO-0.045).toFixed(3)},${PUD_LO.toFixed(3)},pn)*(1.0-smoothstep(${PUD_LO.toFixed(3)},${PUD_HI.toFixed(3)},pn))*exp(-dist/40.0);
+    // meniscus: the thin curved skin of water where it climbs the stone at the edge of a puddle
+    float men=smoothstep(${(PUD_LO-0.040).toFixed(3)},${(PUD_LO+0.015).toFixed(3)},pn)*(1.0-smoothstep(${(PUD_LO+0.035).toFixed(3)},${(PUD_LO+0.095).toFixed(3)},pn))*exp(-dist/30.0);
+    // depth: deeper water darkens the stone below and keeps the mirror sharp
+    float pdep=smoothstep(${(PUD_LO+0.020).toFixed(3)},${(PUD_HI+0.110).toFixed(3)},pn);
+    // far road: puddles blend into one wet sheen, so hard blotches do not pile up at the horizon
+    puddle=mix(0.55,puddle,exp(-dist/55.0));
+    float bare=clamp(1.0-puddle-film*0.75,0.0,1.0);
     vec3 stoneA=mix(vec3(.036,.031,.026),vec3(.064,.055,.044),sTone)*mix(1.10,0.82,stoneWet)*0.78;
     stoneA*=mix(1.0,0.50,pjoint);                             // dark joints
     vec3 asphalt=vec3(.013,.016,.022)*(0.85+.3*fbm(hit.xz*7.0));
-    vec3 col=mix(asphalt,stoneA,pLod)*(0.86+.28*grain);
+    vec3 col=mix(asphalt,stoneA,pLod)*(0.86+.28*grain)*mix(1.0,0.80,pdep*puddle);
     // lamp diffuse pool on wet road
     float lx=hit.x-lamp.x, lz=hit.z-lamp.z;
     float pool=1.0/(1.0+(lx*lx+lz*lz)/2.2);
@@ -502,9 +511,9 @@ void main(){
     // per-stone tilt: a random tilt per stone and a rounded edge bevel bend the mirror image stone by stone
     vec2 ptilt=(sTilt*0.55-pq*0.90)*pin*exp(-dist/18.0);
     ruv+=ptilt*0.030*(1.0-puddle)*(1.0-0.60*film);
-    float rough=clamp(1.0-puddle-film*0.70,0.0,1.0)*mix(1.0,mix(1.30,0.52,stoneWet),bare*pLod);
+    float rough=clamp(1.0-puddle*(0.70+0.30*pdep)-film*0.70,0.0,1.0)*mix(1.0,mix(1.30,0.52,stoneWet),bare*pLod);
     // rough wet asphalt stretches the mirror image vertically; puddles stay sharp, grain varies the blur
-    float sy=0.0014+0.045*rough*(0.58+0.84*grain);
+    float sy=0.0014+0.045*rough*(0.58+0.84*grain)+0.006*men;
     // 9-tap gaussian along the vertical: rough asphalt smears the mirror image smoothly
     vec3 refl=vec3(0.);
     float wsum=0.;
@@ -521,7 +530,9 @@ void main(){
     vec3 reflMul=vec3(1.0,0.94+0.06*puddle,0.88+0.12*puddle)*(0.35+0.65*wetEdge)*(0.55+0.45*F)*1.55;
     col+=refl*reflMul*(0.88+0.24*grain*bare)*mix(1.0,mix(0.72,1.32,stoneWet),bare*pLod);
     // sky/haze sheen in puddles, and a faint film sheen on the wet ring around them
-    col+=vec3(.02,.026,.04)*puddle*(0.5+0.5*smoothstep(-1.,14.,-lz));
+    col+=vec3(.02,.026,.04)*puddle*(0.5+0.5*smoothstep(-1.,14.,-lz))*(0.72+0.28*pdep);
+    // meniscus rim: the curved water edge catches a thin line of lamp and sky light
+    col+=(vec3(.035,.042,.058)+vec3(.50,.33,.16)*(0.10*pool+0.05*poolA))*men*0.22;
     col+=vec3(.018,.023,.034)*film*0.35;
     // tiny aggregate glints near the lamp: grain peaks on bare wet asphalt catch the light
     float glint=smoothstep(0.68,0.84,grain)*bare*(0.20+0.80*pool);
@@ -1003,7 +1014,7 @@ window.renderAt=renderAt;
 const dbgP=program(fsVS,`#version 300 es
 precision highp float;in vec2 vUv;out vec4 o;uniform sampler2D uTex;void main(){vec3 c=texture(uTex,vUv).rgb;o=vec4(pow(c/(1.0+max(c,0.0)),vec3(1./2.2)),1.);}`);
 window.debugRT=(name)=>{const rt=name==='refl'?reflRT:name==='main'?mainRT:name==='bloom'?bloomA:null;bindTarget(null);gl.useProgram(dbgP);gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,rt.tex);gl.uniform1i(loc(dbgP,'uTex'),0);drawFullscreen();gl.finish();};
-window.rain3dInfo={version:33,mode:STORM?'storm':'rain',bg:bgReady?BGNAME:null,drops:COUNT,splashes:NSPL,height:H_TOP,fallSpeed:VFALL,wind:WIND,shutter:SHUTTER,lamp,
+window.rain3dInfo={version:34,mode:STORM?'storm':'rain',bg:bgReady?BGNAME:null,drops:COUNT,splashes:NSPL,height:H_TOP,fallSpeed:VFALL,wind:WIND,shutter:SHUTTER,lamp,
   passes:['reflection(640x360)','main HDR(1280x720)+depth MRT','near drop refraction(1280x720)','bloom(320x180)+wide bloom(160x90)','composite(DoF+bloom+grade)']};
 renderAt(0);
 </script>
