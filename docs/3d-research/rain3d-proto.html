@@ -1,6 +1,6 @@
 <!doctype html>
 <meta charset="utf-8">
-<title>3D rain prototype v32 (research, pro video look)</title>
+<title>3D rain prototype v33 (research, pro video look)</title>
 <style>html,body{margin:0;background:#000}canvas{display:block}</style>
 <canvas id="gl" width="1280" height="720"></canvas>
 <script>
@@ -33,7 +33,7 @@ const UP_MIST=STORM?0.48:0.40;                             // gain of the second
 const BGNAME=new URLSearchParams(location.search).get('bg');
 const BG_ROT=0.3004, BG_GAIN=0.06;
 // horizon mist band in front of the HDRI buildings: storm uses a taller, denser, slightly darker mist
-const BG_MIST=STORM?0.80:0.65, BG_MISTW=STORM?0.070:0.050, BG_MISTG=STORM?0.78:1.00;
+const BG_MIST=STORM?0.52:0.46, BG_MISTW=STORM?0.070:0.050, BG_MISTG=STORM?0.78:1.00;
 
 // ---- math ----
 function perspective(fovy,asp,n,f){const t=1/Math.tan(fovy/2);return new Float32Array([t/asp,0,0,0, 0,t,0,0, 0,0,(f+n)/(n-f),-1, 0,0,2*f*n/(n-f),0])}
@@ -65,7 +65,7 @@ const BG_AUXL=BGNAME?[[0.2532,0.4399,1.46],[0.5588,0.4390,1.16],[0.1106,0.4263,0
   [0.7522,0.4224,0.72],[0.1790,0.4497,0.55],[0.9197,0.4331,0.48],[0.8640,0.4556,0.42]]:[];
 const AUX_D=15.0;                      // horizontal distance of those lamps from the camera (m)
 const AUX_RAIN=BGNAME?0.40:0.0, AUX_SPL=BGNAME?0.22:0.0; // light scales for drops and splashes
-const AUX_MIST=BGNAME?1.80:0.0;        // light scale for the extra lamps in the volumetric mist
+const AUX_MIST=BGNAME?1.00:0.0;        // light scale for the extra lamps in the volumetric mist
 const auxPos=new Float32Array(32);     // vec4[8]: world position xyz + relative weight
 for(let i=0;i<BG_AUXL.length;i++){
   const [u,v,w]=BG_AUXL[i];
@@ -370,11 +370,11 @@ vec3 skyCol(vec3 d){
     // low mist band in front of the buildings: hides their base and joins them to the wet road
     float band=exp(-max(d.y,0.0)/${BG_MISTW.toFixed(3)});
     float mn=fbm(vec2(atan(d.z,d.x)*2.2,d.y*22.0)+vec2(0.0,uT*0.02));
-    vec3 mist=vec3(.045,.041,.037)*(0.80+0.40*mn)*${BG_MISTG.toFixed(2)};
+    vec3 mist=vec3(.030,.033,.041)*(0.80+0.40*mn)*${BG_MISTG.toFixed(2)};
     // the mist glows warmer near the lamp azimuth
     vec2 dh=normalize(vec2(d.x,d.z)), lh=normalize(vec2(lamp.x-eye.x,lamp.z-eye.z));
     float la=acos(clamp(dot(dh,lh),-1.,1.));
-    mist+=vec3(.030,.020,.010)*exp(-la*la/0.35);
+    mist+=vec3(.024,.016,.008)*exp(-la*la/0.35);
     c=mix(c,mist,band*${BG_MIST.toFixed(2)});
     return c;
   }
@@ -1003,7 +1003,7 @@ window.renderAt=renderAt;
 const dbgP=program(fsVS,`#version 300 es
 precision highp float;in vec2 vUv;out vec4 o;uniform sampler2D uTex;void main(){vec3 c=texture(uTex,vUv).rgb;o=vec4(pow(c/(1.0+max(c,0.0)),vec3(1./2.2)),1.);}`);
 window.debugRT=(name)=>{const rt=name==='refl'?reflRT:name==='main'?mainRT:name==='bloom'?bloomA:null;bindTarget(null);gl.useProgram(dbgP);gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,rt.tex);gl.uniform1i(loc(dbgP,'uTex'),0);drawFullscreen();gl.finish();};
-window.rain3dInfo={version:32,mode:STORM?'storm':'rain',bg:bgReady?BGNAME:null,drops:COUNT,splashes:NSPL,height:H_TOP,fallSpeed:VFALL,wind:WIND,shutter:SHUTTER,lamp,
+window.rain3dInfo={version:33,mode:STORM?'storm':'rain',bg:bgReady?BGNAME:null,drops:COUNT,splashes:NSPL,height:H_TOP,fallSpeed:VFALL,wind:WIND,shutter:SHUTTER,lamp,
   passes:['reflection(640x360)','main HDR(1280x720)+depth MRT','near drop refraction(1280x720)','bloom(320x180)+wide bloom(160x90)','composite(DoF+bloom+grade)']};
 renderAt(0);
 </script>
