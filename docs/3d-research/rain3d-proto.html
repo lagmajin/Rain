@@ -1,6 +1,6 @@
 <!doctype html>
 <meta charset="utf-8">
-<title>3D rain prototype v28 (research, pro video look)</title>
+<title>3D rain prototype v29 (research, pro video look)</title>
 <style>html,body{margin:0;background:#000}canvas{display:block}</style>
 <canvas id="gl" width="1280" height="720"></canvas>
 <script>
@@ -27,6 +27,8 @@ const MISTK=STORM?1.7:1.0;                                // rain mist density g
 const RAIN_AMB=STORM?0.085:0.055, RAIN_FOG=STORM?22.0:18.0;
 const RAIN_MIST=0.045, RAIN_MIST_H=3.0;                    // low mist hides far rain: extinction per metre at ground, height falloff (m)
 const RAIN_SOFT=4.6, RAIN_SOFT_W=2.6;                      // near drops drift out of focus: analytic defocus reaches 0 at RAIN_SOFT m
+const VEIL_D=11.0, RAIN_VEIL=STORM?0.26:0.16;              // distant rain curtain: distance (m), scatter gain
+const UP_MIST=STORM?0.48:0.40;                             // gain of the second, higher drifting fog layer
 // optional real HDRI background: ?bg=vignaioli_night loads bg/<name>.hdr (CC0, Poly Haven)
 const BGNAME=new URLSearchParams(location.search).get('bg');
 const BG_ROT=0.3004, BG_GAIN=0.06;
@@ -591,8 +593,47 @@ void main(){
         acc+=vec3(1.0,.70,.42)*scA;
       }
       tau+=dens*0.016*${MISTK.toFixed(2)};                     // extinction (front mist veils the back)
+      // second, higher fog layer: slow drifting mist above the low rain mist (own scale, own speed)
+      float dn2=fbm3(vec2(p.x*0.24+uT*0.33,p.z*0.26-uT*0.07)+p.y*0.52);
+      float hf2=smoothstep(0.9,2.3,p.y)*exp(-max(p.y-2.3,0.0)/2.8);
+      float m2=hf2*(0.30+0.70*dn2)*dt*rf*${MISTK.toFixed(2)}*${UP_MIST.toFixed(2)};
+      acc+=vec3(1.0,.72,.46)*m2*att*shaft*(1.0+0.8*shaft);
+      acc+=vec3(.022,.029,.043)*m2*0.30;                       // cool ambient light in the upper layer
+      tau+=m2*0.020;
     }
     lin=lin*exp(-tau)+acc*vec3(0.13,0.13,0.13);
+  }
+  // distant rain curtain: a thin sheet of falling streaks about 11 m out that veils the far buildings and road.
+  // Main view only. It uses the same lamp lighting as the mist, so it glows most near the lamp azimuths.
+  if(uReflect<0.5){
+    float tv=min(groundT,${VEIL_D.toFixed(1)});
+    float vw=d.y>0.0?1.0:smoothstep(0.8,20.0,groundT);
+    if(vw>0.001){
+      vec3 pc=eye+d*tv;
+      float vx=pc.x*4.6+pc.z*1.8+uT*${(WIND[0]*0.45).toFixed(2)};
+      float vy=pc.y+uT*${(VFALL*0.80).toFixed(2)};
+      float s1=fbm3(vec2(vx,vy*0.45));
+      float s2=fbm3(vec2(vx*2.1+3.1,vy*1.05+1.7));
+      float sn=smoothstep(0.42,0.74,s1)*(0.45+0.55*smoothstep(0.30,0.70,s2));
+      vec3 va=vec3(.0);
+      vec3 toL=lamp-pc;float dL=length(toL);
+      float att=1.0/(1.0+dL*dL*0.85);
+      float down=toL.y/max(dL,1e-3);
+      float sh=smoothstep(0.42,0.82,down);
+      va+=vec3(1.0,.70,.42)*att*sh*(1.0+1.5*sh)*0.55;
+      for(int j=0;j<8;j++){
+        vec4 A=uAuxP[j];
+        if(A.w<=0.0) continue;
+        vec3 toA=A.xyz-pc;float dA=length(toA);
+        float attA=1.0/(1.0+dA*dA*0.85);
+        float downA=toA.y/max(dA,1e-3);
+        float shA=smoothstep(0.42,0.82,downA);
+        va+=vec3(1.0,.70,.42)*attA*shA*(1.0+1.5*shA)*A.w*${AUX_MIST.toFixed(2)}*0.55;
+      }
+      va+=vec3(.016,.021,.033);                               // cool ambient light on the sheet
+      float vk=vw*sn*${RAIN_VEIL.toFixed(3)}*${MISTK.toFixed(2)};
+      lin=lin*(1.0-0.07*vk)+va*vk;
+    }
   }
   o=vec4(lin,1.0);
   oD=vec4(depthV,0.,0.,1.);
@@ -919,7 +960,7 @@ window.renderAt=renderAt;
 const dbgP=program(fsVS,`#version 300 es
 precision highp float;in vec2 vUv;out vec4 o;uniform sampler2D uTex;void main(){vec3 c=texture(uTex,vUv).rgb;o=vec4(pow(c/(1.0+max(c,0.0)),vec3(1./2.2)),1.);}`);
 window.debugRT=(name)=>{const rt=name==='refl'?reflRT:name==='main'?mainRT:name==='bloom'?bloomA:null;bindTarget(null);gl.useProgram(dbgP);gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,rt.tex);gl.uniform1i(loc(dbgP,'uTex'),0);drawFullscreen();gl.finish();};
-window.rain3dInfo={version:28,mode:STORM?'storm':'rain',bg:bgReady?BGNAME:null,drops:COUNT,splashes:NSPL,height:H_TOP,fallSpeed:VFALL,wind:WIND,shutter:SHUTTER,lamp,
+window.rain3dInfo={version:29,mode:STORM?'storm':'rain',bg:bgReady?BGNAME:null,drops:COUNT,splashes:NSPL,height:H_TOP,fallSpeed:VFALL,wind:WIND,shutter:SHUTTER,lamp,
   passes:['reflection(640x360)','main HDR(1280x720)+depth MRT','near drop refraction(1280x720)','bloom(320x180)+wide bloom(160x90)','composite(DoF+bloom+grade)']};
 renderAt(0);
 </script>
