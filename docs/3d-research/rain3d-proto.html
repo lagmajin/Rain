@@ -1,6 +1,6 @@
 <!doctype html>
 <meta charset="utf-8">
-<title>3D rain prototype v36 (research, pro video look)</title>
+<title>3D rain prototype v37 (research, pro video look)</title>
 <style>html,body{margin:0;background:#000}canvas{display:block}</style>
 <canvas id="gl" width="1280" height="720"></canvas>
 <script>
@@ -168,7 +168,7 @@ void main(){
   float nearMix=smoothstep(${NEAR_D.toFixed(2)},2.0,dist);
   if(uMode==1 && nearMix>=0.999){gl_Position=vec4(2.,2.,2.,1.);return;}
   if(uMode==2 && nearMix<=0.01){gl_Position=vec4(2.,2.,2.,1.);return;}
-  float hwN=hw*1.15;
+  float hwN=uMode==2?min(hw*1.15,26.0):hw*1.15; // near sprites are capped: no giant bubbles
   vec2 q=vec2(aCorner.x*2.0-1.0,aCorner.y);
   if(uMode==2){
     vec2 p=ph+q*hwN;
@@ -226,11 +226,15 @@ in vec2 vUv; in float vEnergy,vFog,vLamp,vAux,vSoft,vHw,vNear; in vec3 vAuxC;
 uniform sampler2D uScene; uniform vec2 uRes;
 out vec4 o;
 void main(){
-  float r=length(vUv);
-  float edge=1.0-smoothstep(0.70,1.0,r);
+  // motion-blurred teardrop: a round leading edge below and a softer, fading tail above (no hard bubble outline)
+  float along=vUv.y;                               // +1 = top of the sprite (tail side)
+  float wide=1.0-0.28*smoothstep(-0.1,1.0,along);
+  vec2 sp=vec2(vUv.x/wide,along/1.32);
+  float r=length(sp);
+  float edge=(1.0-smoothstep(0.55,1.0,r))*(1.0-0.45*smoothstep(0.05,1.0,along));
   if(edge<=0.001||vNear<=0.01) discard;
   // a water drop acts like a small ball lens: it shows an inverted, slightly shrunk view of what is behind it
-  float k=0.80;
+  float k=0.70;
   vec2 base=gl_FragCoord.xy-vUv*vHw*k;
   float rad=0.6+vSoft*1.4;                  // defocus gather grows with softness
   vec3 refr=texture(uScene,base/uRes).rgb;
@@ -240,18 +244,19 @@ void main(){
     refr+=texture(uScene,(base+vec2(cos(a),sin(a))*rad)/uRes).rgb;
   }
   refr/=7.0;
-  // darken the curved rim slightly, and add the sky/lamp light the rim mirrors (Fresnel)
+  // water transmits almost all of the background; only a faint Fresnel rim and glint remain
   float lv=vLamp+0.60*vAux;
   vec3 hw=mix(vec3(1.0,0.78,0.50),vAuxC*1.085,clamp(vAux*2.0/(lv+1e-3),0.,1.));
-  float rim=pow(smoothstep(0.35,1.0,r),2.0);
+  float rim=pow(smoothstep(0.45,1.0,r),2.0);
   float side=smoothstep(-0.3,0.9,dot(vUv,vec2(0.55,0.83))); // toward the lamp (up-right)
-  vec3 col=refr*0.95*(1.0-0.28*rim);
-  col+=rim*(vec3(.10,.13,.20)*(0.25+0.75*side)+hw*(0.35+1.8*lv)*pow(side,2.0))*vEnergy;
+  vec3 col=refr*(1.0-0.06*rim);
+  col+=rim*(vec3(.10,.13,.20)*0.85*(0.25+0.75*side)+hw*0.85*(0.35+1.8*lv)*pow(side,2.0))*vEnergy;
+  col+=vec3(.16,.19,.26)*rim*0.30*vEnergy;                              // faint sky sheen on the curved edge
   float hl=exp(-pow((vUv.x-0.30)/0.26,2.0)-pow((vUv.y-0.32)/0.26,2.0)); // warm glint on the lamp side
-  col+=hw*(0.14+1.5*lv)*hl*vEnergy;
-  col+=vec3(0.42,0.55,0.88)*(0.06+0.14*lv)*vEnergy*edge;               // faint light scattered inside the drop
+  col+=hw*0.85*(0.14+1.5*lv)*hl*vEnergy;
+  col+=vec3(0.42,0.55,0.88)*(0.06+0.14*lv)*vEnergy*edge*0.7;           // faint light scattered inside the drop
   col*=vFog;
-  float a=edge*vNear*(0.80+0.20*vSoft);
+  float a=edge*vNear*(0.62+0.18*vSoft);
   o=vec4(col*a,a);
 }`;
 
@@ -766,25 +771,30 @@ void main(){
         float p2=h(cid*2.17+vec2(1.9,8.6));
         float p3=h(cid*0.77+vec2(4.4,2.8));
         vec2 ctr=(cid+vec2(0.18)+0.64*vec2(p2,p3))*cs;
-        float rad=(L==0?0.0028:0.0075)+(L==0?0.0035:0.0120)*p1/prob;
+        float rad=(L==0?0.0026:0.0065)+(L==0?0.0028:0.0085)*p1/prob;
         vec2 dv=sp-ctr;
-        float ang=atan(dv.y,dv.x);
+        // gravity: the bead is a little taller than wide and fuller at the bottom
+        vec2 dq=vec2(dv.x,dv.y/1.16);
+        float ang=atan(dq.y,dq.x);
         float rw=rad*(1.0+0.10*sin(ang*3.0+p2*6.2832)+0.06*sin(ang*5.0+p3*6.2832));
-        float dd=length(dv)/rw;
+        float tw=1.0+0.16*smoothstep(0.1,-0.9,dv.y/rw);
+        float dd=length(vec2(dq.x/tw,dq.y))/rw;
         if(dd<1.0){
-          float edge=smoothstep(1.0,0.78,dd);
-          vec2 off=-dv*(0.50+0.30*p3)/asp;
+          float edge=smoothstep(1.0,0.55,dd);            // very soft fade: no hard bubble outline
+          vec2 off=-dv*(0.85+0.45*p3)/asp;              // water bead = small fisheye lens (inverted, minified)
           vec2 op=vec2(dv.y,-dv.x)/asp;
-          float br=L==0?0.0010:0.0032;
+          float br=L==0?0.0016:0.0042;
           vec3 s=texture(uScene,vUv+off).rgb*0.36;
           s+=texture(uScene,vUv+off+op*br).rgb*0.16;
           s+=texture(uScene,vUv+off-op*br).rgb*0.16;
           s+=texture(uScene,vUv+off+vec2(op.y,-op.x)*br).rgb*0.16;
           s+=texture(uScene,vUv+off-vec2(op.y,-op.x)*br).rgb*0.16;
-          s*=0.90+0.10*smoothstep(0.9,0.2,dd);
-          float hs=smoothstep(0.26,0.06,length(dv/rw-vec2(-0.34,-0.40)));
-          s+=vec3(1.0,.84,.64)*hs*0.10;
-          c=mix(c,s,edge*0.92);
+          s=(texture(uScene,vUv).rgb*0.32+s*0.68)*1.02;  // soft, mostly clear water: bends and blurs rather than hiding the scene
+          s*=1.0-0.14*smoothstep(0.5,0.95,dd)*smoothstep(0.35,-0.8,dv.y/rw); // soft darker meniscus at the bottom of the bead
+          // broad soft glint on the lamp side (no crisp ring)
+          vec2 hq=(dv/rw-vec2(-0.28,-0.36))/vec2(0.36,0.30);
+          s+=vec3(1.0,.88,.72)*exp(-dot(hq,hq))*0.05;
+          c=mix(c,s,edge*(L==0?0.68:0.78));
         }
       }
     }
@@ -1061,7 +1071,7 @@ window.renderAt=renderAt;
 const dbgP=program(fsVS,`#version 300 es
 precision highp float;in vec2 vUv;out vec4 o;uniform sampler2D uTex;void main(){vec3 c=texture(uTex,vUv).rgb;o=vec4(pow(c/(1.0+max(c,0.0)),vec3(1./2.2)),1.);}`);
 window.debugRT=(name)=>{const rt=name==='refl'?reflRT:name==='main'?mainRT:name==='bloom'?bloomA:null;bindTarget(null);gl.useProgram(dbgP);gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,rt.tex);gl.uniform1i(loc(dbgP,'uTex'),0);drawFullscreen();gl.finish();};
-window.rain3dInfo={version:36,mode:STORM?'storm':'rain',bg:bgReady?BGNAME:null,drops:COUNT,splashes:NSPL,height:H_TOP,fallSpeed:VFALL,wind:WIND,shutter:SHUTTER,lamp,
+window.rain3dInfo={version:37,mode:STORM?'storm':'rain',bg:bgReady?BGNAME:null,drops:COUNT,splashes:NSPL,height:H_TOP,fallSpeed:VFALL,wind:WIND,shutter:SHUTTER,lamp,
   passes:['reflection(640x360)','main HDR(1280x720)+depth MRT','near drop refraction(1280x720)','bloom(320x180)+wide bloom(160x90)','composite(DoF+bloom+grade)']};
 renderAt(0);
 </script>
