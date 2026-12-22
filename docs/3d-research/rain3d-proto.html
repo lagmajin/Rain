@@ -1,6 +1,6 @@
 <!doctype html>
 <meta charset="utf-8">
-<title>3D rain prototype v34 (research, pro video look)</title>
+<title>3D rain prototype v35 (research, pro video look)</title>
 <style>html,body{margin:0;background:#000}canvas{display:block}</style>
 <canvas id="gl" width="1280" height="720"></canvas>
 <script>
@@ -58,19 +58,28 @@ const right=norm(cross(fwd,[0,1,0])), up=cross(right,fwd), tanH=Math.tan(fov/2);
 const LAMP_Y=BGNAME?3.695:3.25;
 const lamp=[2.8,LAMP_Y,9.8];
 const pole=[3.7,9.8]; // x,z of the lamp pole
-// HDRI street lamps measured in bg/vignaioli_night.hdr: [u, v, relative luminance]
-// u = horizontal fraction in the panorama, v = vertical fraction. The lamp at u=0.506 is the one
-// aligned with the procedural lamp, so it is left out and stays on the procedural light.
-const BG_AUXL=BGNAME?[[0.2532,0.4399,1.46],[0.5588,0.4390,1.16],[0.1106,0.4263,0.92],[0.4148,0.4507,0.90],
-  [0.7522,0.4224,0.72],[0.1790,0.4497,0.55],[0.9197,0.4331,0.48],[0.8640,0.4556,0.42]]:[];
+// HDRI street lamps measured in the 4K bg/vignaioli_night.hdr (4096x2048): [u, v, weight, r, g, b, up, down]
+//   u, v = luminance centroid of the lamp core (horizontal / vertical fraction of the panorama)
+//   weight = light flux integrated in a 3 deg window around the lamp, relative to the main lamp (u=0.506)
+//   r, g, b = halo light colour (pixels at 10-40% of the peak, normalised to max = 1)
+//   up, down = angular extent of the glow above / below the core at 10% of the peak (deg; 1 px = 0.088 deg).
+// The lamp at u=0.506 is the one aligned with the procedural lamp, so it is left out and stays on the procedural light.
+const BG_AUXL=BGNAME?[[0.2531,0.4400,1.35,0.97,1.00,0.84,0.09,0.09],[0.5587,0.4390,1.10,1.00,0.91,0.83,0.35,0.26],
+  [0.1105,0.4259,1.11,0.99,0.97,1.00,0.44,0.35],[0.4151,0.4510,0.81,1.00,0.87,0.86,0.26,0.26],
+  [0.7524,0.4218,0.82,0.99,1.00,0.59,0.09,0.79],[0.1788,0.4500,0.57,1.00,0.95,0.86,0.26,0.35],
+  [0.9197,0.4334,0.42,0.97,0.94,1.00,0.26,0.26],[0.8638,0.4553,0.39,1.00,0.96,0.92,0.26,0.26]]:[];
 const AUX_D=15.0;                      // horizontal distance of those lamps from the camera (m)
 const AUX_RAIN=BGNAME?0.40:0.0, AUX_SPL=BGNAME?0.22:0.0; // light scales for drops and splashes
 const AUX_MIST=BGNAME?1.00:0.0;        // light scale for the extra lamps in the volumetric mist
 const auxPos=new Float32Array(32);     // vec4[8]: world position xyz + relative weight
+const auxCol=new Float32Array(32);     // vec4[8]: light colour rgb (luminance 0.7435 = old warm tint) + w = downward shade bias
 for(let i=0;i<BG_AUXL.length;i++){
-  const [u,v,w]=BG_AUXL[i];
+  const [u,v,w,r,g,b,up,dn]=BG_AUXL[i];
   const az=(u-BG_ROT)*2*Math.PI, dy=Math.cos(v*Math.PI), h=Math.sqrt(Math.max(0,1-dy*dy));
   auxPos[i*4]=eye[0]+Math.cos(az)*AUX_D; auxPos[i*4+1]=eye[1]+dy*AUX_D/h; auxPos[i*4+2]=eye[2]+Math.sin(az)*AUX_D; auxPos[i*4+3]=w;
+  const k=0.7435/(0.2126*r+0.7152*g+0.0722*b);      // same luminance as vec3(1,.70,.42)
+  auxCol[i*4]=r*k; auxCol[i*4+1]=g*k; auxCol[i*4+2]=b*k;
+  auxCol[i*4+3]=Math.min(1,Math.max(0,(dn-up)/Math.max(dn+up,1e-3))); // measured cap bias (glow longer below = shade on top)
 }
 const ARM_Y=LAMP_Y+0.04, POLE_TOP=LAMP_Y+0.15;
 const GHOST=BGNAME?0.40:0.90;           // lens-ghost strength of the main lamp (softer over the HDRI)
@@ -126,8 +135,9 @@ uniform float uT,H_TOP,VFALL,SHUTTER;
 uniform vec3 uWind,uLamp;
 uniform vec2 uRes;
 uniform vec4 uAuxP[8]; // extra HDRI street lamps: position xyz + weight
+uniform vec4 uAuxC[8]; // extra HDRI street lamps: light colour rgb + downward shade bias
 uniform int uMode;   // 0 = reflection additive, 1 = main far drops, 2 = near refracting sprites
-out vec2 vUv; out float vEnergy,vFog,vLamp,vAux,vY,vSoft,vHw,vNear;
+out vec2 vUv; out float vEnergy,vFog,vLamp,vAux,vY,vSoft,vHw,vNear; out vec3 vAuxC;
 const float PI=3.14159265359;
 void main(){
   float v=VFALL*aParam.x;
@@ -180,19 +190,22 @@ void main(){
   float cosD=(uLamp.y-head.y)/max(dl,1e-3);
   vLamp=(1.0/(1.0+(dl/2.0)*(dl/2.0)))*(0.22+0.78*smoothstep(0.30,0.75,cosD));
   // light from the other HDRI street lamps (distant lamps, so a soft downward cone)
-  float aux=0.0;
+  float aux=0.0; vec3 auxC=vec3(0.0);
   for(int i=0;i<8;i++){
     vec4 L=uAuxP[i];
     if(L.w<=0.0) continue;
     vec3 toL=L.xyz-head; float dL=length(toL);
-    aux+=L.w*(1.0/(1.0+(dL/2.0)*(dL/2.0)))*smoothstep(-0.10,0.45,toL.y/max(dL,1e-3));
+    float sh=uAuxC[i].w;
+    float aL=L.w*(1.0/(1.0+(dL/2.0)*(dL/2.0)))*smoothstep(-0.10-0.15*sh,0.45-0.10*sh,toL.y/max(dL,1e-3));
+    aux+=aL; auxC+=aL*uAuxC[i].rgb;
   }
   vAux=${AUX_RAIN.toFixed(2)}*aux;
+  vAuxC=aux>1e-6?auxC/aux:vec3(1.0,0.70,0.42);
   vY=y;
 }`;
 const rainFS=`#version 300 es
 precision highp float;
-in vec2 vUv; in float vEnergy,vFog,vLamp,vAux,vY,vSoft;
+in vec2 vUv; in float vEnergy,vFog,vLamp,vAux,vY,vSoft; in vec3 vAuxC;
 out vec4 o;
 void main(){
   float y=clamp(abs(vUv.y),0.,1.);
@@ -203,7 +216,8 @@ void main(){
   float a=across*along*(${RAIN_AMB.toFixed(3)}+0.50*la)*vEnergy*vFog/(1.0+0.6*vSoft);
   a*=smoothstep(0.02,0.30,vY);
   float lv=vLamp+0.75*vAux;
-  vec3 col=mix(vec3(0.42,0.55,0.88),vec3(1.0,0.80,0.52),clamp(lv*1.8,0.,1.));
+  vec3 hw=mix(vec3(1.0,0.80,0.52),vAuxC*1.105,clamp(vAux*2.0/(lv+1e-3),0.,1.)); // hue shifts to the measured lamp colour where another lamp dominates
+  vec3 col=mix(vec3(0.42,0.55,0.88),hw,clamp(lv*1.8,0.,1.));
   col*=0.40+4.0*lv;
   o=vec4(col*a,1.0);
 }`;
@@ -211,7 +225,7 @@ void main(){
 // ---- near refracting drop shader (ball lens sprites, alpha-blended over the scene copy) ----
 const nearFS=`#version 300 es
 precision highp float;
-in vec2 vUv; in float vEnergy,vFog,vLamp,vAux,vSoft,vHw,vNear;
+in vec2 vUv; in float vEnergy,vFog,vLamp,vAux,vSoft,vHw,vNear; in vec3 vAuxC;
 uniform sampler2D uScene; uniform vec2 uRes;
 out vec4 o;
 void main(){
@@ -231,12 +245,13 @@ void main(){
   refr/=7.0;
   // darken the curved rim slightly, and add the sky/lamp light the rim mirrors (Fresnel)
   float lv=vLamp+0.60*vAux;
+  vec3 hw=mix(vec3(1.0,0.78,0.50),vAuxC*1.085,clamp(vAux*2.0/(lv+1e-3),0.,1.));
   float rim=pow(smoothstep(0.35,1.0,r),2.0);
   float side=smoothstep(-0.3,0.9,dot(vUv,vec2(0.55,0.83))); // toward the lamp (up-right)
   vec3 col=refr*0.95*(1.0-0.28*rim);
-  col+=rim*(vec3(.10,.13,.20)*(0.25+0.75*side)+vec3(1.0,.78,.50)*(0.35+1.8*lv)*pow(side,2.0))*vEnergy;
+  col+=rim*(vec3(.10,.13,.20)*(0.25+0.75*side)+hw*(0.35+1.8*lv)*pow(side,2.0))*vEnergy;
   float hl=exp(-pow((vUv.x-0.30)/0.26,2.0)-pow((vUv.y-0.32)/0.26,2.0)); // warm glint on the lamp side
-  col+=vec3(1.0,0.80,0.52)*(0.14+1.5*lv)*hl*vEnergy;
+  col+=hw*(0.14+1.5*lv)*hl*vEnergy;
   col+=vec3(0.42,0.55,0.88)*(0.06+0.14*lv)*vEnergy*edge;               // faint light scattered inside the drop
   col*=vFog;
   float a=edge*vNear*(0.80+0.20*vSoft);
@@ -251,7 +266,8 @@ layout(location=1) in vec4 aSeed;     // x, z, phase, period
 layout(location=2) in vec2 aExtra;    // scale, seed
 uniform mat4 uVP; uniform float uT,uWeight; uniform vec3 uCam,uRight,uUp,uLamp;
 uniform vec4 uAuxP[8]; // extra HDRI street lamps: position xyz + weight
-out vec2 vLocal; out float vA,vLight,vSeed;
+uniform vec4 uAuxC[8]; // extra HDRI street lamps: light colour rgb + downward shade bias
+out vec2 vLocal; out float vA,vLight,vSeed,vAuxL; out vec3 vAuxC;
 float h1(float n){return fract(sin(n*127.1)*43758.5453);}
 void main(){
   float period=aSeed.w;
@@ -271,18 +287,22 @@ void main(){
   vA=a; vSeed=aExtra.y;
   float dl=distance(pos,uLamp);
   vLight=(1.0/(1.0+(dl/2.0)*(dl/2.0)))*(0.25+0.75*smoothstep(0.30,0.75,(uLamp.y-pos.y)/max(dl,1e-3)));
-  float aux=0.0;
+  float aux=0.0; vec3 auxC=vec3(0.0);
   for(int i=0;i<8;i++){
     vec4 L=uAuxP[i];
     if(L.w<=0.0) continue;
     vec3 toL=L.xyz-pos; float dL=length(toL);
-    aux+=L.w*(1.0/(1.0+(dL/2.0)*(dL/2.0)))*smoothstep(-0.10,0.45,toL.y/max(dL,1e-3));
+    float sh=uAuxC[i].w;
+    float aL=L.w*(1.0/(1.0+(dL/2.0)*(dL/2.0)))*smoothstep(-0.10-0.15*sh,0.45-0.10*sh,toL.y/max(dL,1e-3));
+    aux+=aL; auxC+=aL*uAuxC[i].rgb;
   }
-  vLight+=${AUX_SPL.toFixed(2)}*aux;
+  vAuxL=${AUX_SPL.toFixed(2)}*aux;
+  vAuxC=aux>1e-6?auxC/aux:vec3(1.0,0.70,0.42);
+  vLight+=vAuxL;
 }`;
 const splFS=`#version 300 es
 precision highp float;
-in vec2 vLocal; in float vA,vLight,vSeed;
+in vec2 vLocal; in float vA,vLight,vSeed,vAuxL; in vec3 vAuxC;
 uniform float uWeight;
 out vec4 o;
 float h1(float n){return fract(sin(n*127.1)*43758.5453);}
@@ -313,7 +333,8 @@ void main(){
   // ground glint at impact
   float glint=exp(-dot(vLocal,vLocal)/(0.018*0.018))*smoothstep(0.0,0.08,a)*smoothstep(0.55,0.12,a);
   float b=(sum*1.8+jet*0.60+bead*1.3+ring*0.10+glint*0.40)*(1.0-smoothstep(0.70,1.0,a));
-  vec3 col=mix(vec3(0.55,0.66,0.90),vec3(1.0,0.80,0.52),clamp(vLight*4.5,0.,1.))*(0.035+1.35*vLight);
+  vec3 hw=mix(vec3(1.0,0.80,0.52),vAuxC*1.105,clamp(vAuxL*3.0/(vLight+1e-3),0.,1.));
+  vec3 col=mix(vec3(0.55,0.66,0.90),hw,clamp(vLight*4.5,0.,1.))*(0.035+1.35*vLight);
   o=vec4(col*b*0.34*uWeight,1.0);
 }`;
 
@@ -331,6 +352,7 @@ uniform sampler2D uReflTex;
 uniform sampler2D uBgTex;
 uniform float uHasBg,uBgRot,uBgGain;
 uniform vec4 uAuxP[8]; // extra HDRI street lamps: position xyz + weight
+uniform vec4 uAuxC[8]; // extra HDRI street lamps: light colour rgb + downward shade bias
 float h(vec2 p){return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453);}
 float h1(float n){return fract(sin(n*127.1)*43758.5453);}
 float n(vec2 p){vec2 i=floor(p),f=fract(p);f=f*f*(3.-2.*f);
@@ -492,16 +514,19 @@ void main(){
     float pool=1.0/(1.0+(lx*lx+lz*lz)/2.2);
     col+=vec3(.42,.28,.14)*.075*pool*(0.75+0.25*puddle);
     // other HDRI street lamps: soft warm pools under them plus a faint warm ambient
-    float poolA=0.0, ambA=0.0;
+    float poolA=0.0, ambA=0.0; vec3 poolC=vec3(0.0), ambC=vec3(0.0);
     for(int i=0;i<8;i++){
       vec4 L=uAuxP[i];
       if(L.w<=0.0) continue;
       vec2 dxz=hit.xz-L.xz;
-      poolA+=L.w/(1.0+dot(dxz,dxz)/3.5);
-      ambA+=L.w*max(L.y-eye.y,0.0)/max(distance(L.xyz,eye),1e-3);
+      float pw=L.w/(1.0+dot(dxz,dxz)/3.5);
+      poolA+=pw; poolC+=pw*uAuxC[i].rgb;
+      float aw=L.w*max(L.y-eye.y,0.0)/max(distance(L.xyz,eye),1e-3);
+      ambA+=aw; ambC+=aw*uAuxC[i].rgb;
     }
-    col+=vec3(.42,.28,.14)*.028*poolA*(0.75+0.25*puddle);
-    col+=vec3(.42,.28,.14)*.004*ambA;
+    // per-lamp light colour from the HDRI; scale keeps the luminance of the old warm tint (.42,.28,.14)
+    col+=poolC*(0.30/0.7435)*.028*poolA*(0.75+0.25*puddle);
+    col+=ambC*(0.30/0.7435)*.004*ambA;
     // planar reflection pass: project this ground point with the mirrored camera
     vec4 clip=uVPM*vec4(hit,1.0);
     vec2 ruv=clip.xy/clip.w*0.5+0.5;
@@ -602,9 +627,9 @@ void main(){
         vec3 toA=A.xyz-p; float dA=length(toA);
         float attA=1.0/(1.0+dA*dA*0.85);
         float downA=toA.y/max(dA,1e-3);
-        float shaftA=smoothstep(0.42,0.82,downA);
+        float shaftA=smoothstep(0.42-0.25*uAuxC[j].w,0.82-0.12*uAuxC[j].w,downA); // measured cap bias widens the glow where the real lamp leaks down
         float scA=hf*(0.40+0.80*dn)*attA*shaftA*(1.0+1.5*shaftA)*dt*rf*${MISTK.toFixed(2)}*A.w*${AUX_MIST.toFixed(2)};
-        acc+=vec3(1.0,.70,.42)*scA;
+        acc+=uAuxC[j].rgb*scA;
       }
       tau+=dens*0.016*${MISTK.toFixed(2)};                     // extinction (front mist veils the back)
       // second, higher fog layer: slow drifting mist above the low rain mist (own scale, own speed)
@@ -642,8 +667,8 @@ void main(){
         vec3 toA=A.xyz-pc;float dA=length(toA);
         float attA=1.0/(1.0+dA*dA*0.85);
         float downA=toA.y/max(dA,1e-3);
-        float shA=smoothstep(0.42,0.82,downA);
-        va+=vec3(1.0,.70,.42)*attA*shA*(1.0+0.55*shA)*A.w*${AUX_MIST.toFixed(2)}*0.40;
+        float shA=smoothstep(0.42-0.25*uAuxC[j].w,0.82-0.12*uAuxC[j].w,downA);
+        va+=uAuxC[j].rgb*attA*shA*(1.0+0.55*shA)*A.w*${AUX_MIST.toFixed(2)}*0.40;
       }
       va+=vec3(.018,.023,.036);                               // cool ambient light on the sheet
       float vk=vw*sn*${RAIN_VEIL.toFixed(3)}*${MISTK.toFixed(2)};
@@ -895,6 +920,7 @@ function drawRain(t,vpm,rw,rh,mode){
   gl.uniform2f(loc(p,'uRes'),rw,rh);
   gl.uniform1i(loc(p,'uMode'),mode);
   gl.uniform4fv(loc(p,'uAuxP[0]'),auxPos);
+  gl.uniform4fv(loc(p,'uAuxC[0]'),auxCol);
   if(mode===2){gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,sceneRT.tex);gl.uniform1i(loc(p,'uScene'),0);}
   gl.drawArraysInstanced(gl.TRIANGLE_STRIP,0,4,COUNT);
 }
@@ -911,6 +937,7 @@ function drawSplashes(t,vpm,weight){
   gl.uniform3fv(loc(splP,'uLamp'),lamp);
   gl.uniform1f(loc(splP,'uWeight'),weight);
   gl.uniform4fv(loc(splP,'uAuxP[0]'),auxPos);
+  gl.uniform4fv(loc(splP,'uAuxC[0]'),auxCol);
   gl.drawArraysInstanced(gl.TRIANGLE_STRIP,0,4,NSPL);
 }
 function drawBG(t,cam,reflect,reflTex,vpm){
@@ -934,6 +961,7 @@ function drawBG(t,cam,reflect,reflTex,vpm){
   gl.uniform1f(loc(bgP,'uBgRot'),BG_ROT);
   gl.uniform1f(loc(bgP,'uBgGain'),BG_GAIN);
   gl.uniform4fv(loc(bgP,'uAuxP[0]'),auxPos);
+  gl.uniform4fv(loc(bgP,'uAuxC[0]'),auxCol);
   drawFullscreen();
 }
 function bindTarget(rt){
@@ -1014,7 +1042,7 @@ window.renderAt=renderAt;
 const dbgP=program(fsVS,`#version 300 es
 precision highp float;in vec2 vUv;out vec4 o;uniform sampler2D uTex;void main(){vec3 c=texture(uTex,vUv).rgb;o=vec4(pow(c/(1.0+max(c,0.0)),vec3(1./2.2)),1.);}`);
 window.debugRT=(name)=>{const rt=name==='refl'?reflRT:name==='main'?mainRT:name==='bloom'?bloomA:null;bindTarget(null);gl.useProgram(dbgP);gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,rt.tex);gl.uniform1i(loc(dbgP,'uTex'),0);drawFullscreen();gl.finish();};
-window.rain3dInfo={version:34,mode:STORM?'storm':'rain',bg:bgReady?BGNAME:null,drops:COUNT,splashes:NSPL,height:H_TOP,fallSpeed:VFALL,wind:WIND,shutter:SHUTTER,lamp,
+window.rain3dInfo={version:35,mode:STORM?'storm':'rain',bg:bgReady?BGNAME:null,drops:COUNT,splashes:NSPL,height:H_TOP,fallSpeed:VFALL,wind:WIND,shutter:SHUTTER,lamp,
   passes:['reflection(640x360)','main HDR(1280x720)+depth MRT','near drop refraction(1280x720)','bloom(320x180)+wide bloom(160x90)','composite(DoF+bloom+grade)']};
 renderAt(0);
 </script>
