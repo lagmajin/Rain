@@ -1,6 +1,6 @@
 <!doctype html>
 <meta charset="utf-8">
-<title>3D rain prototype v35 (research, pro video look)</title>
+<title>3D rain prototype v36 (research, pro video look)</title>
 <style>html,body{margin:0;background:#000}canvas{display:block}</style>
 <canvas id="gl" width="1280" height="720"></canvas>
 <script>
@@ -23,6 +23,7 @@ const W=canvas.width,H=canvas.height;
 const STORM=new URLSearchParams(location.search).get('mode')==='storm';
 const PUD_LO=STORM?0.510:0.505, PUD_HI=STORM?0.612:0.605;   // puddle mask edges
 const RIPPLE_T=STORM?2.15:1.55;                           // ripple ring speed
+const RIP_CS=STORM?0.30:0.38;                             // impact grid (m): one ripple ring and one splash crown per cell per cycle
 const MISTK=STORM?1.7:1.0;                                // rain mist density gain
 const RAIN_AMB=STORM?0.085:0.055, RAIN_FOG=STORM?22.0:18.0;
 const RAIN_MIST=0.045, RAIN_MIST_H=3.0;                    // low mist hides far rain: extinction per metre at ground, height falloff (m)
@@ -111,18 +112,14 @@ const base=new Float32Array(COUNT*4), param=new Float32Array(COUNT*3);
    param[i*3]= 0.80+r()*0.40; param[i*3+1]= 1.35+r()*0.95; param[i*3+2]= 0.5+r()*0.5;
  }}
 
-// ---- splash cells (rain hitting the road) ----
-const NSPL=STORM?3200:1500;
+// ---- splash cells (rain hitting the road): the same grid as the ripple field in bgFS ----
+// Each cell holds one impact per ripple cycle. splVS and ripples() use the same hashes, so the
+// crown and the ripple ring come from the same impact point and the same time.
+const splCellXY=[];
+for(let iz=Math.floor(1.2/RIP_CS); iz*RIP_CS<13.5; iz++) for(let ix=Math.floor(-3.5/RIP_CS); ix*RIP_CS<7.5; ix++) splCellXY.push(ix,iz);
+const NSPL=splCellXY.length/2;
 const splSeed=new Float32Array(NSPL*4), splExtra=new Float32Array(NSPL*2);
-{const r=mulberry(90210);
- for(let i=0;i<NSPL;i++){
-   splSeed[i*4]= -3.0+r()*10.0;
-   splSeed[i*4+1]= 1.4+11.0*Math.pow(r(),1.2);
-   splSeed[i*4+2]= r();               // phase
-   splSeed[i*4+3]= 0.30+r()*0.75;     // period
-   splExtra[i*2]= 0.62+r()*0.9;       // scale
-   splExtra[i*2+1]= r();              // seed
- }}
+for(let i=0;i<NSPL;i++){ splSeed[i*4]=splCellXY[i*2]; splSeed[i*4+1]=splCellXY[i*2+1]; }
 
 // ---- rain streak shader (shared by main and reflection pass) ----
 const rainVS=`#version 300 es
@@ -262,29 +259,43 @@ void main(){
 const splVS=`#version 300 es
 precision highp float;
 layout(location=0) in vec2 aCorner;   // x in [-1,1], y in [0,1]
-layout(location=1) in vec4 aSeed;     // x, z, phase, period
-layout(location=2) in vec2 aExtra;    // scale, seed
+layout(location=1) in vec4 aSeed;     // x, z = impact cell id (shared with the ripple field in bgFS)
+layout(location=2) in vec2 aExtra;    // unused (kept for the vertex layout)
 uniform mat4 uVP; uniform float uT,uWeight; uniform vec3 uCam,uRight,uUp,uLamp;
 uniform vec4 uAuxP[8]; // extra HDRI street lamps: position xyz + weight
 uniform vec4 uAuxC[8]; // extra HDRI street lamps: light colour rgb + downward shade bias
-out vec2 vLocal; out float vA,vLight,vSeed,vAuxL; out vec3 vAuxC;
-float h1(float n){return fract(sin(n*127.1)*43758.5453);}
+out vec2 vLocal; out float vA,vLight,vSeed,vAuxL,vFade,vPx,vWater,vJet; out vec3 vAuxC;
+float h(vec2 p){return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453);}
+float nz(vec2 p){vec2 i=floor(p),f=fract(p);f=f*f*(3.-2.*f);
+  return mix(mix(h(i),h(i+vec2(1,0)),f.x),mix(h(i+vec2(0,1)),h(i+vec2(1,1)),f.x),f.y);}
+float fbm(vec2 p){float s=0.,a=.5;for(int i=0;i<5;i++){s+=a*nz(p);p=p*2.02+vec2(3.7,1.9);a*=.5;}return s;}
+const float CS=${RIP_CS.toFixed(2)}, RT=${RIPPLE_T.toFixed(2)};
 void main(){
-  float period=aSeed.w;
-  float cyc=(uT+aSeed.z*period)/period;
-  float k=floor(cyc);
-  float a=fract(cyc)*period/0.24;      // life 0.24 s
+  vec2 id=aSeed.xy;
+  float r1=h(id*1.37+vec2(3.1,7.7)), r2=h(id*2.11+vec2(9.2,1.3)), r3=h(id*0.73+vec2(5.5,2.2));
+  vec2 ctr=(id+0.25+0.5*vec2(r1,r2))*CS;
+  float period=1.0/RT;
+  float age=fract(uT*RT+r3*7.3);
+  float a=age*period/0.24;           // crown life 0.24 s at the start of the ripple cycle
   if(a>1.0){gl_Position=vec4(2.,2.,2.,1.);return;}
-  float ox=(h1(k*1.37+aSeed.z*91.7)*2.-1.)*0.16;
-  float oz=(h1(k*2.41+aSeed.z*37.3)*2.-1.)*0.16;
-  vec3 pos=vec3(aSeed.x+ox,0.004,aSeed.y+oz);
-  float sc=aExtra.x;
+  vec3 pos=vec3(ctr.x,0.004,ctr.y);
+  // crowns stand on exposed stone and thin film only; in standing water the impact is just a ripple ring
+  vec2 pw=ctr+vec2(fbm(ctr*.09+vec2(5.2,1.7)),fbm(ctr*.09+vec2(9.4,4.1)))*2.6;
+  float pn=fbm(pw*.32+vec2(1.3,8.1))+(fbm(pw*1.9+vec2(7.2,1.3))-0.48)*0.28;
+  float water=smoothstep(${(PUD_LO-0.020).toFixed(3)},${(PUD_LO+0.050).toFixed(3)},pn);
+  vWater=1.0-0.92*water;
+  float sc=0.45+0.95*r2;             // per-impact size
+  float bri=0.35+0.65*r1;            // per-impact brightness
+  vJet=0.35+0.85*h(id*0.91+vec2(4.7,8.2)); // not every impact throws a central jet
   float halfW=0.055*sc*(0.55+0.6*a);
-  float height=0.085*sc*(0.35+0.85*sqrt(a));
+  float height=0.085*sc*(0.35+0.85*sqrt(a))*mix(1.0,vJet,0.35);
   vec3 wp=pos+uRight*(aCorner.x*halfW)+uUp*(aCorner.y*height);
   gl_Position=uVP*vec4(wp,1.0);
   vLocal=vec2(aCorner.x*halfW,aCorner.y*height);
-  vA=a; vSeed=aExtra.y;
+  vA=a; vSeed=r3*7.3+r1;
+  float dist=distance(pos,uCam);
+  vFade=bri/(1.0+pow(dist/16.0,2.0));   // far crowns get fainter (otherwise they read as noise)
+  vPx=dist/891.0;                       // world size of one pixel at this distance (720p, 44 deg fov)
   float dl=distance(pos,uLamp);
   vLight=(1.0/(1.0+(dl/2.0)*(dl/2.0)))*(0.25+0.75*smoothstep(0.30,0.75,(uLamp.y-pos.y)/max(dl,1e-3)));
   float aux=0.0; vec3 auxC=vec3(0.0);
@@ -302,12 +313,13 @@ void main(){
 }`;
 const splFS=`#version 300 es
 precision highp float;
-in vec2 vLocal; in float vA,vLight,vSeed,vAuxL; in vec3 vAuxC;
+in vec2 vLocal; in float vA,vLight,vSeed,vAuxL,vFade,vPx,vWater,vJet; in vec3 vAuxC;
 uniform float uWeight;
 out vec4 o;
 float h1(float n){return fract(sin(n*127.1)*43758.5453);}
 void main(){
   float a=vA;
+  float px=max(vPx,0.0005);
   float sum=0.;
   for(int i=0;i<10;i++){
     float fi=float(i);
@@ -318,21 +330,26 @@ void main(){
     if(ay<0.0) continue;
     // droplets fly up and fall back: stretch them vertically so they read as flecks, not snow dots
     vec2 dv=(vLocal-vec2(sin(ang)*sp*a*0.085, ay*0.085+0.004))*vec2(1.0,0.45);
-    float rad=0.0020+0.0012*r2;
-    sum+=exp(-dot(dv,dv)/(rad*rad))*(0.7+0.6*r1);
+    float rad0=0.0020+0.0012*r2;
+    float rad=max(rad0,0.80*px);      // keep flecks at least ~1.6 px wide; wider = dimmer (same light)
+    sum+=exp(-dot(dv,dv)/(rad*rad))*(0.7+0.6*r1)*(rad0/rad);
   }
-  // central rebound jet with a bead on top (the crown column of a drop hit)
-  float jh=0.135*a*(1.0-0.42*a);
-  float jx=exp(-pow(vLocal.x/(0.0017*(1.0-0.45*a)),2.0));
+  // central rebound jet with a bead on top (only some impacts throw a tall one)
+  float jw0=0.0017*(1.0-0.45*a);
+  float jw=max(jw0,0.80*px);
+  float jh=0.135*a*(1.0-0.42*a)*mix(1.0,vJet,0.35);
+  float jx=exp(-pow(vLocal.x/jw,2.0))*(jw0/jw);
   float jy=smoothstep(-0.002,0.004,vLocal.y)*smoothstep(jh,jh-0.012,vLocal.y);
-  float jet=jx*jy;
-  float bead=exp(-dot(vLocal-vec2(0.,jh),vLocal-vec2(0.,jh))/(0.0024*0.0024))*step(0.02,jh);
+  float jet=jx*jy*vJet;
+  float brad=max(0.0024,0.80*px);
+  float bead=exp(-dot(vLocal-vec2(0.,jh),vLocal-vec2(0.,jh))/(brad*brad))*step(0.02,jh)*(0.0024/brad)*vJet;
   // small spray ring at the impact point
   float rr=length(vLocal*vec2(1.0,2.2));
-  float ring=exp(-pow((rr-0.050*a)/0.006,2.))*smoothstep(0.0,0.22,a);
+  float rw=max(0.006,0.80*px);
+  float ring=exp(-pow((rr-0.050*a)/rw,2.))*(0.006/rw)*smoothstep(0.0,0.22,a);
   // ground glint at impact
   float glint=exp(-dot(vLocal,vLocal)/(0.018*0.018))*smoothstep(0.0,0.08,a)*smoothstep(0.55,0.12,a);
-  float b=(sum*1.8+jet*0.60+bead*1.3+ring*0.10+glint*0.40)*(1.0-smoothstep(0.70,1.0,a));
+  float b=(sum*1.8+jet*0.60+bead*1.3+ring*0.10+glint*0.40)*(1.0-smoothstep(0.70,1.0,a))*vWater*vFade;
   vec3 hw=mix(vec3(1.0,0.80,0.52),vAuxC*1.105,clamp(vAuxL*3.0/(vLight+1e-3),0.,1.));
   vec3 col=mix(vec3(0.55,0.66,0.90),hw,clamp(vLight*4.5,0.,1.))*(0.035+1.35*vLight);
   o=vec4(col*b*0.34*uWeight,1.0);
@@ -412,7 +429,7 @@ vec3 skyCol(vec3 d){
 }
 // rain ripple field: 4 nearest cells. xy = slope-like displacement, z = ring strength
 vec3 ripples(vec2 xz,float t){
-  const float cs=0.42;
+  const float cs=${RIP_CS.toFixed(2)};
   vec2 cell=floor(xz/cs-0.5);
   vec3 acc=vec3(0.);
   for(int i=0;i<2;i++)for(int j=0;j<2;j++){
@@ -464,8 +481,6 @@ void main(){
     vec3 hit=eye+d*groundT;
     float dist=groundT;
     depthV=groundT;
-    vec3 rip=ripples(hit.xz,uT);
-    vec2 wob=rip.xy;
     // warp the puddle noise with a slow second noise: breaks the regular bands the
     // perspective squeezes together near the horizon
     vec2 pw=hit.xz+vec2(fbm(hit.xz*.09+vec2(5.2,1.7)),fbm(hit.xz*.09+vec2(9.4,4.1)))*2.6;
@@ -502,6 +517,10 @@ void main(){
     float men=smoothstep(${(PUD_LO-0.040).toFixed(3)},${(PUD_LO+0.015).toFixed(3)},pn)*(1.0-smoothstep(${(PUD_LO+0.035).toFixed(3)},${(PUD_LO+0.095).toFixed(3)},pn))*exp(-dist/30.0);
     // depth: deeper water darkens the stone below and keeps the mirror sharp
     float pdep=smoothstep(${(PUD_LO+0.020).toFixed(3)},${(PUD_HI+0.110).toFixed(3)},pn);
+    // ripple rings live on water (puddles and the wet film), not on bare stone. The same cell hashes
+    // place the splash crowns in splVS, and the same cycle timing drives both.
+    vec3 rip=ripples(hit.xz,uT)*smoothstep(${(PUD_LO-0.045).toFixed(3)},${(PUD_LO+0.030).toFixed(3)},pn);
+    vec2 wob=rip.xy;
     // far road: puddles blend into one wet sheen, so hard blotches do not pile up at the horizon
     puddle=mix(0.55,puddle,exp(-dist/55.0));
     float bare=clamp(1.0-puddle-film*0.75,0.0,1.0);
@@ -1042,7 +1061,7 @@ window.renderAt=renderAt;
 const dbgP=program(fsVS,`#version 300 es
 precision highp float;in vec2 vUv;out vec4 o;uniform sampler2D uTex;void main(){vec3 c=texture(uTex,vUv).rgb;o=vec4(pow(c/(1.0+max(c,0.0)),vec3(1./2.2)),1.);}`);
 window.debugRT=(name)=>{const rt=name==='refl'?reflRT:name==='main'?mainRT:name==='bloom'?bloomA:null;bindTarget(null);gl.useProgram(dbgP);gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,rt.tex);gl.uniform1i(loc(dbgP,'uTex'),0);drawFullscreen();gl.finish();};
-window.rain3dInfo={version:35,mode:STORM?'storm':'rain',bg:bgReady?BGNAME:null,drops:COUNT,splashes:NSPL,height:H_TOP,fallSpeed:VFALL,wind:WIND,shutter:SHUTTER,lamp,
+window.rain3dInfo={version:36,mode:STORM?'storm':'rain',bg:bgReady?BGNAME:null,drops:COUNT,splashes:NSPL,height:H_TOP,fallSpeed:VFALL,wind:WIND,shutter:SHUTTER,lamp,
   passes:['reflection(640x360)','main HDR(1280x720)+depth MRT','near drop refraction(1280x720)','bloom(320x180)+wide bloom(160x90)','composite(DoF+bloom+grade)']};
 renderAt(0);
 </script>
