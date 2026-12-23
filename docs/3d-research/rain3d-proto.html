@@ -1,6 +1,6 @@
 <!doctype html>
 <meta charset="utf-8">
-<title>3D rain prototype v40 (research, pro video look)</title>
+<title>3D rain prototype v41 (research, mesh drops, photoreal water)</title>
 <style>html,body{margin:0;background:#000}canvas{display:block}</style>
 <canvas id="gl" width="1280" height="720"></canvas>
 <script>
@@ -96,7 +96,9 @@ const eyeM=[eye[0],-eye[1],eye[2]], fwdM=[fwd[0],-fwd[1],fwd[2]], rightM=[right[
 
 // ---- rain drops ----
 const COUNT=STORM?30000:14000, H_TOP=12.0, VFALL=STORM?11.0:9.2, WIND=STORM?[-2.6,0,0.70]:[-1.15,0,0.30], SHUTTER=STORM?1/60:1/75;
-const NEAR=STORM?480:300, NEAR_D=2.8;
+const NEAR=STORM?520:360, NEAR_D=2.8;
+// near drops are real 3D meshes: teardrop of revolution with physically based water optics
+const DROP_RAD=0.0040, DROP_BOOST=1.20, DROP_MAX_PX=15.0;
 function mulberry(seed){let a=seed>>>0;return()=>{a=(a+0x6D2B79F5)>>>0;let t=Math.imul(a^(a>>>15),1|a);t=(t+Math.imul(t^(t>>>7),61|t))^t;return((t^(t>>>14))>>>0)/4294967296}}
 const base=new Float32Array(COUNT*4), param=new Float32Array(COUNT*3);
 {const r=mulberry(31337);
@@ -109,11 +111,37 @@ const base=new Float32Array(COUNT*4), param=new Float32Array(COUNT*3);
    param[i*3+1]= 0.55+r()*0.90;  // drop size
    param[i*3+2]= 0.55+r()*0.80;  // streak length (shutter)
  }
- // big near drops that pass close to the lens (inside NEAR_D so they render as refracting sprites)
+ // big near drops that pass close to the lens (inside NEAR_D; drawn as 3D water meshes)
+ // x is shifted right to compensate the leftward wind drift during the fall, so the drops stay in view
  for(let i=0;i<NEAR;i++){
-   base[i*4]= -1.2+r()*3.6; base[i*4+2]= 0.35+r()*2.45; base[i*4+3]= r();
+   base[i*4]= 0.15+r()*3.0; base[i*4+2]= 0.35+r()*2.35; base[i*4+3]= r();
    param[i*3]= 0.80+r()*0.40; param[i*3+1]= 1.35+r()*1.45; param[i*3+2]= 0.5+r()*0.5;
  }}
+
+// ---- 3D raindrop mesh: closed surface of revolution (rounded head at -Y, tapering tail at +Y) ----
+// Profile r(s) = sqrt(s)*(1-s)^0.92 (s=0 bottom head, s=1 tail tip), normalised to radius 1.
+const DROP_LAT=20, DROP_LON=20;
+let DROP_RMAX=0;
+for(let i=0;i<=256;i++){const s=i/256;DROP_RMAX=Math.max(DROP_RMAX,Math.sqrt(s)*Math.pow(1-s,0.92));}
+const dropProfile=s=>Math.sqrt(Math.max(0,s))*Math.pow(Math.max(0,1-s),0.92)/DROP_RMAX;
+const dropMeshPos=[], dropMeshNor=[], dropMeshIdx=[];
+for(let i=0;i<=DROP_LAT;i++){
+  const s=i/DROP_LAT, r=dropProfile(s), y=2*s-1;
+  const s0=Math.max(0,s-1/DROP_LAT), s1=Math.min(1,s+1/DROP_LAT);
+  const dr=(dropProfile(s1)-dropProfile(s0))/Math.max(s1-s0,1e-5);
+  for(let j=0;j<=DROP_LON;j++){
+    const ph=j/DROP_LON*2*Math.PI, c=Math.cos(ph), sn=Math.sin(ph);
+    dropMeshPos.push(r*c,y,r*sn);
+    let nx=2*c, ny=-dr, nz=2*sn;
+    if(i===0){nx=0;ny=-1;nz=0;} else if(i===DROP_LAT){nx=0;ny=1;nz=0;}
+    const nl=Math.hypot(nx,ny,nz)||1;
+    dropMeshNor.push(nx/nl,ny/nl,nz/nl);
+  }
+}
+for(let i=0;i<DROP_LAT;i++) for(let j=0;j<DROP_LON;j++){
+  const a=i*(DROP_LON+1)+j, b=(i+1)*(DROP_LON+1)+j, c=b+1, d=a+1;
+  dropMeshIdx.push(a,b,c,a,c,d);
+}
 
 // ---- splash cells (rain hitting the road): the same grid as the ripple field in bgFS ----
 // Each cell holds one impact per ripple cycle. splVS and ripples() use the same hashes, so the
@@ -125,6 +153,7 @@ const splSeed=new Float32Array(NSPL*4), splExtra=new Float32Array(NSPL*2);
 for(let i=0;i<NSPL;i++){ splSeed[i*4]=splCellXY[i*2]; splSeed[i*4+1]=splCellXY[i*2+1]; }
 
 // ---- rain streak shader (shared by main and reflection pass) ----
+// Only drops farther than NEAR_D are drawn here. The nearest hero drops are real 3D meshes (dropVS/dropFS).
 const rainVS=`#version 300 es
 precision highp float;
 layout(location=0) in vec2 aCorner;
@@ -134,12 +163,14 @@ uniform mat4 uVP;
 uniform float uT,H_TOP,VFALL,SHUTTER;
 uniform vec3 uWind,uLamp;
 uniform vec2 uRes;
+uniform int uNearCount; // first uNearCount drops are mesh drops, never streak sprites
 uniform vec4 uAuxP[8]; // extra HDRI street lamps: position xyz + weight
 uniform vec4 uAuxC[8]; // extra HDRI street lamps: light colour rgb + downward shade bias
-uniform int uMode;   // 0 = reflection additive, 1 = main far drops, 2 = near refracting sprites
-out vec2 vUv; out float vEnergy,vFog,vLamp,vAux,vY,vSoft,vHw,vNear; out vec3 vAuxC; out vec2 vLampDir;
+uniform int uMode;   // 0 = reflection additive, 1 = main rain streaks
+out vec2 vUv; out float vEnergy,vFog,vLamp,vAux,vY,vSoft; out vec3 vAuxC;
 const float PI=3.14159265359;
 void main(){
+  if(gl_InstanceID<uNearCount){gl_Position=vec4(2.,2.,2.,1.);return;}
   float v=VFALL*aParam.x;
   float s=fract(aBase.y/H_TOP - v*uT/H_TOP);
   float y=s*H_TOP;
@@ -167,36 +198,14 @@ void main(){
   float widen=1.0+4.5*soft;
   float hw=max(0.85*(1.0+0.9*farSoft),geod*0.5*widen); // min full width 1.7 px near, up to ~1.6 px far
   float energy=pow(min(1.0,(geod*0.5)/hw),1.2);
-  // near drops (closer than NEAR_D) become refracting ball sprites in a separate pass
+  // drops inside NEAR_D are drawn as 3D water meshes in the drop pass
   float nearMix=smoothstep(${NEAR_D.toFixed(2)},2.0,dist);
-  if(uMode==1 && nearMix>=0.999){gl_Position=vec4(2.,2.,2.,1.);return;}
-  if(uMode==2 && nearMix<=0.01){gl_Position=vec4(2.,2.,2.,1.);return;}
-  // near refracting drops keep closer to their true size (less defocus spread), so they stay glassy and bright
-  float hwN;
-  if(uMode==2){
-    float wN=1.0+1.0*soft;
-    hwN=min(max(0.85,geod*0.5*wN)*1.15,11.0);
-    energy=1.0;
-  }else hwN=hw*1.15;
-  vec2 q=vec2(aCorner.x*2.0-1.0,aCorner.y);
-  if(uMode==2){
-    // a near drop is a long teardrop aligned with its own fall direction (wind slant included)
-    vec2 p=ph+perp*(q.x*hwN)+dir*(-q.y*hwN*2.50);
-    gl_Position=vec4((p/uRes)*2.0-1.0,0.,1.);
-    vUv=q;
-    vec4 lc=uVP*vec4(uLamp,1.0);
-    vec2 lp=(lc.xy/max(lc.w,1e-4)*0.5+0.5)*uRes;
-    vec2 wl=normalize(lp-ph+vec2(1e-4));
-    vLampDir=normalize(vec2(dot(wl,perp),-dot(wl,dir)+1e-4)); // lamp direction in sprite-local axes
-  }else{
-    vec2 baseP=mix(pt,ph,aCorner.x);
-    vec2 p=baseP+perp*aCorner.y*hw;
-    gl_Position=vec4((p/uRes)*2.0-1.0,0.,1.);
-    vUv=aCorner;
-    if(uMode==1) energy*=1.0-nearMix;
-  }
-  vEnergy=energy; vSoft=soft; vHw=hwN;
-  vNear=nearMix*(uMode==2?0.45+0.55*smoothstep(2.5,9.0,geod):1.0); // tiny near drops stay subtle, larger ones carry the glints
+  if(nearMix>=0.999){gl_Position=vec4(2.,2.,2.,1.);return;}
+  vec2 baseP=mix(pt,ph,aCorner.x);
+  vec2 p=baseP+perp*aCorner.y*hw;
+  gl_Position=vec4((p/uRes)*2.0-1.0,0.,1.);
+  vUv=aCorner;
+  vEnergy=energy; vSoft=soft;
   vFog=exp(-dist/${RAIN_FOG.toFixed(1)}-dist*${RAIN_MIST.toFixed(3)}*${MISTK.toFixed(2)}*exp(-y/${RAIN_MIST_H.toFixed(1)}));
   float dl=distance(head,uLamp);
   float cosD=(uLamp.y-head.y)/max(dl,1e-3);
@@ -238,59 +247,166 @@ void main(){
   o=vec4(col*a,1.0);
 }`;
 
-// ---- near refracting drop shader (ball lens sprites, alpha-blended over the scene copy) ----
-const nearFS=`#version 300 es
+// ---- 3D mesh raindrop shaders (real teardrop geometry, water optics, physically based glints) ----
+// Each hero drop is a closed surface-of-revolution mesh. The fragment shader treats it as water:
+// double refraction (entry + ellipsoid exit) with per-channel IOR dispersion, Fresnel reflection,
+// GGX microfacet specular from the street lamps, weak absorption and an inner backlit glow.
+// Refraction samples the already rendered scene copy with a depth-aware exit ray, so the drop
+// carries an inverted, minified and slightly rainbow-fringed image of the real background.
+const dropVS=`#version 300 es
 precision highp float;
-in vec2 vUv; in float vEnergy,vFog,vLamp,vAux,vSoft,vHw,vNear; in vec3 vAuxC; in vec2 vLampDir;
-uniform sampler2D uScene; uniform vec2 uRes;
-out vec4 o;
+layout(location=0) in vec3 aPos;
+layout(location=1) in vec3 aNor;
+layout(location=2) in vec4 aBase;
+layout(location=3) in vec3 aParam;
+uniform mat4 uVP;
+uniform float uT,H_TOP,VFALL,uShutter;
+uniform vec3 uWind,uCam,uFwd;
+uniform vec2 uRes;
+out vec3 vWorldPos,vWorldN,vCenter,vBx,vAxis,vBz;
+out float vRad,vHalfLen,vFlat,vFog,vAlong;
+const float PI=3.14159265359;
 void main(){
-  // motion-blurred teardrop: a round leading edge below and a softer, fading tail above (no hard bubble outline)
-  float along=vUv.y;                               // +1 = top of the sprite (tail side)
-  float wide=1.0-0.42*smoothstep(-0.15,1.0,along);
-  vec2 sp=vec2(vUv.x/wide,along);
-  float r=length(sp);
-  float edge=(1.0-smoothstep(0.62,1.0,r))*(1.0-0.60*smoothstep(0.05,1.0,along));
-  if(edge<=0.001||vNear<=0.01) discard;
-  // a water drop acts like a small ball lens: it shows an inverted, slightly shrunk view of what is behind it
-  float k=0.95;
-  vec2 qs=vec2(vUv.x,vUv.y*2.50);
-  vec2 base=gl_FragCoord.xy-qs*vHw*k;
-  float rad=0.20+vSoft*0.85;                // defocus gather grows with softness
-  vec3 refr=texture(uScene,base/uRes).rgb;
-  for(int i=0;i<6;i++){
-    float fi=float(i);
-    float a=fi*1.047+0.4;
-    refr+=texture(uScene,(base+vec2(cos(a),sin(a))*rad)/uRes).rgb;
-  }
-  refr/=7.0;
-  // water transmits almost all of the background; only a faint Fresnel rim and glint remain
-  float lv=vLamp*2.6+0.72*vAux;            // backlit drops catch more of the lamp
-  vec3 hw=mix(vec3(1.0,0.78,0.50),vAuxC*1.085,clamp(vAux*2.0/(lv+1e-3),0.,1.));
-  float rim=pow(smoothstep(0.52,1.0,r),2.4);
-  vec2 ldir=normalize(vLampDir);
-  float facing=clamp(dot(vUv,ldir),-1.0,1.0);             // sphere-like bright side toward the lamp
-  float side=smoothstep(-0.15,0.9,dot(vUv,ldir));
-  float opp=smoothstep(-0.2,0.8,dot(vUv,-ldir));
-  vec3 col=refr*(0.88+0.10*(1.0-smoothstep(0.0,0.85,r))+0.10*facing)*(1.0-0.05*rim); // clear centre, rounded shading
-  // thin cool scatter near the edge: a faint volume without a milky fill
-  col+=vec3(.040,.055,.080)*smoothstep(0.32,0.95,r)*edge*vEnergy*(0.55+0.45*side);
-  // refracted light gathers on the far side of the lamp: an inner caustic gives the drop volume
-  float caustic=exp(-pow((r-0.52)/0.16,2.0))*opp*(1.0-smoothstep(0.82,1.0,r));
-  col+=mix(vec3(.16,.20,.28),hw,clamp(lv*1.6,0.,1.))*(0.05+0.75*lv)*caustic*vEnergy;
-  col+=rim*(vec3(.10,.13,.20)*1.15*(0.25+0.75*side)+hw*0.95*(0.35+1.8*lv)*pow(side,2.0))*vEnergy;
-  col+=vec3(.16,.19,.26)*rim*0.30*vEnergy;                              // faint sky sheen on the curved edge
-  vec2 hpB=ldir*0.42, hpT=ldir*0.58;
-  float hl=exp(-dot((vUv-hpB)/vec2(0.18,0.24),(vUv-hpB)/vec2(0.18,0.24))); // smaller warm glint on the lamp side
-  float hl2=exp(-dot((vUv-hpT)/vec2(0.070,0.095),(vUv-hpT)/vec2(0.070,0.095))); // tight specular point
-  col+=hw*0.90*(0.14+1.4*lv)*hl*vEnergy;
-  col+=vec3(1.0,.95,.86)*(0.05+0.50*lv)*hl2*vEnergy;
-  col+=vec3(0.42,0.55,0.88)*(0.05+0.12*lv)*vEnergy*edge*0.7;           // faint light scattered inside the drop
-  col*=vFog;
-  // clear water: the centre transmits the refracted scene, the rim reflects more light
-  float a=edge*vNear*mix(0.44+0.10*vSoft,0.84,smoothstep(0.30,0.95,r));
-  o=vec4(col*a,a);
+  float v=VFALL*aParam.x;
+  float s=fract(aBase.y/H_TOP - v*uT/H_TOP);
+  float y=s*H_TOP;
+  float age=(H_TOP-y)/v;
+  vec3 head=vec3(aBase.x+uWind.x*age, y, aBase.z+uWind.z*age);
+  vec3 jit=vec3((fract(aBase.w*7.31)-0.5)*1.5, 0.0, (fract(aBase.w*3.17)-0.5)*1.1);
+  vec3 vel=vec3(uWind.x,-v,uWind.z)+jit;
+  vec3 axis=normalize(-vel);                 // local +Y points up the trailing tail
+  vec3 ref=abs(axis.y)<0.95?vec3(0.,1.,0.):vec3(1.,0.,0.);
+  vec3 bx=normalize(cross(ref,axis));
+  vec3 bz=cross(bx,axis);
+  float focal=uRes.y*0.5/tan(44.0*PI/360.0);
+  float dist=distance(head,uCam);
+  float R=${DROP_RAD.toFixed(4)}*aParam.y*${DROP_BOOST.toFixed(2)};
+  R=min(R,${DROP_MAX_PX.toFixed(1)}*dist/focal);   // cap giant lens-proximate drops
+  float spd=length(vel);
+  float halfLen=(R*1.45+min(spd*uShutter*0.55,R*3.5))*(0.86+0.28*fract(aBase.w*9.37)); // teardrop + exposure motion blur
+  float obl=0.84+0.12*fract(aBase.w*5.77);         // slight aerodynamic flattening
+  float bulge=0.90+0.18*fract(aBase.w*4.13);       // vary the head fullness per drop
+  float taper=1.0-0.22*fract(aBase.w*6.71)*smoothstep(0.0,0.9,aPos.y); // vary the tail slimness
+  vec3 center=head+axis*halfLen;                   // rounded head leads at 'head', tail trails behind
+  vec3 lp=vec3(aPos.x*R*bulge*taper, aPos.y*halfLen, aPos.z*R*obl*bulge*taper);
+  vec3 wp=center+bx*lp.x+axis*lp.y+bz*lp.z;
+  gl_Position=uVP*vec4(wp,1.0);
+  vec3 ln=normalize(vec3(aNor.x/R,aNor.y/halfLen,aNor.z/(R*obl)));
+  vWorldN=normalize(bx*ln.x+axis*ln.y+bz*ln.z);
+  vWorldPos=wp; vCenter=center; vBx=bx; vAxis=axis; vBz=bz; vRad=R; vHalfLen=halfLen; vFlat=obl; vAlong=aPos.y;
+  vFog=exp(-dist/${RAIN_FOG.toFixed(1)}-dist*${RAIN_MIST.toFixed(3)}*${MISTK.toFixed(2)}*exp(-y/${RAIN_MIST_H.toFixed(1)}));
 }`;
+const dropFS=`#version 300 es
+precision highp float;
+in vec3 vWorldPos,vWorldN,vCenter,vBx,vAxis,vBz;
+in float vRad,vHalfLen,vFlat,vFog,vAlong;
+uniform sampler2D uScene,uDepth;
+uniform mat4 uVP;
+uniform vec2 uRes;
+uniform vec3 uEye,uFwd,uRight,uUp,uLamp;
+uniform float uTanH,uAspect;
+uniform vec4 uAuxP[8];
+uniform vec4 uAuxC[8];
+out vec4 o;
+const float PI=3.14159265359;
+float camZ(vec3 p){return dot(p-uEye,uFwd);}
+vec2 projUV(vec3 p){vec4 c=uVP*vec4(p,1.0);return c.xy/max(c.w,1e-4)*0.5+0.5;}
+vec3 envCol(vec3 d){
+  vec3 sky=mix(vec3(.008,.012,.024),vec3(.026,.034,.052),smoothstep(-0.15,0.65,d.y));
+  sky+=vec3(.050,.032,.016)*exp(-abs(d.y)*5.0);
+  return sky;
+}
+float fresnel(float NoV){return 0.02+0.98*pow(1.0-NoV,5.0);}
+float ggxSpec(vec3 N,vec3 V,vec3 L,float NoV){
+  float NoL=max(dot(N,L),0.0); if(NoL<=0.0) return 0.0;
+  vec3 H=normalize(V+L);
+  float NoH=max(dot(N,H),0.0), VoH=max(dot(V,H),0.0);
+  const float a1=0.075, a2=0.30;
+  float d1=a1*a1/(PI*pow(NoH*NoH*(a1*a1-1.0)+1.0,2.0));
+  float d2=a2*a2/(PI*pow(NoH*NoH*(a2*a2-1.0)+1.0,2.0));
+  float D=d1+0.045*d2;
+  float F=0.02+0.98*pow(1.0-VoH,5.0);
+  float k=0.08;
+  float Gv=NoV/(NoV*(1.0-k)+k), Gl=NoL/(NoL*(1.0-k)+k);
+  return D*F*Gv*Gl/(4.0*NoL*NoV+1e-4)*NoL;
+}
+vec3 refrAt(float ior,vec3 N,vec3 I,float zBg,vec2 puv){
+  vec3 T1=refract(I,N,1.0/ior);
+  vec3 p0=vWorldPos-vCenter;
+  vec3 q0=vec3(dot(p0,vBx)/vRad,dot(p0,vAxis)/vHalfLen,dot(p0,vBz)/(vRad*vFlat));
+  vec3 m=vec3(dot(T1,vBx)/vRad,dot(T1,vAxis)/vHalfLen,dot(T1,vBz)/(vRad*vFlat));
+  float a=dot(m,m), b=dot(q0,m), cq=dot(q0,q0)-1.0;
+  float tExit=(-b+sqrt(max(b*b-a*cq,0.0)))/max(a,1e-6);
+  tExit=max(tExit,0.0);
+  vec3 Q=vWorldPos+T1*tExit;
+  vec3 q2=q0+m*tExit;
+  vec3 N2=normalize(vBx*(q2.x/vRad)+vAxis*(q2.y/vHalfLen)+vBz*(q2.z/(vRad*vFlat)));
+  vec3 T2=refract(T1,-N2,ior);
+  if(dot(T2,T2)<1e-4) T2=reflect(T1,-N2);
+  float den=dot(T2,uFwd);
+  float s=den>0.03?(zBg-camZ(Q))/den:1.0;
+  s=clamp(s,0.08,3.0);              // short virtual distance keeps the lens image local and readable
+  vec2 uv=projUV(Q+T2*s);
+  vec3 c;
+  if(uv.x>0.0&&uv.x<1.0&&uv.y>0.0&&uv.y<1.0) c=texture(uScene,uv).rgb;
+  else c=texture(uScene,puv).rgb*0.86; // out of frame: keep the water clear instead of turning it black
+  return c*exp(-tExit*vec3(0.18,0.05,0.03));
+}
+void main(){
+  vec3 N=normalize(vWorldN);
+  vec3 V=normalize(uEye-vWorldPos);
+  float NoV=dot(N,V);
+  if(NoV<0.02){N=-N;NoV=-NoV;}
+  NoV=clamp(NoV,0.02,1.0);
+  vec3 I=-V;
+  vec2 puv=gl_FragCoord.xy/uRes;
+  float depthVal=texture(uDepth,puv).r;
+  vec3 rdPix=normalize(uFwd+uRight*((puv.x*2.0-1.0)*uAspect*uTanH)+uUp*((puv.y*2.0-1.0)*uTanH));
+  float zBg=camZ(uEye+rdPix*depthVal);
+  zBg=min(max(zBg,camZ(vWorldPos)+0.02),120.0);
+  float F=fresnel(NoV);
+  vec3 rr=refrAt(1.329,N,I,zBg,puv), rg=refrAt(1.333,N,I,zBg,puv), rb=refrAt(1.338,N,I,zBg,puv);
+  vec3 refr=vec3(rr.r,rg.g,rb.b);
+  vec3 Rdir=reflect(I,N);
+  float rden=dot(Rdir,uFwd);
+  vec3 refl;
+  if(rden>0.02){
+    float sR=clamp((zBg-camZ(vWorldPos))/rden,0.15,14.0);
+    vec2 uvR=projUV(vWorldPos+Rdir*sR);
+    refl=(uvR.x>0.0&&uvR.x<1.0&&uvR.y>0.0&&uvR.y<1.0)?texture(uScene,uvR).rgb:envCol(Rdir);
+  }else refl=envCol(Rdir);
+  vec3 col=refr*(1.0-F)+refl*F;
+  vec3 spec=vec3(0.0);
+  vec3 toL=uLamp-vWorldPos; float dl=length(toL); vec3 L=toL/max(dl,1e-4);
+  float lampW=(1.0/(1.0+(dl/2.0)*(dl/2.0)))*(0.22+0.78*smoothstep(0.30,0.75,L.y));
+  float lv=2.6*lampW;
+  spec+=vec3(1.0,0.70,0.42)*(0.55+80.0*lv)*ggxSpec(N,V,L,NoV);
+  for(int i=0;i<8;i++){
+    vec4 A=uAuxP[i]; if(A.w<=0.0) continue;
+    vec3 toA=A.xyz-vWorldPos; float dA=length(toA); vec3 La=toA/max(dA,1e-4);
+    float sh=uAuxC[i].w;
+    float aL=A.w*(1.0/(1.0+(dA/2.0)*(dA/2.0)))*smoothstep(-0.10-0.15*sh,0.45-0.10*sh,La.y);
+    float lvA=0.72*${AUX_RAIN.toFixed(2)}*aL;
+    spec+=uAuxC[i].rgb*(0.55+70.0*lvA)*ggxSpec(N,V,La,NoV);
+  }
+  // transmitted lamp light glowing on the far inner wall of the drop
+  float back=pow(clamp(dot(-N,L),0.0,1.0),3.0);
+  col+=vec3(1.0,0.72,0.45)*back*(0.02+0.30*lv)*0.18;
+  // faint volumetric scatter in the water body: keeps the curved volume readable against the dark sky
+  float rim=pow(1.0-NoV,2.6);
+  col+=mix(vec3(.035,.048,.072),vec3(1.0,.72,.45),clamp(lv*1.6,0.,1.))*(0.004+0.055*lv)*rim;
+  col+=spec;
+  // the exposure tail dissolves into the backdrop: a glassy head with a fading motion streak
+  float tail=smoothstep(0.05,0.95,vAlong);
+  col=mix(col,texture(uScene,puv).rgb,0.80*tail*tail);
+  col*=vFog;
+  o=vec4(col,1.0);
+}`;
+const dropCompFS=`#version 300 es
+precision highp float;
+in vec2 vUv;out vec4 o;
+uniform sampler2D uDrop,uScene;
+void main(){vec4 d=texture(uDrop,vUv);vec3 s=texture(uScene,vUv).rgb;o=vec4(d.rgb+s*(1.0-d.a),1.0);}`;
 
 // ---- splash shader (crown droplets, instanced, additive) ----
 const splVS=`#version 300 es
@@ -913,8 +1029,17 @@ gl.bindFramebuffer(gl.FRAMEBUFFER,mainRT.fbo);
 gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT1,gl.TEXTURE_2D,depthRT.tex,0);
 if(gl.checkFramebufferStatus(gl.FRAMEBUFFER)!==gl.FRAMEBUFFER_COMPLETE)throw new Error('main MRT incomplete');
 gl.bindFramebuffer(gl.FRAMEBUFFER,null);
+// transparent mesh-drop target: its own color copy plus a real depth buffer for overlapping drops
+const dropRT=makeRT(W,H);
+const dropDepthRB=gl.createRenderbuffer();
+gl.bindRenderbuffer(gl.RENDERBUFFER,dropDepthRB);
+gl.renderbufferStorage(gl.RENDERBUFFER,gl.DEPTH_COMPONENT24,W,H);
+gl.bindFramebuffer(gl.FRAMEBUFFER,dropRT.fbo);
+gl.framebufferRenderbuffer(gl.FRAMEBUFFER,gl.DEPTH_ATTACHMENT,gl.RENDERBUFFER,dropDepthRB);
+if(gl.checkFramebufferStatus(gl.FRAMEBUFFER)!==gl.FRAMEBUFFER_COMPLETE)throw new Error('drop FBO incomplete');
+gl.bindFramebuffer(gl.FRAMEBUFFER,null);
 
-const rainP=program(rainVS,rainFS), nearP=program(rainVS,nearFS), splP=program(splVS,splFS), bgP=program(fsVS,bgFS),
+const rainP=program(rainVS,rainFS), dropP=program(dropVS,dropFS), dropCompP=program(fsVS,dropCompFS), splP=program(splVS,splFS), bgP=program(fsVS,bgFS),
       brightP=program(fsVS,brightFS), blurP=program(fsVS,blurFS), compP=program(fsVS,compFS),
       copyP=program(fsVS,`#version 300 es
 precision highp float;in vec2 vUv;out vec4 o;uniform sampler2D uTex;void main(){o=vec4(texture(uTex,vUv).rgb,1.0);}`);
@@ -972,6 +1097,9 @@ const bq=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,bq);gl.bufferData(gl.AR
 const cornerBuf=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,cornerBuf);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([0,-1, 1,-1, 0,1, 1,1]),gl.STATIC_DRAW);
 const baseBuf=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,baseBuf);gl.bufferData(gl.ARRAY_BUFFER,base,gl.STATIC_DRAW);
 const paramBuf=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,paramBuf);gl.bufferData(gl.ARRAY_BUFFER,param,gl.STATIC_DRAW);
+const dropPosBuf=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,dropPosBuf);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(dropMeshPos),gl.STATIC_DRAW);
+const dropNorBuf=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,dropNorBuf);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(dropMeshNor),gl.STATIC_DRAW);
+const dropIdxBuf=gl.createBuffer();gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,dropIdxBuf);gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,new Uint16Array(dropMeshIdx),gl.STATIC_DRAW);
 const splCornerBuf=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,splCornerBuf);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,0, 1,0, -1,1, 1,1]),gl.STATIC_DRAW);
 const splSeedBuf=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,splSeedBuf);gl.bufferData(gl.ARRAY_BUFFER,splSeed,gl.STATIC_DRAW);
 const splExtraBuf=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,splExtraBuf);gl.bufferData(gl.ARRAY_BUFFER,splExtra,gl.STATIC_DRAW);
@@ -980,7 +1108,7 @@ const loc=(p,n)=>gl.getUniformLocation(p,n);
 function bindFullscreen(){gl.bindBuffer(gl.ARRAY_BUFFER,bq);const l=gl.getAttribLocation(bgP,'pos');gl.enableVertexAttribArray(l);gl.vertexAttribPointer(l,2,gl.FLOAT,false,0,0);}
 function drawFullscreen(){gl.drawArrays(gl.TRIANGLE_STRIP,0,4);}
 function drawRain(t,vpm,rw,rh,mode){
-  const p=mode===2?nearP:rainP;
+  const p=rainP;
   gl.useProgram(p);
   gl.bindBuffer(gl.ARRAY_BUFFER,cornerBuf);gl.enableVertexAttribArray(0);gl.vertexAttribPointer(0,2,gl.FLOAT,false,0,0);gl.vertexAttribDivisor(0,0);
   gl.bindBuffer(gl.ARRAY_BUFFER,baseBuf);gl.enableVertexAttribArray(1);gl.vertexAttribPointer(1,4,gl.FLOAT,false,0,0);gl.vertexAttribDivisor(1,1);
@@ -993,11 +1121,57 @@ function drawRain(t,vpm,rw,rh,mode){
   gl.uniform3fv(loc(p,'uWind'),WIND);
   gl.uniform3fv(loc(p,'uLamp'),lamp);
   gl.uniform2f(loc(p,'uRes'),rw,rh);
+  gl.uniform1i(loc(p,'uNearCount'),NEAR);
   gl.uniform1i(loc(p,'uMode'),mode);
   gl.uniform4fv(loc(p,'uAuxP[0]'),auxPos);
   gl.uniform4fv(loc(p,'uAuxC[0]'),auxCol);
-  if(mode===2){gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,sceneRT.tex);gl.uniform1i(loc(p,'uScene'),0);}
   gl.drawArraysInstanced(gl.TRIANGLE_STRIP,0,4,COUNT);
+}
+function drawDropMesh(t,vpm){
+  gl.bindFramebuffer(gl.FRAMEBUFFER,dropRT.fbo);
+  gl.drawBuffers([gl.COLOR_ATTACHMENT0]);
+  gl.viewport(0,0,W,H);
+  gl.clearColor(0,0,0,0); gl.clearDepth(1); gl.depthMask(true);
+  gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+  gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LEQUAL); gl.depthMask(true);
+  gl.enable(gl.CULL_FACE); gl.cullFace(gl.BACK); gl.frontFace(gl.CCW);
+  gl.enable(gl.BLEND); gl.blendFunc(gl.ONE,gl.ONE_MINUS_SRC_ALPHA);
+  const p=dropP; gl.useProgram(p);
+  gl.bindBuffer(gl.ARRAY_BUFFER,dropPosBuf);gl.enableVertexAttribArray(0);gl.vertexAttribPointer(0,3,gl.FLOAT,false,0,0);gl.vertexAttribDivisor(0,0);
+  gl.bindBuffer(gl.ARRAY_BUFFER,dropNorBuf);gl.enableVertexAttribArray(1);gl.vertexAttribPointer(1,3,gl.FLOAT,false,0,0);gl.vertexAttribDivisor(1,0);
+  gl.bindBuffer(gl.ARRAY_BUFFER,baseBuf);gl.enableVertexAttribArray(2);gl.vertexAttribPointer(2,4,gl.FLOAT,false,0,0);gl.vertexAttribDivisor(2,1);
+  gl.bindBuffer(gl.ARRAY_BUFFER,paramBuf);gl.enableVertexAttribArray(3);gl.vertexAttribPointer(3,3,gl.FLOAT,false,0,0);gl.vertexAttribDivisor(3,1);
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,dropIdxBuf);
+  gl.uniformMatrix4fv(loc(p,'uVP'),false,vpm);
+  gl.uniform1f(loc(p,'uT'),t);
+  gl.uniform1f(loc(p,'H_TOP'),H_TOP);
+  gl.uniform1f(loc(p,'VFALL'),VFALL);
+  gl.uniform1f(loc(p,'uShutter'),SHUTTER);
+  gl.uniform3fv(loc(p,'uWind'),WIND);
+  gl.uniform3fv(loc(p,'uCam'),eye);
+  gl.uniform3fv(loc(p,'uFwd'),fwd);
+  gl.uniform2f(loc(p,'uRes'),W,H);
+  gl.uniform3fv(loc(p,'uEye'),eye);
+  gl.uniform3fv(loc(p,'uRight'),right);
+  gl.uniform3fv(loc(p,'uUp'),up);
+  gl.uniform3fv(loc(p,'uLamp'),lamp);
+  gl.uniform1f(loc(p,'uTanH'),tanH);
+  gl.uniform1f(loc(p,'uAspect'),W/H);
+  gl.uniform4fv(loc(p,'uAuxP[0]'),auxPos);
+  gl.uniform4fv(loc(p,'uAuxC[0]'),auxCol);
+  gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,sceneRT.tex);gl.uniform1i(loc(p,'uScene'),0);
+  gl.activeTexture(gl.TEXTURE1);gl.bindTexture(gl.TEXTURE_2D,depthRT.tex);gl.uniform1i(loc(p,'uDepth'),1);
+  gl.drawElementsInstanced(gl.TRIANGLES,dropMeshIdx.length,gl.UNSIGNED_SHORT,0,NEAR);
+  gl.disable(gl.DEPTH_TEST); gl.disable(gl.CULL_FACE); gl.disable(gl.BLEND);
+}
+function compositeDrops(){
+  bindTarget(mainRT);
+  gl.drawBuffers([gl.COLOR_ATTACHMENT0,gl.NONE]);
+  gl.disable(gl.BLEND);
+  gl.useProgram(dropCompP);
+  gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,dropRT.tex);gl.uniform1i(loc(dropCompP,'uDrop'),0);
+  gl.activeTexture(gl.TEXTURE1);gl.bindTexture(gl.TEXTURE_2D,sceneRT.tex);gl.uniform1i(loc(dropCompP,'uScene'),1);
+  drawFullscreen();
 }
 function drawSplashes(t,vpm,weight){
   gl.useProgram(splP);
@@ -1073,15 +1247,13 @@ function renderAt(t){
   // splash motion blur: 3 sub-samples across the shutter time (analytic shutter blur)
   for(let k=-1;k<=1;k++) drawSplashes(t+k*SHUTTER/3,vp,1/3);
   drawRain(t,vp,W,H,1);
-  // ---- pass 2b: near drops as refracting ball sprites ----
-  // copy the finished scene so the sprites can bend it without a read/write feedback loop
+  // ---- pass 2b: near drops as real 3D water meshes ----
+  // copy the finished scene so the mesh drops can refract it without a read/write feedback loop
   bindTarget(sceneRT);gl.useProgram(copyP);
   gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,mainRT.tex);gl.uniform1i(loc(copyP,'uTex'),0);
   drawFullscreen();
-  bindTarget(mainRT);
-  gl.drawBuffers([gl.COLOR_ATTACHMENT0,gl.NONE]);
-  gl.enable(gl.BLEND);gl.blendFunc(gl.ONE,gl.ONE_MINUS_SRC_ALPHA);
-  drawRain(t,vp,W,H,2);
+  drawDropMesh(t,vp);
+  compositeDrops();
 
   // ---- pass 3: bloom ----
   bindTarget(bloomA);gl.useProgram(brightP);
@@ -1116,8 +1288,9 @@ function renderAt(t){
 window.renderAt=renderAt;
 const dbgP=program(fsVS,`#version 300 es
 precision highp float;in vec2 vUv;out vec4 o;uniform sampler2D uTex;void main(){vec3 c=texture(uTex,vUv).rgb;o=vec4(pow(c/(1.0+max(c,0.0)),vec3(1./2.2)),1.);}`);
-window.debugRT=(name)=>{const rt=name==='refl'?reflRT:name==='main'?mainRT:name==='bloom'?bloomA:null;bindTarget(null);gl.useProgram(dbgP);gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,rt.tex);gl.uniform1i(loc(dbgP,'uTex'),0);drawFullscreen();gl.finish();};
-window.rain3dInfo={version:40,mode:STORM?'storm':'rain',bg:bgReady?BGNAME:null,drops:COUNT,splashes:NSPL,height:H_TOP,fallSpeed:VFALL,wind:WIND,shutter:SHUTTER,lamp,
-  passes:['reflection(640x360)','main HDR(1280x720)+depth MRT','near drop refraction(1280x720)','bloom(320x180)+wide bloom(160x90)','composite(DoF+bloom+grade)']};
+window.debugRT=(name)=>{const rt=name==='refl'?reflRT:name==='main'?mainRT:name==='bloom'?bloomA:name==='drop'?dropRT:null;bindTarget(null);gl.useProgram(dbgP);gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,rt.tex);gl.uniform1i(loc(dbgP,'uTex'),0);drawFullscreen();gl.finish();};
+window.rain3dInfo={version:41,mode:STORM?'storm':'rain',bg:bgReady?BGNAME:null,drops:COUNT,splashes:NSPL,height:H_TOP,fallSpeed:VFALL,wind:WIND,shutter:SHUTTER,lamp,
+  nearDrops:NEAR,dropMeshTriangles:dropMeshIdx.length/3,
+  passes:['reflection(640x360)','main HDR(1280x720)+depth MRT','near 3D water mesh drops: refraction+reflection+GGX(1280x720)','bloom(320x180)+wide bloom(160x90)','composite(DoF+bloom+grade)']};
 renderAt(0);
 </script>
