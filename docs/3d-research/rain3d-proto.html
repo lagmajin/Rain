@@ -1,6 +1,6 @@
 <!doctype html>
 <meta charset="utf-8">
-<title>3D rain prototype v41 (research, mesh drops, photoreal water)</title>
+<title>3D rain prototype v42 (research, mesh drops, MSAA silhouette)</title>
 <style>html,body{margin:0;background:#000}canvas{display:block}</style>
 <canvas id="gl" width="1280" height="720"></canvas>
 <script>
@@ -1029,15 +1029,22 @@ gl.bindFramebuffer(gl.FRAMEBUFFER,mainRT.fbo);
 gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT1,gl.TEXTURE_2D,depthRT.tex,0);
 if(gl.checkFramebufferStatus(gl.FRAMEBUFFER)!==gl.FRAMEBUFFER_COMPLETE)throw new Error('main MRT incomplete');
 gl.bindFramebuffer(gl.FRAMEBUFFER,null);
-// transparent mesh-drop target: its own color copy plus a real depth buffer for overlapping drops
+// transparent mesh-drop target: single-sample resolve texture + 4x MSAA renderbuffer (color + depth)
+// so the teardrop silhouette is averaged by sample coverage instead of looking jagged
 const dropRT=makeRT(W,H);
-const dropDepthRB=gl.createRenderbuffer();
-gl.bindRenderbuffer(gl.RENDERBUFFER,dropDepthRB);
-gl.renderbufferStorage(gl.RENDERBUFFER,gl.DEPTH_COMPONENT24,W,H);
-gl.bindFramebuffer(gl.FRAMEBUFFER,dropRT.fbo);
-gl.framebufferRenderbuffer(gl.FRAMEBUFFER,gl.DEPTH_ATTACHMENT,gl.RENDERBUFFER,dropDepthRB);
-if(gl.checkFramebufferStatus(gl.FRAMEBUFFER)!==gl.FRAMEBUFFER_COMPLETE)throw new Error('drop FBO incomplete');
-gl.bindFramebuffer(gl.FRAMEBUFFER,null);
+let DROP_MSAA=Math.min(4,Math.floor(gl.getParameter(gl.MAX_SAMPLES)||0));
+let dropMSRT=null;
+if(DROP_MSAA>1){
+  const msFbo=gl.createFramebuffer(), msColor=gl.createRenderbuffer(), msDepth=gl.createRenderbuffer();
+  gl.bindRenderbuffer(gl.RENDERBUFFER,msColor);gl.renderbufferStorageMultisample(gl.RENDERBUFFER,DROP_MSAA,gl.RGBA16F,W,H);
+  gl.bindRenderbuffer(gl.RENDERBUFFER,msDepth);gl.renderbufferStorageMultisample(gl.RENDERBUFFER,DROP_MSAA,gl.DEPTH_COMPONENT24,W,H);
+  gl.bindFramebuffer(gl.FRAMEBUFFER,msFbo);
+  gl.framebufferRenderbuffer(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.RENDERBUFFER,msColor);
+  gl.framebufferRenderbuffer(gl.FRAMEBUFFER,gl.DEPTH_ATTACHMENT,gl.RENDERBUFFER,msDepth);
+  if(gl.checkFramebufferStatus(gl.FRAMEBUFFER)===gl.FRAMEBUFFER_COMPLETE) dropMSRT={fbo:msFbo,w:W,h:H};
+  else { DROP_MSAA=1; gl.deleteFramebuffer(msFbo); gl.deleteRenderbuffer(msColor); gl.deleteRenderbuffer(msDepth); }
+  gl.bindFramebuffer(gl.FRAMEBUFFER,null);
+} else DROP_MSAA=1;
 
 const rainP=program(rainVS,rainFS), dropP=program(dropVS,dropFS), dropCompP=program(fsVS,dropCompFS), splP=program(splVS,splFS), bgP=program(fsVS,bgFS),
       brightP=program(fsVS,brightFS), blurP=program(fsVS,blurFS), compP=program(fsVS,compFS),
@@ -1128,7 +1135,7 @@ function drawRain(t,vpm,rw,rh,mode){
   gl.drawArraysInstanced(gl.TRIANGLE_STRIP,0,4,COUNT);
 }
 function drawDropMesh(t,vpm){
-  gl.bindFramebuffer(gl.FRAMEBUFFER,dropRT.fbo);
+  gl.bindFramebuffer(gl.FRAMEBUFFER,(dropMSRT||dropRT).fbo);
   gl.drawBuffers([gl.COLOR_ATTACHMENT0]);
   gl.viewport(0,0,W,H);
   gl.clearColor(0,0,0,0); gl.clearDepth(1); gl.depthMask(true);
@@ -1163,6 +1170,13 @@ function drawDropMesh(t,vpm){
   gl.activeTexture(gl.TEXTURE1);gl.bindTexture(gl.TEXTURE_2D,depthRT.tex);gl.uniform1i(loc(p,'uDepth'),1);
   gl.drawElementsInstanced(gl.TRIANGLES,dropMeshIdx.length,gl.UNSIGNED_SHORT,0,NEAR);
   gl.disable(gl.DEPTH_TEST); gl.disable(gl.CULL_FACE); gl.disable(gl.BLEND);
+  if(dropMSRT){
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER,dropMSRT.fbo);
+    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER,dropRT.fbo);
+    gl.blitFramebuffer(0,0,W,H,0,0,W,H,gl.COLOR_BUFFER_BIT,gl.NEAREST);
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER,null);
+    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER,null);
+  }
 }
 function compositeDrops(){
   bindTarget(mainRT);
@@ -1289,8 +1303,8 @@ window.renderAt=renderAt;
 const dbgP=program(fsVS,`#version 300 es
 precision highp float;in vec2 vUv;out vec4 o;uniform sampler2D uTex;void main(){vec3 c=texture(uTex,vUv).rgb;o=vec4(pow(c/(1.0+max(c,0.0)),vec3(1./2.2)),1.);}`);
 window.debugRT=(name)=>{const rt=name==='refl'?reflRT:name==='main'?mainRT:name==='bloom'?bloomA:name==='drop'?dropRT:null;bindTarget(null);gl.useProgram(dbgP);gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,rt.tex);gl.uniform1i(loc(dbgP,'uTex'),0);drawFullscreen();gl.finish();};
-window.rain3dInfo={version:41,mode:STORM?'storm':'rain',bg:bgReady?BGNAME:null,drops:COUNT,splashes:NSPL,height:H_TOP,fallSpeed:VFALL,wind:WIND,shutter:SHUTTER,lamp,
-  nearDrops:NEAR,dropMeshTriangles:dropMeshIdx.length/3,
+window.rain3dInfo={version:42,mode:STORM?'storm':'rain',bg:bgReady?BGNAME:null,drops:COUNT,splashes:NSPL,height:H_TOP,fallSpeed:VFALL,wind:WIND,shutter:SHUTTER,lamp,
+  nearDrops:NEAR,dropMeshTriangles:dropMeshIdx.length/3,dropMSAA:DROP_MSAA,
   passes:['reflection(640x360)','main HDR(1280x720)+depth MRT','near 3D water mesh drops: refraction+reflection+GGX(1280x720)','bloom(320x180)+wide bloom(160x90)','composite(DoF+bloom+grade)']};
 renderAt(0);
 </script>
