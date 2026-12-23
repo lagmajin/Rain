@@ -1,6 +1,6 @@
 <!doctype html>
 <meta charset="utf-8">
-<title>3D rain prototype v39 (research, pro video look)</title>
+<title>3D rain prototype v40 (research, pro video look)</title>
 <style>html,body{margin:0;background:#000}canvas{display:block}</style>
 <canvas id="gl" width="1280" height="720"></canvas>
 <script>
@@ -29,7 +29,10 @@ const RAIN_AMB=STORM?0.085:0.055, RAIN_FOG=STORM?22.0:18.0;
 const RAIN_MIST=0.045, RAIN_MIST_H=3.0;                    // low mist hides far rain: extinction per metre at ground, height falloff (m)
 const RAIN_SOFT=4.6, RAIN_SOFT_W=2.6;                      // near drops drift out of focus: analytic defocus reaches 0 at RAIN_SOFT m
 const VEIL_D=11.0, RAIN_VEIL=STORM?0.26:0.16;              // distant rain curtain: distance (m), scatter gain
-const UP_MIST=STORM?0.48:0.40;                             // gain of the second, higher drifting fog layer
+const UP_MIST=STORM?0.78:0.66;                             // gain of the second, higher drifting fog layer
+const LOW_MIST=STORM?1.40:1.05;                           // low road-spray haze gain
+const AIR_FWD=1.20;                                        // forward scattering gain toward bright lamps
+const AIR_GUST=0.74;                                       // slow gusty variation of the mist density
 // optional real HDRI background: ?bg=vignaioli_night loads bg/<name>.hdr (CC0, Poly Haven)
 const BGNAME=new URLSearchParams(location.search).get('bg');
 const BG_ROT=0.3004, BG_GAIN=0.06;
@@ -93,7 +96,7 @@ const eyeM=[eye[0],-eye[1],eye[2]], fwdM=[fwd[0],-fwd[1],fwd[2]], rightM=[right[
 
 // ---- rain drops ----
 const COUNT=STORM?30000:14000, H_TOP=12.0, VFALL=STORM?11.0:9.2, WIND=STORM?[-2.6,0,0.70]:[-1.15,0,0.30], SHUTTER=STORM?1/60:1/75;
-const NEAR=STORM?520:320, NEAR_D=2.8;
+const NEAR=STORM?480:300, NEAR_D=2.8;
 function mulberry(seed){let a=seed>>>0;return()=>{a=(a+0x6D2B79F5)>>>0;let t=Math.imul(a^(a>>>15),1|a);t=(t+Math.imul(t^(t>>>7),61|t))^t;return((t^(t>>>14))>>>0)/4294967296}}
 const base=new Float32Array(COUNT*4), param=new Float32Array(COUNT*3);
 {const r=mulberry(31337);
@@ -108,8 +111,8 @@ const base=new Float32Array(COUNT*4), param=new Float32Array(COUNT*3);
  }
  // big near drops that pass close to the lens (inside NEAR_D so they render as refracting sprites)
  for(let i=0;i<NEAR;i++){
-   base[i*4]= -0.8+r()*2.8; base[i*4+2]= 0.35+r()*2.45; base[i*4+3]= r();
-   param[i*3]= 0.80+r()*0.40; param[i*3+1]= 1.35+r()*0.95; param[i*3+2]= 0.5+r()*0.5;
+   base[i*4]= -1.2+r()*3.6; base[i*4+2]= 0.35+r()*2.45; base[i*4+3]= r();
+   param[i*3]= 0.80+r()*0.40; param[i*3+1]= 1.35+r()*1.45; param[i*3+2]= 0.5+r()*0.5;
  }}
 
 // ---- splash cells (rain hitting the road): the same grid as the ripple field in bgFS ----
@@ -134,7 +137,7 @@ uniform vec2 uRes;
 uniform vec4 uAuxP[8]; // extra HDRI street lamps: position xyz + weight
 uniform vec4 uAuxC[8]; // extra HDRI street lamps: light colour rgb + downward shade bias
 uniform int uMode;   // 0 = reflection additive, 1 = main far drops, 2 = near refracting sprites
-out vec2 vUv; out float vEnergy,vFog,vLamp,vAux,vY,vSoft,vHw,vNear; out vec3 vAuxC;
+out vec2 vUv; out float vEnergy,vFog,vLamp,vAux,vY,vSoft,vHw,vNear; out vec3 vAuxC; out vec2 vLampDir;
 const float PI=3.14159265359;
 void main(){
   float v=VFALL*aParam.x;
@@ -168,12 +171,23 @@ void main(){
   float nearMix=smoothstep(${NEAR_D.toFixed(2)},2.0,dist);
   if(uMode==1 && nearMix>=0.999){gl_Position=vec4(2.,2.,2.,1.);return;}
   if(uMode==2 && nearMix<=0.01){gl_Position=vec4(2.,2.,2.,1.);return;}
-  float hwN=uMode==2?min(hw*1.15,26.0):hw*1.15; // near sprites are capped: no giant bubbles
+  // near refracting drops keep closer to their true size (less defocus spread), so they stay glassy and bright
+  float hwN;
+  if(uMode==2){
+    float wN=1.0+1.0*soft;
+    hwN=min(max(0.85,geod*0.5*wN)*1.15,11.0);
+    energy=1.0;
+  }else hwN=hw*1.15;
   vec2 q=vec2(aCorner.x*2.0-1.0,aCorner.y);
   if(uMode==2){
-    vec2 p=ph+q*hwN;
+    // a near drop is a long teardrop aligned with its own fall direction (wind slant included)
+    vec2 p=ph+perp*(q.x*hwN)+dir*(-q.y*hwN*2.50);
     gl_Position=vec4((p/uRes)*2.0-1.0,0.,1.);
     vUv=q;
+    vec4 lc=uVP*vec4(uLamp,1.0);
+    vec2 lp=(lc.xy/max(lc.w,1e-4)*0.5+0.5)*uRes;
+    vec2 wl=normalize(lp-ph+vec2(1e-4));
+    vLampDir=normalize(vec2(dot(wl,perp),-dot(wl,dir)+1e-4)); // lamp direction in sprite-local axes
   }else{
     vec2 baseP=mix(pt,ph,aCorner.x);
     vec2 p=baseP+perp*aCorner.y*hw;
@@ -181,7 +195,8 @@ void main(){
     vUv=aCorner;
     if(uMode==1) energy*=1.0-nearMix;
   }
-  vEnergy=energy; vSoft=soft; vHw=hwN; vNear=nearMix;
+  vEnergy=energy; vSoft=soft; vHw=hwN;
+  vNear=nearMix*(uMode==2?0.45+0.55*smoothstep(2.5,9.0,geod):1.0); // tiny near drops stay subtle, larger ones carry the glints
   vFog=exp(-dist/${RAIN_FOG.toFixed(1)}-dist*${RAIN_MIST.toFixed(3)}*${MISTK.toFixed(2)}*exp(-y/${RAIN_MIST_H.toFixed(1)}));
   float dl=distance(head,uLamp);
   float cosD=(uLamp.y-head.y)/max(dl,1e-3);
@@ -206,37 +221,42 @@ in vec2 vUv; in float vEnergy,vFog,vLamp,vAux,vY,vSoft; in vec3 vAuxC;
 out vec4 o;
 void main(){
   float y=clamp(abs(vUv.y),0.,1.);
-  float across=1.0-smoothstep(0.45,1.0,y);
-  float along=smoothstep(0.,0.16,vUv.x)*smoothstep(1.,0.86,vUv.x)*mix(0.62,1.16,vUv.x);
+  float sx=clamp(vUv.x,0.0,1.0);
+  float bodyW=mix(0.58,1.0,smoothstep(0.0,0.72,sx));       // thinner tail, fuller head
+  float across=1.0-smoothstep(0.40*bodyW,1.0*bodyW,y);
+  float along=smoothstep(0.,0.14,sx)*(1.0-smoothstep(0.87,1.0,sx))*mix(0.48,1.10,sx);
+  float headGlow=0.82+0.38*exp(-pow((sx-0.90)/0.09,2.0));
+  float core=0.68+0.55*exp(-pow(y/0.52,2.0));             // rounded cross-section, brighter centre line
   // rain is lit by the street lamps, not self-luminous: outside their light it almost disappears
   float la=vLamp+vAux;
-  float a=across*along*(${RAIN_AMB.toFixed(3)}+0.50*la)*vEnergy*vFog/(1.0+0.6*vSoft);
+  float a=across*along*headGlow*(${RAIN_AMB.toFixed(3)}+0.50*la)*vEnergy*vFog/(1.0+0.6*vSoft);
   a*=smoothstep(0.02,0.30,vY);
   float lv=vLamp+0.75*vAux;
   vec3 hw=mix(vec3(1.0,0.80,0.52),vAuxC*1.105,clamp(vAux*2.0/(lv+1e-3),0.,1.)); // hue shifts to the measured lamp colour where another lamp dominates
   vec3 col=mix(vec3(0.42,0.55,0.88),hw,clamp(lv*1.8,0.,1.));
-  col*=0.40+4.0*lv;
+  col*=core*(0.40+4.0*lv);
   o=vec4(col*a,1.0);
 }`;
 
 // ---- near refracting drop shader (ball lens sprites, alpha-blended over the scene copy) ----
 const nearFS=`#version 300 es
 precision highp float;
-in vec2 vUv; in float vEnergy,vFog,vLamp,vAux,vSoft,vHw,vNear; in vec3 vAuxC;
+in vec2 vUv; in float vEnergy,vFog,vLamp,vAux,vSoft,vHw,vNear; in vec3 vAuxC; in vec2 vLampDir;
 uniform sampler2D uScene; uniform vec2 uRes;
 out vec4 o;
 void main(){
   // motion-blurred teardrop: a round leading edge below and a softer, fading tail above (no hard bubble outline)
   float along=vUv.y;                               // +1 = top of the sprite (tail side)
-  float wide=1.0-0.28*smoothstep(-0.1,1.0,along);
-  vec2 sp=vec2(vUv.x/wide,along/1.32);
+  float wide=1.0-0.42*smoothstep(-0.15,1.0,along);
+  vec2 sp=vec2(vUv.x/wide,along);
   float r=length(sp);
-  float edge=(1.0-smoothstep(0.55,1.0,r))*(1.0-0.45*smoothstep(0.05,1.0,along));
+  float edge=(1.0-smoothstep(0.62,1.0,r))*(1.0-0.60*smoothstep(0.05,1.0,along));
   if(edge<=0.001||vNear<=0.01) discard;
   // a water drop acts like a small ball lens: it shows an inverted, slightly shrunk view of what is behind it
-  float k=0.70;
-  vec2 base=gl_FragCoord.xy-vUv*vHw*k;
-  float rad=0.6+vSoft*1.4;                  // defocus gather grows with softness
+  float k=0.95;
+  vec2 qs=vec2(vUv.x,vUv.y*2.50);
+  vec2 base=gl_FragCoord.xy-qs*vHw*k;
+  float rad=0.20+vSoft*0.85;                // defocus gather grows with softness
   vec3 refr=texture(uScene,base/uRes).rgb;
   for(int i=0;i<6;i++){
     float fi=float(i);
@@ -245,18 +265,30 @@ void main(){
   }
   refr/=7.0;
   // water transmits almost all of the background; only a faint Fresnel rim and glint remain
-  float lv=vLamp+0.60*vAux;
+  float lv=vLamp*2.6+0.72*vAux;            // backlit drops catch more of the lamp
   vec3 hw=mix(vec3(1.0,0.78,0.50),vAuxC*1.085,clamp(vAux*2.0/(lv+1e-3),0.,1.));
-  float rim=pow(smoothstep(0.45,1.0,r),2.0);
-  float side=smoothstep(-0.3,0.9,dot(vUv,vec2(0.55,0.83))); // toward the lamp (up-right)
-  vec3 col=refr*(1.0-0.06*rim);
-  col+=rim*(vec3(.10,.13,.20)*0.85*(0.25+0.75*side)+hw*0.85*(0.35+1.8*lv)*pow(side,2.0))*vEnergy;
+  float rim=pow(smoothstep(0.52,1.0,r),2.4);
+  vec2 ldir=normalize(vLampDir);
+  float facing=clamp(dot(vUv,ldir),-1.0,1.0);             // sphere-like bright side toward the lamp
+  float side=smoothstep(-0.15,0.9,dot(vUv,ldir));
+  float opp=smoothstep(-0.2,0.8,dot(vUv,-ldir));
+  vec3 col=refr*(0.88+0.10*(1.0-smoothstep(0.0,0.85,r))+0.10*facing)*(1.0-0.05*rim); // clear centre, rounded shading
+  // thin cool scatter near the edge: a faint volume without a milky fill
+  col+=vec3(.040,.055,.080)*smoothstep(0.32,0.95,r)*edge*vEnergy*(0.55+0.45*side);
+  // refracted light gathers on the far side of the lamp: an inner caustic gives the drop volume
+  float caustic=exp(-pow((r-0.52)/0.16,2.0))*opp*(1.0-smoothstep(0.82,1.0,r));
+  col+=mix(vec3(.16,.20,.28),hw,clamp(lv*1.6,0.,1.))*(0.05+0.75*lv)*caustic*vEnergy;
+  col+=rim*(vec3(.10,.13,.20)*1.15*(0.25+0.75*side)+hw*0.95*(0.35+1.8*lv)*pow(side,2.0))*vEnergy;
   col+=vec3(.16,.19,.26)*rim*0.30*vEnergy;                              // faint sky sheen on the curved edge
-  float hl=exp(-pow((vUv.x-0.30)/0.26,2.0)-pow((vUv.y-0.32)/0.26,2.0)); // warm glint on the lamp side
-  col+=hw*0.85*(0.14+1.5*lv)*hl*vEnergy;
-  col+=vec3(0.42,0.55,0.88)*(0.06+0.14*lv)*vEnergy*edge*0.7;           // faint light scattered inside the drop
+  vec2 hpB=ldir*0.42, hpT=ldir*0.58;
+  float hl=exp(-dot((vUv-hpB)/vec2(0.18,0.24),(vUv-hpB)/vec2(0.18,0.24))); // smaller warm glint on the lamp side
+  float hl2=exp(-dot((vUv-hpT)/vec2(0.070,0.095),(vUv-hpT)/vec2(0.070,0.095))); // tight specular point
+  col+=hw*0.90*(0.14+1.4*lv)*hl*vEnergy;
+  col+=vec3(1.0,.95,.86)*(0.05+0.50*lv)*hl2*vEnergy;
+  col+=vec3(0.42,0.55,0.88)*(0.05+0.12*lv)*vEnergy*edge*0.7;           // faint light scattered inside the drop
   col*=vFog;
-  float a=edge*vNear*(0.62+0.18*vSoft);
+  // clear water: the centre transmits the refracted scene, the rim reflects more light
+  float a=edge*vNear*mix(0.44+0.10*vSoft,0.84,smoothstep(0.30,0.95,r));
   o=vec4(col*a,a);
 }`;
 
@@ -624,7 +656,7 @@ void main(){
   if(uReflect>0.5 || d.y<0.32){
     float tMax=min(d.y<0.? groundT : 26.0, 16.0);
     float tStart=uReflect>0.5 ? clamp(-eye.y/max(d.y,1e-3),0.25,15.9) : 0.25;
-    const int STEPS=14;
+    const int STEPS=16;
     float dt=(tMax-tStart)/float(STEPS);
     float jit=h(gl_FragCoord.xy+vec2(uT*13.0,7.0));
     vec3 acc=vec3(0.);
@@ -635,15 +667,24 @@ void main(){
       if(p.y<0.02||p.y>7.0) continue;
       float hf=exp(-p.y/1.9);
       float dn=fbm3(vec2(p.x*0.45+uT*0.22,p.z*0.45-uT*0.14)+p.y*0.31);
+      float gust=1.0+${AIR_GUST.toFixed(2)}*(2.0*fbm3(vec2(p.x*0.09+uT*0.11,p.z*0.11-uT*0.05)+p.y*0.07)-1.0);
       vec3 toL=lamp-p;float dL=length(toL);
       float att=1.0/(1.0+dL*dL*0.85);
       float downCos=toL.y/max(dL,1e-3);      // 1 = straight down from the lamp
       float shaft=smoothstep(0.42,0.82,downCos); // lampshade: light goes down only
       float rf=exp(-tt/9.0);
-      float sc=hf*(0.40+0.80*dn)*att*shaft*(1.0+1.5*shaft)*dt*rf*${MISTK.toFixed(2)};
-      float dens=hf*(0.4+0.6*dn)*dt*rf;
+      float phase=1.0+${AIR_FWD.toFixed(2)}*pow(max(dot(d,toL/max(dL,1e-3)),0.0),3.0); // forward scattering when looking toward the lamp
+      float sc=hf*(0.40+0.80*dn)*att*shaft*(1.0+1.5*shaft)*dt*rf*${MISTK.toFixed(2)}*phase*gust;
+      float dens=hf*(0.4+0.6*dn)*dt*rf*gust;
       acc+=vec3(1.0,.70,.42)*sc;
-      acc+=vec3(.020,.028,.045)*dens*0.20*${MISTK.toFixed(2)}; // ambient mist
+      acc+=vec3(.020,.028,.045)*dens*0.36*${MISTK.toFixed(2)}; // ambient mist
+      // low road-spray haze: thin wet air that hangs just above the road and drifts with the gust
+      float dnL=fbm3(vec2(p.x*1.10+uT*0.50,p.z*1.10-uT*0.26)+p.y*1.6);
+      float lowH=exp(-p.y/0.40)*(0.35+0.65*dnL);
+      float lowA=lowH*att*shaft*(1.0+0.9*shaft)*dt*rf*${MISTK.toFixed(2)}*${LOW_MIST.toFixed(2)}*phase*gust;
+      acc+=vec3(1.0,.70,.42)*lowA;
+      acc+=vec3(.020,.028,.045)*lowH*dt*rf*0.52*${MISTK.toFixed(2)}*gust;
+      tau+=lowH*dt*rf*0.016*${MISTK.toFixed(2)};
       // extra HDRI street lamps: down-only shafts of lit mist under each lamp
       for(int j=0;j<8;j++){
         vec4 A=uAuxP[j];
@@ -652,15 +693,16 @@ void main(){
         float attA=1.0/(1.0+dA*dA*0.85);
         float downA=toA.y/max(dA,1e-3);
         float shaftA=smoothstep(0.42-0.25*uAuxC[j].w,0.82-0.12*uAuxC[j].w,downA); // measured cap bias widens the glow where the real lamp leaks down
-        float scA=hf*(0.40+0.80*dn)*attA*shaftA*(1.0+1.5*shaftA)*dt*rf*${MISTK.toFixed(2)}*A.w*${AUX_MIST.toFixed(2)};
+        float phaseA=1.0+${(AIR_FWD*0.75).toFixed(2)}*pow(max(dot(d,toA/max(dA,1e-3)),0.0),3.0);
+        float scA=hf*(0.40+0.80*dn)*attA*shaftA*(1.0+1.5*shaftA)*dt*rf*${MISTK.toFixed(2)}*A.w*${AUX_MIST.toFixed(2)}*phaseA*gust;
         acc+=uAuxC[j].rgb*scA;
       }
       tau+=dens*0.016*${MISTK.toFixed(2)};                     // extinction (front mist veils the back)
       // second, higher fog layer: slow drifting mist above the low rain mist (own scale, own speed)
       float dn2=fbm3(vec2(p.x*0.24+uT*0.33,p.z*0.26-uT*0.07)+p.y*0.52);
       float hf2=smoothstep(0.9,2.3,p.y)*exp(-max(p.y-2.3,0.0)/2.8);
-      float m2=hf2*(0.30+0.70*dn2)*dt*rf*${MISTK.toFixed(2)}*${UP_MIST.toFixed(2)};
-      acc+=vec3(1.0,.72,.46)*m2*att*shaft*(1.0+0.8*shaft);
+      float m2=hf2*(0.30+0.70*dn2)*dt*rf*${MISTK.toFixed(2)}*${UP_MIST.toFixed(2)}*gust;
+      acc+=vec3(1.0,.72,.46)*m2*att*shaft*(1.0+0.8*shaft)*phase;
       acc+=vec3(.022,.029,.043)*m2*0.30;                       // cool ambient light in the upper layer
       tau+=m2*0.020;
     }
@@ -1075,7 +1117,7 @@ window.renderAt=renderAt;
 const dbgP=program(fsVS,`#version 300 es
 precision highp float;in vec2 vUv;out vec4 o;uniform sampler2D uTex;void main(){vec3 c=texture(uTex,vUv).rgb;o=vec4(pow(c/(1.0+max(c,0.0)),vec3(1./2.2)),1.);}`);
 window.debugRT=(name)=>{const rt=name==='refl'?reflRT:name==='main'?mainRT:name==='bloom'?bloomA:null;bindTarget(null);gl.useProgram(dbgP);gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,rt.tex);gl.uniform1i(loc(dbgP,'uTex'),0);drawFullscreen();gl.finish();};
-window.rain3dInfo={version:39,mode:STORM?'storm':'rain',bg:bgReady?BGNAME:null,drops:COUNT,splashes:NSPL,height:H_TOP,fallSpeed:VFALL,wind:WIND,shutter:SHUTTER,lamp,
+window.rain3dInfo={version:40,mode:STORM?'storm':'rain',bg:bgReady?BGNAME:null,drops:COUNT,splashes:NSPL,height:H_TOP,fallSpeed:VFALL,wind:WIND,shutter:SHUTTER,lamp,
   passes:['reflection(640x360)','main HDR(1280x720)+depth MRT','near drop refraction(1280x720)','bloom(320x180)+wide bloom(160x90)','composite(DoF+bloom+grade)']};
 renderAt(0);
 </script>
