@@ -9,3 +9,14 @@ assert np.allclose(onset(686)-a,1,atol=2/48000)
 assert onset(100,100)[0]>onset(100,100)[1]
 assert not thunder([[[0,0,0],[0,1,0]]],[0],[0]).any()
 print('timing, stereo, silence OK')
+
+from lightning_thunder import pressure_sources,pressure_kernel
+sources=pressure_sources()
+for pa,rate in sources:
+    assert pa.max()>0>pa.min()
+    assert len(pressure_kernel(pa,rate,48000,2000))>len(pressure_kernel(pa,rate,48000,180))
+kw=dict(segments=[[[0,0,0],[0,1,0]]],times=[0],energy=[2500],listener=(0,0,343))
+y=thunder(**kw,pressures=sources)
+assert np.max(abs(y))>0 and np.max(abs(y[:47999]))==0
+assert not thunder(**kw,pressures=[(np.zeros(1000),1e7)]).any()
+print('pressure polarity, width, arrival and zero-input OK')

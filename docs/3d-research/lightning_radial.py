@@ -3,7 +3,7 @@ import numpy as np
 from lightning_thermal import conductivity, spectrum
 
 def radial(peak=30000., radius=.01, dr=.0005, stop=120, latent=True, motion=True,
-           cv=718., cooling=42., cfl=.32):
+           cv=718., cooling=42., cfl=.32, probe_m=None):
     p0=101325.
     R=287.
     # One effective first ionization per atomic nucleus in dissociated air.
@@ -64,6 +64,10 @@ def radial(peak=30000., radius=.01, dr=.0005, stop=120, latent=True, motion=True
         records.append((T.max(),hot,front,p.max(),heat,loss,ion,recombined,
                         energy()-initial-heat+loss,x[T.argmax()],T[0],*rgb.sum(0),*lines.sum(0),
                         (lines[:,0]@T[active])/max(lines[:,0].sum(),1e-30)))
+        if probe_m is not None:
+            if not 0 < probe_m < r[-1]:
+                raise ValueError("probe outside radial domain")
+            records[-1]+= (np.interp(probe_m,(r[1:]+r[:-1])/2,p)-p0,)
     return np.array(records).T
 
 if __name__=='__main__':

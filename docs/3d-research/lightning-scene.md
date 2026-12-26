@@ -55,3 +55,11 @@ ground_profile の行は断面最高K、熱域半径m、前線半径m、最大Pa
 thunder(segments,times,energy) は雷の格子から独立したオフライン合成。各線分の両端 xyz [m]、発生秒、相対音源の基準となる J/m を渡す。Y上、X右、耳間18 cm、343 m/s。到着時刻と距離減衰を左右別に計算。地面の鏡像と任意の拡散残響を含む。出力は相対値。CLIのみ高域調整とピーク正規化を行うため距離間の音圧比較には生出力を使う。
 
 [雷路の区間から雷鳴を合成する研究](https://www.nmt.edu/academics/ees/theses/2013t_johnson_rl.pdf) を参考に、初撃と後続撃の各120 µsまでの入力と冷却の差を強さの目安とし、枝の電流比で配分。格子経路に沿った音源の重ね合わせで、描画用の微細変位は含めない。二極性パルスの幅、短い立ち上がり、距離別ローパス、散乱残響は聴感用近似。圧力場の直接再生や実測音圧の予報ではない。
+
+## 圧力波形から合成する距離比較
+
+既存の preview/lightning-return.json と preview/shock.mp4 がある状態で python docs/3d-research/compare_thunder.py を実行。pressure.mp4 と pressure.wav に180 m、2 kmの順で同じ映像と共通ゲインの音を収録。近景と遠景の違いは聴取位置のみ。下段は出力波形。従来の lightning_thunder.py 単体実行は旧パルス比較用。thunder の pressures は (過圧配列, Hz) のリスト、stroke_ids は線分ごとの参照先。
+
+移動格子の圧力を固定半径6 cmへ線形補間し、大気圧を引く。初撃と後続撃を各500 µsまで計算。100 Pa超の先頭を幾何学的到達に合わせ、末尾80 µsを窓処理。10 MHzから帯域制限して再標本化する。枝は初撃と同じ波形を電流分率で縮小。区間合成は[雷鳴の観測研究](https://www.nmt.edu/academics/ees/theses/2013t_johnson_rl.pdf)を参考にした。200 m刻みの代表距離に応じた時間伸長 (d/0.06)^0.25、低域通過、拡散残響は近似。遠方まで非線形伝搬を解いたものではなく絶対音圧にも未校正。
+
+[Jonathan Hunt, Thunder Claps, CC BY-SA 4.0](https://commons.wikimedia.org/wiki/File:Thunder_Claps.ogg) をローカルで48 kHzステレオPCMに変換した preview/ref.wav があれば比較値も表示する。録音は転載しない。左chの実録3.70秒から4秒、合成は左chピーク比−60 dBを超えてから4秒、Welch法4096点Hann窓、50%重複、20 Hz〜12 kHz。20〜100 / 100〜500 / 500〜12000 Hzの比率は実録3.09/82.36/14.55%、720 m合成11.63/74.87/13.50%。後半2秒対前半2秒のエネルギー比は実録−7.78 dB、合成−15.07 dB。残響の強度と時定数はこの事例を参考に調整した。同一雷路・気象・機器ではなく独立検証でもない。
