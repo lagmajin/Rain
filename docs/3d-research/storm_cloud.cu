@@ -8,6 +8,11 @@
 #define X (160+2*PAD)
 #define Y 112
 #define Z (96+2*PAD)
+#ifndef ANELASTIC
+#define ANELASTIC 0
+__device__ float rho0(int y){return 1.f;}
+#endif
+__device__ float faceR(int y){return .5f*(rho0(y)+rho0(y+1));}
 #define N (X*Y*Z)
 #define S (X*Y)
 #define GRID int i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=N)return;int x=i%X,y=i/X%Y,z=i/S;
@@ -163,6 +168,21 @@ extern "C" __global__ void evolve(float4* v,float4* q,float4* V,float4* Q,float*
  // Matched normal speeds give zero net air flux on each horizontal layer.
  if(THROUGH)w.x=mix(wind*(.2f+y*.012f),w.x,sat(fminf(x,X-1-x)/6.f));
  V[i]=w;Q[i]=m;
+}
+// Solve Poisson for a pressure impulse on mass flux, then restore velocities.
+extern "C" __global__ void mass_faces(float4* v,int inverse){
+ GRID
+ float a=rho0(y),b=faceR(y);
+ if(inverse){a=1/a;b=1/b;}
+ v[i].x*=a;v[i].z*=a;v[i].y*=b;
+}
+extern "C" __global__ void mass_children(int* ids,float4* m,int count,int inverse){
+ int j=blockIdx.x*blockDim.x+threadIdx.x;
+ if(j>=count)return;
+ int y=ids[j/8]/X%Y;
+ float a=rho0(y),b=(j&2)?faceR(y):a;
+ if(inverse){a=1/a;b=1/b;}
+ m[j].x*=b;m[j].y*=b;m[j].z*=a;m[j].w*=a;
 }
 extern "C" __global__ void divergence(float4* v,float* rhs){
  GRID NEIGH
@@ -350,7 +370,7 @@ __device__ float capacity(float T,float4 ref,float scale){
  float e=fminf(.9f*ref.w,611.2f*expf(17.67f*(T-273.15f)/(T-29.65f)));
  return .622f*e/(ref.w-e)/scale;
 }
-extern "C" __global__ void mixed(float4* v,float4* q,float4* ice,float4* next,float efficiency,float4* bins,float* rain,float2* profile,float4* thermal,float4* env,float2* wet){
+extern "C" __global__ void mixed(float4* v,float4* q,float4* ice,float4* next,float efficiency,float4* bins,float* rain,float2* profile,float4* thermal,float4* env,float2* wet,float* lost){
  GRID
  float4 u=v[i];
  float4 a=ice[i];
@@ -388,6 +408,7 @@ extern "C" __global__ void mixed(float4* v,float4* q,float4* ice,float4* next,fl
  // One non-inductive polarity regime. No charge source without liquid.
  float transfer=efficiency*im*gm*drop*.385f*expf(-sq((temp+16)/10));
  float fade=(1-melt)*sat((Y-1-y)*.125f);
+ if(lost)lost[i]=(im+gm)*(1-melt)*(1-sat((Y-1-y)*.125f));
  float positive=a.z+transfer,negative=a.w-transfer;
  if(wet){
     // Charge follows the melted mass. Retain both polarities for discharge.
@@ -407,6 +428,10 @@ extern "C" __global__ void transport(float4* v,float4* a,float4* dest,int axis){
  for(int k=0;k<2;k++){
     float fall=axis==1?(k?.43f:.045f):0;
     float left=low==i?0:lo-fall,right=high==i&&!(THROUGH&&axis==0)?0:hi-fall;
+    if(ANELASTIC && axis==1){
+        left=fminf(1.f,fmaxf(-1.f,left))*fminf(1.f,rho0(y-1)/rho0(y));
+        right=fminf(1.f,fmaxf(-1.f,right))*fminf(1.f,rho0(y+1)/rho0(y));
+    }
     if(k)m.y+=flux(left,a[low].y,m.y)-flux(right,m.y,a[high].y);
     else m.x+=flux(left,a[low].x,m.x)-flux(right,m.x,a[high].x);
     if(k)m.w+=flux(left,a[low].w,m.w)-flux(right,m.w,a[high].w);
@@ -535,6 +560,18 @@ __device__ void exchange4(float4& a,float4 center,float4 other,float k){
  a.x+=k*(other.x-center.x); a.y+=k*(other.y-center.y);
  a.z+=k*(other.z-center.z); a.w+=k*(other.w-center.w);
 }
+// Exchange sensible heat at a common face pressure, preserving sum(rho cp T).
+extern "C" __global__ void mix_theta(float* K,float4* a,float4* out,float4* env){
+ GRID NEIGH
+ int nb[6]={l,r,b,t,f,h};
+ float d=0;
+ for(int k=0;k<6;k++){
+    int j=nb[k],yy=j/X%Y;
+    float w=.5f*(K[i]+K[j])*fminf(1.f,rho0(yy)/rho0(y));
+    d+=w*.5f*(env[y].z+env[yy].z)*(a[j].x-a[i].x);
+ }
+ float4 c=a[i];c.x+=d/env[y].z;out[i]=c;
+}
 extern "C" __global__ void entrain(float* K,float4* q,float4* bins,float4* ice,
                                   float4* Q,float4* B,float4* I){
  GRID NEIGH
@@ -543,7 +580,7 @@ extern "C" __global__ void entrain(float* K,float4* q,float4* bins,float4* ice,
  #pragma unroll
  for(int d=0;d<6;d++){
     int j=neighbors[d];
-    float k=.5f*(K[i]+K[j]);
+    float k=.5f*(K[i]+K[j])*fminf(1.f,rho0(j/X%Y)/rho0(y));
     exchange4(a,q[i],q[j],k);
     exchange4(m,bins[i],bins[j],k);
     exchange4(g,ice[i],ice[j],k);
@@ -744,8 +781,9 @@ __device__ float4 defect(int i,int u,int bit,float vel,int* slots,float4* base,f
  }
  // Underrelax the defect and limit each outgoing face to 1/6 of availability.
  d.x*=.25f*.35f;
- d.y=fminf(.16f*base[i].w,fmaxf(-.16f*base[u].w,d.y*.25f*.35f));
- d.z=fminf(.16f*base[i].x,fmaxf(-.16f*base[u].x,d.z*.25f*.35f));
+ float cap=.16f*fminf(rho0(i/X%Y),rho0(u/X%Y));
+ d.y=fminf(cap*base[i].w,fmaxf(-cap*base[u].w,d.y*.25f*.35f));
+ d.z=fminf(cap*base[i].x,fmaxf(-cap*base[u].x,d.z*.25f*.35f));
  return d;
 }
 extern "C" __global__ void reflux(int* slots,float4* base,float4* fine,float4* m,
@@ -758,6 +796,7 @@ extern "C" __global__ void reflux(int* slots,float4* base,float4* fine,float4* m
  APPLY(b,i,2,y,1) APPLY(i,t,2,y,-1)
  APPLY(f,i,4,z,1) APPLY(i,h,4,z,-1)
  #undef APPLY
+ change.x/=rho0(y);change.y/=rho0(y);change.z/=rho0(y);
  float4 a=q[i];
  if(bins){
     float4 s=bins[i];
@@ -792,14 +831,16 @@ extern "C" __global__ void rain_flux(float4* v,float* a,float* dest,int axis,flo
  float fall=axis==1?.92f:0;
  float left=low==i?-fall*a[i]:flux(lo-fall,a[low],a[i]);
  float right=high==i&&!(THROUGH&&axis==0)?0:flux(hi-fall,a[i],a[high]);
- dest[i]=fmaxf(0,a[i]+.5f*(left-right));
+ float wl=axis==1?fminf(1.f,rho0(y-1)/rho0(y)):1;
+ float wr=axis==1?fminf(1.f,rho0(y+1)/rho0(y)):1;
+ dest[i]=fmaxf(0,a[i]+.5f*(wl*left-wr*right));
  if(wet){
     float2 c=wet[i];
     float vl=low==i?-fall:lo-fall;
     float vr=high==i&&!(THROUGH&&axis==0)?0:hi-fall;
     float lp=flux(vl,wet[low].x,c.x),ln=flux(vl,wet[low].y,c.y);
-    outWet[i]=make_float2(c.x+.5f*(lp-flux(vr,c.x,wet[high].x)),
-                          c.y+.5f*(ln-flux(vr,c.y,wet[high].y)));
+    outWet[i]=make_float2(c.x+.5f*(wl*lp-wr*flux(vr,c.x,wet[high].x)),
+                          c.y+.5f*(wl*ln-wr*flux(vr,c.y,wet[high].y)));
     if(!y && axis==1){
        ground[x+X*z].x-=.5f*lp;ground[x+X*z].y-=.5f*ln;
     }
@@ -844,7 +885,7 @@ extern "C" __global__ void fv_pack(float4* v,float4* q,float4* parcels,float* ou
  GRID NEIGH
  q[i].z=parcels[i].x-300.f;
  outflow[i]=(r==i&&!THROUGH?0:fmaxf(v[i].x,0))+(l==i?0:fmaxf(-v[l].x,0))
-           +(t==i?0:fmaxf(v[i].y,0))+(b==i?0:fmaxf(-v[b].y,0))
+           +(t==i?0:fmaxf(v[i].y,0)*faceR(y)/rho0(y))+(b==i?0:fmaxf(-v[b].y,0)*faceR(y-1)/rho0(y))
            +(h==i?0:fmaxf(v[i].z,0))+(f==i?0:fmaxf(-v[f].z,0));
 }
 __device__ float limited(float a,float b){
@@ -864,8 +905,9 @@ extern "C" __global__ void fv_step(float4* v,float4* field,float4* dst,float* ou
  #define AXIS(L,R,D,C,POS,LEN) { \
     float4 lo=face_flux(field,L,i,POS>1?i-2*D:L,R,L==i?0:v[L].C,dt,outflow); \
     float4 hi=face_flux(field,i,R,L,POS<LEN-2?i+2*D:R,R==i?0:v[i].C,dt,outflow); \
-    a.x+=lo.x-hi.x;a.y+=lo.y-hi.y;a.z+=lo.z-hi.z;a.w+=lo.w-hi.w; \
-    if(work && D==X && R!=i)work[i]+=1004.f*hi.z*(env[y+1].z-env[y].z); }
+    float wl=D==X?faceR(y-1)/rho0(y):1,wr=D==X?faceR(y)/rho0(y):1; \
+    a.x+=wl*lo.x-wr*hi.x;a.y+=wl*lo.y-wr*hi.y;a.z+=wl*lo.z-wr*hi.z;a.w+=wl*lo.w-wr*hi.w; \
+    if(work && D==X && R!=i)work[i]+=1004.f*wr*hi.z*(env[y+1].z-env[y].z); }
  AXIS(l,r,1,x,x,X)
  AXIS(b,t,X,y,y,Y)
  AXIS(f,h,S,z,z,Z)

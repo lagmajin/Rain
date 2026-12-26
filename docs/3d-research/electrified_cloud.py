@@ -3,7 +3,7 @@ from storm_cloud import Cloud,SHAPE,F,cp,np
 from scipy.fft import dstn,idstn
 
 class Storm(Cloud):
-    def __init__(self,seed=41,efficiency=1.,droplets=False,cs=0.,sublimation=False,convection=False,amr=False,two_way=False,composite=False,cold_pool=False,cape=False,lapse=6.6,surface_rh=.78,history=False,edge=0.,unified=False,conservative=False,padding=0,inflow_rh=None,ground_charge=False):
+    def __init__(self,seed=41,efficiency=1.,droplets=False,cs=0.,sublimation=False,convection=False,amr=False,two_way=False,composite=False,cold_pool=False,cape=False,lapse=6.6,surface_rh=.78,history=False,edge=0.,unified=False,conservative=False,padding=0,inflow_rh=None,ground_charge=False,anelastic=False):
         if cs<0 or not np.isfinite(cs) or (cs and not droplets):
             raise ValueError("cs requires a finite nonnegative coefficient and droplet bins")
         self.cs,self.sublimation=cs,sublimation
@@ -11,6 +11,12 @@ class Storm(Cloud):
             raise ValueError("inflow requires conservative transport and RH in [0,1]")
         super().__init__(seed,True,padding,inflow_rh is not None)
         if not 0<=edge<=1:raise ValueError("edge must be in [0,1]")
+        self.anelastic=anelastic
+        self.lost=np.uint64(0)
+        self.weights=cp.ones(self.shape[1],F)
+        self.base_code=self.module.code
+        if anelastic and (not conservative or (two_way and not composite)):
+            raise ValueError("anelastic requires conservative transport and composite pressure for two-way AMR")
         self.conservative=conservative
         if conservative:unified=True
         self.edge=edge
@@ -74,6 +80,17 @@ class Storm(Cloud):
     def set_sounding(self,data,info):
         if data.shape!=(self.shape[1],6) or not np.isfinite(data).all():raise ValueError("invalid grid profile")
         self.sounding,self.parcel=data,info
+        if self.anelastic:
+            from sounding import mixing
+            T,rh,p=data[:,1:4].T
+            density=p/(287.05*T*(1+mixing(T,p,rh)/.622))
+            if not np.all(density>0):raise ValueError("invalid dry density")
+            values=(density/density[0]).astype(F)
+            self.weights=cp.asarray(values)
+            table=",".join(f"{v:.9e}f" for v in values)
+            code=("#define ANELASTIC 1\n__constant__ float dry_rho[]={"+table+"};\n"
+                  "__device__ float rho0(int y){return dry_rho[y<0?0:y>111?111:y];}\n")
+            self.module=cp.RawModule(code=code+self.base_code)
         if not isinstance(self.origin,cp.ndarray):self.origin,self.next_origin=cp.zeros(self.shape,F),cp.zeros(self.shape,F)
         self.profile=cp.asarray(np.column_stack((data[:,1]-273.15,data[:,5])),dtype=F)
 
@@ -93,6 +110,9 @@ class Storm(Cloud):
             self.call('recharge',self.reserve,self.v,n=self.reserve.size)
         if self.cs:
             self.call('strain_k',self.v,self.rhs,F(self.cs))
+            if self.anelastic:
+                self.call('mix_theta',self.rhs,self.parcels,self.updated,self.env)
+                self.parcels,self.updated=self.updated,self.parcels
             self.call('entrain',self.rhs,self.q,self.bins,self.ice,self.Q,self.next_bins,self.tmpice)
             self.q,self.Q=self.Q,self.q
             self.bins,self.next_bins=self.next_bins,self.bins
@@ -101,7 +121,7 @@ class Storm(Cloud):
         super().step(latent,wind)
         if self.sublimation:
             self.call('sublimate',self.q,self.ice,F(latent),self.profile,self.thermal,self.env)
-        self.call('mixed',self.v,self.q,self.ice,self.tmpice,F(self.efficiency),self.bins,self.rain,self.profile,self.thermal,self.env,self.wet)
+        self.call('mixed',self.v,self.q,self.ice,self.tmpice,F(self.efficiency),self.bins,self.rain,self.profile,self.thermal,self.env,self.wet,self.lost)
         self.ice,self.tmpice=self.tmpice,self.ice
         for axis in range(3):
             self.call('transport',self.v,self.ice,self.tmpice,np.int32(axis))
@@ -158,6 +178,9 @@ class Storm(Cloud):
         rhs,p,tmp=self.poisson[:,:n]
         div,c,scratch=self.coarse
         args=(ids,np.int32(ids.size),mask)
+        if self.anelastic:
+            self.call("mass_faces",self.v,np.int32(0))
+            self.call("mass_children",ids,motion,np.int32(n),np.int32(0),n=n)
         self.call('divergence',self.v,div)
         self.call('fine_rhs',*args,motion,rhs,n=n)
         c.fill(0)
@@ -180,6 +203,9 @@ class Storm(Cloud):
         self.call('composite_project',*args,c,p,motion,n=n)
         self.call('synchronize_faces',*args[:2],self.V,motion,self.v,n=n)
         self.call('update_open',mask,self.v,self.V)
+        if self.anelastic:
+            self.call("mass_faces",self.v,np.int32(1))
+            self.call("mass_children",ids,motion,np.int32(n),np.int32(1),n=n)
 
     def couple(self,ids,mask,motion):
         n=8*ids.size
@@ -264,11 +290,11 @@ class Storm(Cloud):
         return segments,amount
 
 
-def render(out,frames=360,seed=41,threshold=.034,neural=False,pressure="j20",classic=False,droplets=False,cs=0.,sublimation=False,convection=False,amr=False,two_way=False,composite=False,cold_pool=False,cape=False,lapse=6.6,surface_rh=.78,history=False,edge=0.,unified=False,conservative=False,padding=0,inflow_rh=None,cut_at=None,follow=False,ground_charge=False):
+def render(out,frames=360,seed=41,threshold=.034,neural=False,pressure="j20",classic=False,droplets=False,cs=0.,sublimation=False,convection=False,amr=False,two_way=False,composite=False,cold_pool=False,cape=False,lapse=6.6,surface_rh=.78,history=False,edge=0.,unified=False,conservative=False,padding=0,inflow_rh=None,cut_at=None,follow=False,ground_charge=False,anelastic=False):
     import subprocess
     from scipy.io import wavfile
     from lightning_thunder import pressure_sources,thunder
-    s=Storm(seed,droplets=droplets,cs=cs,sublimation=sublimation,convection=convection,amr=amr,two_way=two_way,composite=composite,cold_pool=cold_pool,cape=cape,lapse=lapse,surface_rh=surface_rh,history=history,edge=edge,unified=unified,conservative=conservative,padding=padding,inflow_rh=inflow_rh,ground_charge=ground_charge)
+    s=Storm(seed,droplets=droplets,cs=cs,sublimation=sublimation,convection=convection,amr=amr,two_way=two_way,composite=composite,cold_pool=cold_pool,cape=cape,lapse=lapse,surface_rh=surface_rh,history=history,edge=edge,unified=unified,conservative=conservative,padding=padding,inflow_rh=inflow_rh,ground_charge=ground_charge,anelastic=anelastic)
     if unified or conservative:history=droplets=True
     s.sculpt=not classic
     if pressure!="j20":
@@ -374,4 +400,5 @@ if __name__=='__main__':
     ap.add_argument("--cut-at",type=int,help="stop surface forcing and restore ambient inlet after N updates")
     ap.add_argument("--follow",action="store_true")
     ap.add_argument("--ground-charge",action="store_true")
+    ap.add_argument("--anelastic",action="store_true")
     render(**vars(ap.parse_args()))

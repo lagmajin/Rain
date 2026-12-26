@@ -40,6 +40,7 @@ class Cloud:
         self.mesh=self.detail=None
         self.origin=self.next_origin=self.profile=np.uint64(0)
         self.parcels=self.updated=self.env=np.uint64(0)
+        self.anelastic=False
         self.conservative=False
         self.work=np.uint64(0)
         self.unified=False
@@ -59,6 +60,13 @@ class Cloud:
         self.sky=None
         self.view=(0.,0.)
 
+    def weighted(self,a):
+        """Dry-mass sum in surface-cell units. Axis 1 is height on volumes and x faces."""
+        if not self.anelastic:return float(a.sum(dtype=cp.float64))
+        if a.ndim==1:return float(a.astype(cp.float64)@self.weights.astype(cp.float64))
+        profile=a.sum(axis=tuple(i for i in range(a.ndim) if i!=1),dtype=cp.float64)
+        return float((profile*self.weights).sum())
+
     def call(self,name,*args,n=None):
         if n is None:n=self.p.size
         self.module.get_function(name)((int((n+255)//256),),(256,),args)
@@ -71,9 +79,11 @@ class Cloud:
         self.bins,self.next_bins=self.next_bins,self.bins
         self.v,self.V=self.V,self.v
         self.q,self.Q=self.Q,self.q
+        if self.anelastic:self.call('mass_faces',self.v,np.int32(0))
         self.call('divergence',self.v,self.rhs)
         self.pressure()
         self.call('project',self.v,self.p)
+        if self.anelastic:self.call('mass_faces',self.v,np.int32(1))
         self.time+=1
 
     def advect_scalars(self):

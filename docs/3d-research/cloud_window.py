@@ -42,12 +42,12 @@ class CloudWindow:
         added=slice(-d,None) if d>0 else slice(0,-d)
         def strip(a,sl):
             return a[sl] if not axis else a[:,:,sl]
-        def total(x):return float(x.sum(dtype=cp.float64))
+        total=s.weighted
         plane=0 if not axis else 1
         if audit:
             frozen=total(strip(s.ice,removed)[...,:2])*s.scale
             vapor=total(strip(s.q,removed)[...,1])*s.scale
-            water=frozen+vapor+s.scale*(total(strip(s.q,removed)[...,2])+total(strip(s.rain,removed))+total(s.runoff.take(cp.arange(s.runoff.shape[plane])[removed],axis=plane)))
+            water=frozen+vapor+s.scale*(total(strip(s.q,removed)[...,2])+total(strip(s.rain,removed))+float(s.runoff.take(cp.arange(s.runoff.shape[plane])[removed],axis=plane).sum(dtype=cp.float64)))
             theta=strip(s.parcels,removed)[...,0].astype(cp.float64)
             heat=1004*(total(theta*s.env[None,:,None,2])+2490*vapor-333*frozen)
             count=theta.size//s.shape[1]

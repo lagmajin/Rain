@@ -244,3 +244,33 @@ seed 41、n4と連成AMR、240×112×176。372更新の冷気縁から14点を�
 固定窓で電荷だけを変更した場合、旧試験の追跡3919行は全列一致（最高5.62 km、最終3点）。新電荷モデルでは固定・移動とも放電15回、最後は512更新。旧版で後半に反復した地表付近の放電は解消した。移動窓の地表積算は正+302.49、負−1195.60（モデル単位）。移動窓では周囲の環境値の補充と減衰層までの距離が変わる。固定窓での大きな上昇が物理的かどうかは、さらに広い固定領域との比較が必要。
 
 RTX 4070 Tiで順次実行。373〜732更新の物理＋追跡の同期中央値は固定129.22、移動148.46 ms。描画、放電探索、収支監査は除外。移動前の同条件101〜372更新で物理中央値が107.48と125.78 msに変動しており、差の全てを移動コストとは見なせない。移動版の追跡部分の中央値は通常6.69 ms、窓を動かす更新42.32 ms。追跡部分の平均は固定6.40、移動10.03 ms。両方でn4を使用。
+
+## 密度成層と巻き込みの感度
+
+    python docs/3d-research/electrified_cloud.py --droplets --cs .23 --sublimation --pressure n4 --convection --composite --frames 732 --anelastic --follow --ground-charge --cold-pool --conservative --padding 40 --inflow-rh .88 --edge .95 --out preview/strata.mp4
+    python docs/3d-research/check_unified.py --fv --padding 40 --inflow-rh .88 --budget --anelastic --follow --steps 732 --out preview/strata-budget.csv
+    python docs/3d-research/check_mass_flux.py preview/mass-time.csv
+    python docs/3d-research/check_stratification.py preview/sgs1.csv preview/strata.window.csv --factor 1
+    python docs/3d-research/check_stratification.py preview/sgs0.csv preview/strata.window.csv --factor 0
+    python docs/3d-research/check_stratification.py preview/sgs2.csv preview/strata.window.csv --factor 2
+    python docs/3d-research/track_overlay.py preview/strata.front.csv preview/strata.ass --window preview/strata.window.csv --padding 40 --frames 732
+    cd preview
+    ffmpeg -i strata.silent.mp4 -i strata.wav -vf "ass=strata.ass" -c:v libx264 -crf 15 -c:a aac -b:a 192k -movflags +faststart anelastic.mp4
+
+[非弾性近似の連続式](https://mesolab.org/1.3_ASME433%20%28Atmos%20Dyn%20I%29/6.%282.5%29%20Derivation%2C%20Scale%20Analysis%20and%20Approximation%20of%20Continuity%20Equation.pdf)から、静水圧プロファイルの乾燥空気密度 p/(Rd T (1+rv/0.622)) を地表値で規格化し、質量流束 M=ρ₀u に対して D G φ=D M、M′=M−Gφ を解く。鉛直面は隣接密度の算術平均。親のn4予測と反復補正、連成AMRも質量流束で計算。子内部は親密度、親の上面では共通面密度。圧力は力積の近似。既存の浮力ブレンド、格子速度、境界減衰を含み、気象予報用の完全な方程式系ではない。
+
+有限体積輸送、混合、雨・氷と電荷、AMR流束差、窓の交換に密度を反映した。分割輸送と混合では隣接密度の小さい方で交換量を制限。温位の差を共通面のエクスナー関数で換算し、両側に等量の顕熱を加減する。地表の流出水は重み1。732更新の乾燥質量重み総和2667730.55で規格化し、水分残差−2.28e−9 kg/kg、熱+0.195 J/kg。上端氷損失は格子和0.5583。これを除外した水分残差は−2.12e−7 kg/kg。前節とは収支の重みと集計対象が異なる。
+
+[巻き込みと雲の希釈の研究](https://acp.copernicus.org/articles/21/14039/2021/acp-21-14039-2021.html)を参考に、解像できる流れを残して格子未満の混合だけを変える。seed 41、240×112×176、300更新の冷気縁で地表供給を止めて流入を環境湿度へ戻し、同じ13点を追跡。係数はCs²を倍率変更し、拡散率の上限0.16は共通。対照は標準の移動窓履歴を再生。全条件で732更新まで全点が残った。
+
+| 混合倍率 | 各点の最高高度の中央値 km | 最終平均高度 km | 最終雲水＋氷晶の密度重み付き格子和 |
+|---|---:|---:|---:|
+| 0 | 4.30 | 2.62 | 25534 |
+| 1 | 4.33 | 2.85 | 24883 |
+| 2 | 4.18 | 2.10 | 24345 |
+
+4更新おきに更新前の各点の位置で過程別に補間。384〜440更新の混合による1更新あたりの平均水蒸気変化は順に0、−2.2、−3.8 mg/kg、温位変化は0、−0.00192、−0.00281 K。平均浮力は−0.00549、−0.00629、−0.00702 m/s²。標準でこの期間は平均して正味凝結。444〜520更新で平均が蒸発側に変わり、平均鉛直速度は全条件で負。混合は希釈に寄与するが、単独の原因と断定できない。凝結物の重みと圧力変化、解像された巻き込みは残る。測定は異なる軌跡の集団比較であり、巻き込み率の直接観測ではない。
+
+標準では514更新で最高4.79 km。仮温位由来の浮力−0.052 m/s²。全域の雲水＋氷晶の単純和は300更新77182から732更新41739へ減った。移動窓に含まれる領域が変わるので水量収支とは区別する。前節と同じLogroño実写の4フレームと比較。上部が横に広がるが、孤立した塔が再成長する様子は弱い。旧版と検出時刻・追跡する気塊が異なり、最高高度の差を密度だけに帰属できない。
+
+RTX 4070 Ti、192×112×128、連成AMR、n4、物理のみ交互測定。81〜240更新の中央値は一定密度20.73 ms、成層23.78 ms（+14.7%）。成層側は温位混合も含む。本編サイズの標準試験では301更新以降の診断なし更新の物理中央値44.79 ms。単独検査で鉛直流による水分パルスの重み付き和540.52691→540.52693、単純和1000→1088.29。矩形速度パルスの質量発散L2ノルムは親格子のn4圧力補正で7.91→2.40。有限反復の残差がある。
