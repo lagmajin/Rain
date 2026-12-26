@@ -79,7 +79,37 @@ def simulate(n=36,steps=750,seed=31,eta=2.,trigger=.025,tol=2e-4):
     return dict(n=n,eta=eta,seed=seed,trigger=trigger,edges=edges,connected=connected,
                 upward_start=start,upward_sources=sources,residual_max=max(residuals),charge='three gaussian regions, dimensionless')
 
-def render(data,out):
+def stroke_distances(data,cell_m=50.):
+    # Only the connected component containing the winning grounded leader.
+    import heapq
+    edges=data['edges']
+    connection=next((e for e in edges if e['kind']=='connection'),None)
+    if not connection:return {}
+    graph={}
+    for e in edges:
+        a,b=tuple(e['a']),tuple(e['b'])
+        graph.setdefault(a,[]).append(b);graph.setdefault(b,[]).append(a)
+    # Walk from the connection to its actual ground, never an unrelated root.
+    stack=[tuple(connection['a'])];seen=set(stack);ground=None
+    while stack:
+        a=stack.pop()
+        if a[1]==0:ground=a;break
+        for b in graph.get(a,[]):
+            if b not in seen:seen.add(b);stack.append(b)
+    if ground is None:raise ValueError('connected leader has no ground')
+    dist={ground:0.};queue=[(0.,ground)]
+    while queue:
+        t,a=heapq.heappop(queue)
+        if t!=dist[a]:continue
+        for b in graph[a]:
+            q=t+cell_m
+            if q<dist.get(b,float('inf')):
+                dist[b]=q;heapq.heappush(queue,(q,b))
+    return dist
+
+def render(data,out,cell_m=50.,speed=1.e8):
+    if not (np.isfinite(cell_m) and cell_m>0 and np.isfinite(speed) and speed>0):
+        raise ValueError('cell size and stroke speed must be finite and positive')
     n=data['n'];edges=data['edges'];W,H=960,720
     ff=subprocess.Popen(['ffmpeg','-loglevel','error','-y','-f','rawvideo','-pix_fmt','rgb24','-s',f'{W}x{H}','-r','30','-i','-','-c:v','libx264','-crf','19','-pix_fmt','yuv420p','-movflags','+faststart',str(out)],stdin=subprocess.PIPE)
     # Stable node offsets only affect visualisation. Adjacent segments share
@@ -92,25 +122,54 @@ def render(data,out):
             x,z=np.array([x,z]) + r.uniform(-.37,.37,2)
             y=y+r.uniform(-.30,.30)
         return (int(W*.5+(x-n/2)*14+(z-n/2)*5),int(H*.86-y*16+(z-n/2)*3))
-    for frame in range(240):
+    distances=stroke_distances(data,cell_m)
+    max_dist=max(distances.values(),default=0.)
+    # Observationally motivated propagation speed, with a display-only slow
+    # clock. The actual growing-leader timestamps are not part of the DBM.
+    front_duration=max_dist/speed
+    point_cache={tuple(p):point(p) for e in edges for p in (e['a'],e['b'])}
+    for frame in range(300):
         im=Image.new('RGB',(W,H),(6,10,20));layer=Image.new('RGB',(W,H));d=ImageDraw.Draw(layer)
         count=min(len(edges),int(frame/180*len(edges)))
         for e in edges[:count]:
-            color={'down':(115,170,240),'up':(255,180,100),'connection':(255,255,255)}[e['kind']]
-            d.line((point(e['a']),point(e['b'])),fill=color,width=2)
+            color={'down':(30,51,85),'up':(40,38,40),'connection':(55,55,62)}[e['kind']]
+            d.line((point_cache[tuple(e['a'])],point_cache[tuple(e['b'])]),fill=color,width=1)
+        if count<len(edges) and count:
+            # Recent advancing ends glow briefly. Brightness is illustrative.
+            for e in edges[max(0,count-4):count]:
+                pos=point_cache[tuple(e['b'])]
+                d.line((point_cache[tuple(e['a'])],pos),fill=(155,185,230),width=2)
+                d.ellipse((pos[0]-2,pos[1]-2,pos[0]+2,pos[1]+2),fill=(230,240,255))
+        if count==len(edges) and distances:
+            # One second of video represents propagation through the connected
+            # component. The front distance is path length, not vertical height.
+            elapsed=(frame-180)/30*front_duration
+            for e in edges:
+                a,b=tuple(e['a']),tuple(e['b'])
+                if a not in distances or b not in distances:continue
+                arrival=min(distances[a],distances[b])/speed
+                age=elapsed-arrival
+                if age<0:continue
+                intensity=(1-np.exp(-age/1.5e-6))*np.exp(-age/65e-6)
+                intensity=min(1.,max(0.,intensity))
+                c=tuple(int(x*intensity) for x in (230,240,255))
+                d.line((point_cache[a],point_cache[b]),fill=c,width=3)
         im=ImageChops.add(im,layer.filter(ImageFilter.GaussianBlur(4)));im=ImageChops.add(im,layer)
         d=ImageDraw.Draw(im);d.line((50,int(H*.86),W-50,int(H*.86)),fill=(70,80,90))
-        d.text((24,20),f'3D leader growth {count}/{len(edges)}    blue: downward   amber: upward',fill=(200,215,230))
+        label='LEADER DEVELOPMENT' if count<len(edges) else 'RETURN STROKE (SLOW MOTION)'
+        d.text((24,20),label,fill=(200,215,230))
         ff.stdin.write(im.tobytes())
     ff.stdin.close()
     if ff.wait():raise RuntimeError('ffmpeg failed')
 
 if __name__=='__main__':
     ap=argparse.ArgumentParser();ap.add_argument('--seed',type=int,default=31)
+    ap.add_argument('--cell-m',type=float,default=50.)
+    ap.add_argument('--stroke-speed',type=float,default=1.e8)
     ap.add_argument('--output',type=Path,default=Path('preview/lightning-attachment.mp4'))
     a=ap.parse_args();a.output.parent.mkdir(parents=True,exist_ok=True)
     data=simulate(seed=a.seed);a.output.with_suffix('.json').write_text(json.dumps(data,indent=2))
-    render(data,a.output)
+    render(data,a.output,cell_m=a.cell_m,speed=a.stroke_speed)
     print('edges',len(data['edges']),'up start',data['upward_start'],'connected',data['connected'],'residual',data['residual_max'])
 
 
