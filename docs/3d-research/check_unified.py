@@ -73,7 +73,7 @@ def benchmark(out,fv=False,**domain):
     print('median',np.nanmedian(np.array(rows)[100:],0))
 
 
-def budget(out,fv=False,**domain):
+def budget(out,fv=False,follow=False,steps=450,**domain):
     s=make(True,**domain)
     s.conservative=fv
     s.work=cp.empty_like(s.p)
@@ -99,6 +99,9 @@ extern "C" __global__ void legacy_work(float4* v,float4* parcels,float4* env,flo
         water=vapor+frozen+(total(s.rain)+total(s.q[...,2])+total(s.runoff))*scale
         heat=1004*(total(s.parcels[...,0].astype(cp.float64)*s.env[None,:,None,2])+2490*vapor-333*frozen)
         return water,heat
+    if follow:
+        from cloud_window import FrontExperiment
+        experiment=FrontExperiment(s,True)
     start=last=np.asarray(inventory())
     dispatch=s.call
     def observe(name,*args,**kwargs):
@@ -126,7 +129,7 @@ extern "C" __global__ void legacy_work(float4* v,float4* parcels,float4* env,flo
     s.call=observe
     rows=[]
     prev=None
-    for i in range(1,451):
+    for i in range(1,steps+1):
         flux=np.zeros(6)
         s.after_adjustment=None
         s.step()
@@ -134,7 +137,7 @@ extern "C" __global__ void legacy_work(float4* v,float4* parcels,float4* env,flo
         a,b=s.ledger
         errors=cp.abs(a[...,:2]).max((0,1,2)).get()
         assert errors[0]<1e-7 and errors[1]<.1,errors
-        if i%12==0:
+        if i%12==0 and not follow:
             w=s.v[:,10,:,1].get()
             locations=[]
             if prev is not None:births(prev,w,pool_front(s)[1],locations)
@@ -153,12 +156,20 @@ extern "C" __global__ void legacy_work(float4* v,float4* parcels,float4* env,flo
         early=end-last-external-late
         early-=np.array([flux[0]-flux[1],flux[2]-flux[3]])
         late+=np.array([flux[4]+flux[5],-1004*333*flux[4]])
+        window=np.zeros(4)
+        if follow:
+            experiment.update(s,audit=True)
+            window=experiment.window.exchange.copy()
+            if window.any():
+                after=np.asarray(inventory())
+                late+=after-end-(window[::2]-window[1::2])
+                end=after
         last=end
         relax=total(b[...,3])
         work=total(s.work)
         rows.append([i,*errors,total(cp.maximum(a[...,2],0)),total(cp.maximum(-a[...,2],0)),
-                     feed,heat,total(b[...,2]),total(a[...,3]),*early,*late,relax,work,early[1]-relax-work,*flux,*end])
-    np.savetxt(out,rows,delimiter=',',header='step,max_dwater,max_dheat,condense,evaporate,feed,feed_heat,fade,liquid_fade,early_water,early_heat,late_water,late_heat,relax,work,heat_residual,in_vapor,out_vapor_liquid,in_heat,out_heat,out_ice,out_rain,inventory_incl_runoff,enthalpy')
+                     feed,heat,total(b[...,2]),total(a[...,3]),*early,*late,relax,work,early[1]-relax-work,*flux,*window,*end])
+    np.savetxt(out,rows,delimiter=',',header='step,max_dwater,max_dheat,condense,evaporate,feed,feed_heat,fade,liquid_fade,early_water,early_heat,late_water,late_heat,relax,work,heat_residual,in_vapor,out_vapor_liquid,in_heat,out_heat,out_ice,out_rain,window_in_water,window_out_water,window_in_heat,window_out_heat,inventory_incl_runoff,enthalpy')
     a=np.array(rows)
     print('initial',start,'final',a[-1,-2:],'max',a[:,1:3].max(0),'sum',a[:,3:-2].sum(0))
 
@@ -174,10 +185,16 @@ if __name__=='__main__':
     ap.add_argument("--padding",type=int,default=0)
     ap.add_argument("--inflow-rh",type=float)
     ap.add_argument("--duration",type=int,default=180)
+    ap.add_argument("--follow",action="store_true")
+    ap.add_argument("--steps",type=int,default=450)
     args=ap.parse_args()
     domain={}
     if args.padding or args.inflow_rh is not None:
         if not args.fv or args.switch:ap.error("use --fv without --switch for domain comparisons")
         domain=dict(padding=args.padding,inflow_rh=args.inflow_rh,conservative=True)
-    if args.native:native(args.out,args.fv,args.switch,args.earliest,args.duration,**domain)
-    else:(budget if args.budget else benchmark)(args.out,args.fv,**domain)
+    if args.follow:
+        if not args.budget or args.inflow_rh is None:ap.error("follow requires --budget --fv --inflow-rh")
+        budget(args.out,True,follow=True,steps=args.steps,ground_charge=True,**domain)
+    elif args.native:native(args.out,args.fv,args.switch,args.earliest,args.duration,**domain)
+    elif args.budget:budget(args.out,args.fv,steps=args.steps,**domain)
+    else:benchmark(args.out,args.fv,**domain)

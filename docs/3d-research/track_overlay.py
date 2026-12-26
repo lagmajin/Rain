@@ -9,8 +9,12 @@ def timestamp(frame):
     return f'{ticks//360000}:{ticks//6000%60:02}:{ticks//100%60:02}.{ticks%100:02}'
 
 
-def overlay(csv,out,padding,frames):
+def overlay(csv,out,padding,frames,window=None):
     data=np.loadtxt(csv,delimiter=',',ndmin=2)
+    if window:
+        offsets=np.loadtxt(window,delimiter=',',ndmin=2)
+        r=offsets[np.searchsorted(offsets[:,0],data[:,0])]
+        data[:,[2,4]]+=r[:,1:3]-r[:,3:5]
     lines=['''[Script Info]
 ScriptType: v4.00+
 PlayResX: 1280
@@ -67,4 +71,5 @@ if __name__=='__main__':
     ap.add_argument('out',type=Path)
     ap.add_argument('--padding',type=int,required=True)
     ap.add_argument('--frames',type=int,required=True)
+    ap.add_argument("--window",type=Path)
     overlay(**vars(ap.parse_args()))

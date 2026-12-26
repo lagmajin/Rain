@@ -57,6 +57,7 @@ class Cloud:
         if padding:self.noise=cp.pad(self.noise,((padding,padding),(0,0),(padding,padding)),mode="reflect")
         self.time=0
         self.sky=None
+        self.view=(0.,0.)
 
     def call(self,name,*args,n=None):
         if n is None:n=self.p.size
@@ -110,7 +111,7 @@ class Cloud:
         out=cp.empty((h,w,3),cp.uint8)
         if self.sky is None or len(self.sky)!=h:self.sky=atmosphere(h)
         mesh=self.detail if self.detail is not None else (np.uint64(0),)*2
-        self.call('march',rho,self.sun,self.noise,self.sky,out,np.int32(w),np.int32(h),F(angle),F(self.time),self.flash,F(power),F(2 if self.sculpt else self.storm),*mesh,n=w*h)
+        self.call('march',rho,self.sun,self.noise,self.sky,out,np.int32(w),np.int32(h),F(angle),F(self.time),self.flash,F(power),F(2 if self.sculpt else self.storm),*mesh,F(self.view[0]),F(self.view[1]),n=w*h)
         return out.get()
 
 def run(out,frames,seed,latent,wind,stride,orbit):

@@ -287,7 +287,7 @@ __device__ float detail_at(int* slots,float* ratios,float x,float y,float z){
  #undef R
  return d;
 }
-extern "C" __global__ void march(float* rho,float* sun,float* noise,float* skyLut,unsigned char* out,int W,int H,float angle,float tm,float* flash,float power,float storm,int* slots,float* ratios){
+extern "C" __global__ void march(float* rho,float* sun,float* noise,float* skyLut,unsigned char* out,int W,int H,float angle,float tm,float* flash,float power,float storm,int* slots,float* ratios,float viewZ,float viewX){
  int i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=W*H)return;
  int px=i%W,py=i/W;
  float u=(px-W*.5f)*126/H,v=(H*.5f-py)*126/H;
@@ -301,7 +301,7 @@ extern "C" __global__ void march(float* rho,float* sun,float* noise,float* skyLu
  unsigned int seed=i*747796405u+2891336453u; seed=(seed^(seed>>16))*2246822519u;
  float jitter=(seed&65535)/65536.f;
  for(float s=-95+jitter*.72f;s<95&&tr>.003f;s+=.72f){
-    float x=80+PAD+cs*u+sn*s,y=49+v+.085f*s,z=48+PAD+cs*s-sn*u;
+    float x=80+PAD+viewX+cs*u+sn*s,y=49+v+.085f*s,z=48+PAD+viewZ+cs*s-sn*u;
     if(x<=0||x>=X-1||y<=0||y>=Y-1||z<=0||z>=Z-1)continue;
     float den=tri(rho,x,y,z);
     if(den<.0001f)continue;
@@ -350,7 +350,7 @@ __device__ float capacity(float T,float4 ref,float scale){
  float e=fminf(.9f*ref.w,611.2f*expf(17.67f*(T-273.15f)/(T-29.65f)));
  return .622f*e/(ref.w-e)/scale;
 }
-extern "C" __global__ void mixed(float4* v,float4* q,float4* ice,float4* next,float efficiency,float4* bins,float* rain,float2* profile,float4* thermal,float4* env){
+extern "C" __global__ void mixed(float4* v,float4* q,float4* ice,float4* next,float efficiency,float4* bins,float* rain,float2* profile,float4* thermal,float4* env,float2* wet){
  GRID
  float4 u=v[i];
  float4 a=ice[i];
@@ -388,7 +388,13 @@ extern "C" __global__ void mixed(float4* v,float4* q,float4* ice,float4* next,fl
  // One non-inductive polarity regime. No charge source without liquid.
  float transfer=efficiency*im*gm*drop*.385f*expf(-sq((temp+16)/10));
  float fade=(1-melt)*sat((Y-1-y)*.125f);
- next[i]=make_float4(im*fade,gm*fade,ice[i].z+transfer,ice[i].w-transfer);
+ float positive=a.z+transfer,negative=a.w-transfer;
+ if(wet){
+    // Charge follows the melted mass. Retain both polarities for discharge.
+    wet[i].x+=positive*melt;wet[i].y+=negative*melt;
+    positive*=1-melt;negative*=1-melt;
+ }
+ next[i]=make_float4(im*fade,gm*fade,positive,negative);
 }
 // Conservative split upwind flux. Charge persists on meltwater.
 __device__ float flux(float vel,float a,float b){return fminf(1,fmaxf(-1,vel))*(vel>0?a:b);}
@@ -778,7 +784,7 @@ extern "C" __global__ void sync_scalars(int* slots,float4* base,float4* fine,flo
 
 // Split conservative donor transport. Each half step exports at most
 // half the local mass per face. The bottom face drains precipitation.
-extern "C" __global__ void rain_flux(float4* v,float* a,float* dest,int axis,float* runoff){
+extern "C" __global__ void rain_flux(float4* v,float* a,float* dest,int axis,float* runoff,float2* wet,float2* outWet,float2* ground){
  GRID NEIGH
  int low=axis==0?l:axis==1?b:f,high=axis==0?r:axis==1?t:h;
  float lo=axis==0?v[low].x:axis==1?v[low].y:v[low].z;
@@ -787,6 +793,17 @@ extern "C" __global__ void rain_flux(float4* v,float* a,float* dest,int axis,flo
  float left=low==i?-fall*a[i]:flux(lo-fall,a[low],a[i]);
  float right=high==i&&!(THROUGH&&axis==0)?0:flux(hi-fall,a[i],a[high]);
  dest[i]=fmaxf(0,a[i]+.5f*(left-right));
+ if(wet){
+    float2 c=wet[i];
+    float vl=low==i?-fall:lo-fall;
+    float vr=high==i&&!(THROUGH&&axis==0)?0:hi-fall;
+    float lp=flux(vl,wet[low].x,c.x),ln=flux(vl,wet[low].y,c.y);
+    outWet[i]=make_float2(c.x+.5f*(lp-flux(vr,c.x,wet[high].x)),
+                          c.y+.5f*(ln-flux(vr,c.y,wet[high].y)));
+    if(!y && axis==1){
+       ground[x+X*z].x-=.5f*lp;ground[x+X*z].y-=.5f*ln;
+    }
+ }
  if(y==0 && axis==1)runoff[x+X*z]-=.5f*left;
 }
 // Cooling tracer diagnoses recent evaporation; only the temperature

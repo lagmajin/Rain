@@ -3,7 +3,7 @@ from storm_cloud import Cloud,SHAPE,F,cp,np
 from scipy.fft import dstn,idstn
 
 class Storm(Cloud):
-    def __init__(self,seed=41,efficiency=1.,droplets=False,cs=0.,sublimation=False,convection=False,amr=False,two_way=False,composite=False,cold_pool=False,cape=False,lapse=6.6,surface_rh=.78,history=False,edge=0.,unified=False,conservative=False,padding=0,inflow_rh=None):
+    def __init__(self,seed=41,efficiency=1.,droplets=False,cs=0.,sublimation=False,convection=False,amr=False,two_way=False,composite=False,cold_pool=False,cape=False,lapse=6.6,surface_rh=.78,history=False,edge=0.,unified=False,conservative=False,padding=0,inflow_rh=None,ground_charge=False):
         if cs<0 or not np.isfinite(cs) or (cs and not droplets):
             raise ValueError("cs requires a finite nonnegative coefficient and droplet bins")
         self.cs,self.sublimation=cs,sublimation
@@ -20,6 +20,12 @@ class Storm(Cloud):
             self.set_sounding(*profile(self.shape[1],lapse,surface_rh))
             if history:self.init_history(self.sounding)
         if droplets:self.bins,self.next_bins=cp.zeros_like(self.q),cp.zeros_like(self.q)
+        self.ground_charge=ground_charge
+        self.wet=self.wet_tmp=self.ground=np.uint64(0)
+        if ground_charge:
+            if not cold_pool:raise ValueError("ground charge needs precipitation")
+            self.wet,self.wet_tmp=[cp.zeros(self.shape+(2,),F) for _ in range(2)]
+            self.ground=cp.zeros((self.shape[0],self.shape[2],2),F)
         self.cold_pool=cold_pool
         self.rain=np.uint64(0)
         self.cooling=self.supply=1.
@@ -81,6 +87,7 @@ class Storm(Cloud):
         self.updated=cp.empty_like(self.q)
 
     def step(self,latent=1.2,wind=.34):
+        self.wind=F(wind)
         if self.through and not 0<=wind<=.65:raise ValueError("through-flow wind must be in [0,.65]")
         if isinstance(self.reserve,cp.ndarray):
             self.call('recharge',self.reserve,self.v,n=self.reserve.size)
@@ -94,7 +101,7 @@ class Storm(Cloud):
         super().step(latent,wind)
         if self.sublimation:
             self.call('sublimate',self.q,self.ice,F(latent),self.profile,self.thermal,self.env)
-        self.call('mixed',self.v,self.q,self.ice,self.tmpice,F(self.efficiency),self.bins,self.rain,self.profile,self.thermal,self.env)
+        self.call('mixed',self.v,self.q,self.ice,self.tmpice,F(self.efficiency),self.bins,self.rain,self.profile,self.thermal,self.env,self.wet)
         self.ice,self.tmpice=self.tmpice,self.ice
         for axis in range(3):
             self.call('transport',self.v,self.ice,self.tmpice,np.int32(axis))
@@ -107,7 +114,8 @@ class Storm(Cloud):
     def precipitation(self,latent):
         for axis in range(3):
             for _ in range(2):
-                self.call('rain_flux',self.v,self.rain,self.rain_tmp,np.int32(axis),self.runoff)
+                self.call('rain_flux',self.v,self.rain,self.rain_tmp,np.int32(axis),self.runoff,self.wet,self.wet_tmp,self.ground)
+                self.wet,self.wet_tmp=self.wet_tmp,self.wet
                 self.rain,self.rain_tmp=self.rain_tmp,self.rain
         self.call('rain_exchange',self.q,self.v,self.rain,self.cold,self.cold_tmp,
                   F(latent),F(self.cooling),F(self.supply),self.source,self.origin,self.parcels,self.env,np.int32(self.unified))
@@ -201,6 +209,7 @@ class Storm(Cloud):
 
     def field(self):
         charge=self.ice[...,2]+self.ice[...,3]
+        if self.ground_charge:charge+=self.wet[...,0]+self.wet[...,1]
         a=charge.reshape(self.shape[0]//4,4,28,4,self.shape[2]//4,4).mean(axis=(1,3,5)).get()
         lam=sum((2-2*np.cos(np.pi*np.arange(1,n+1)/(n+1))).reshape([-1 if j==i else 1 for j in range(3)]) for i,n in enumerate(a.shape))
         phi=idstn(dstn(a,type=1)*16/lam,type=1)
@@ -242,9 +251,12 @@ class Storm(Cloud):
         dist=dist.repeat(4,0).repeat(4,1).repeat(4,2)
         weight=cp.exp(-.5*(dist/17)**2)
         totals=(self.ice[...,2:]*weight[...,None]).sum((0,1,2),dtype=cp.float64)
+        if self.ground_charge:totals+=(self.wet*weight[...,None]).sum((0,1,2),dtype=cp.float64)
         amount=.9*min(abs(float(totals[0])),abs(float(totals[1])))
         if amount<=1e-6:return None
-        self.ice[...,2:] *= 1-weight[...,None]*(amount/cp.abs(totals))
+        depletion=1-weight[...,None]*(amount/cp.abs(totals))
+        self.ice[...,2:] *= depletion
+        if self.ground_charge:self.wet*=depletion
         from scipy.ndimage import gaussian_filter
         near=gaussian_filter(dist.get(),1.6)
         self.flash[:]=cp.asarray(4*np.exp(-near/7)+.32*np.exp(-near/21))
@@ -252,11 +264,11 @@ class Storm(Cloud):
         return segments,amount
 
 
-def render(out,frames=360,seed=41,threshold=.034,neural=False,pressure="j20",classic=False,droplets=False,cs=0.,sublimation=False,convection=False,amr=False,two_way=False,composite=False,cold_pool=False,cape=False,lapse=6.6,surface_rh=.78,history=False,edge=0.,unified=False,conservative=False,padding=0,inflow_rh=None,cut_at=None):
+def render(out,frames=360,seed=41,threshold=.034,neural=False,pressure="j20",classic=False,droplets=False,cs=0.,sublimation=False,convection=False,amr=False,two_way=False,composite=False,cold_pool=False,cape=False,lapse=6.6,surface_rh=.78,history=False,edge=0.,unified=False,conservative=False,padding=0,inflow_rh=None,cut_at=None,follow=False,ground_charge=False):
     import subprocess
     from scipy.io import wavfile
     from lightning_thunder import pressure_sources,thunder
-    s=Storm(seed,droplets=droplets,cs=cs,sublimation=sublimation,convection=convection,amr=amr,two_way=two_way,composite=composite,cold_pool=cold_pool,cape=cape,lapse=lapse,surface_rh=surface_rh,history=history,edge=edge,unified=unified,conservative=conservative,padding=padding,inflow_rh=inflow_rh)
+    s=Storm(seed,droplets=droplets,cs=cs,sublimation=sublimation,convection=convection,amr=amr,two_way=two_way,composite=composite,cold_pool=cold_pool,cape=cape,lapse=lapse,surface_rh=surface_rh,history=history,edge=edge,unified=unified,conservative=conservative,padding=padding,inflow_rh=inflow_rh,ground_charge=ground_charge)
     if unified or conservative:history=droplets=True
     s.sculpt=not classic
     if pressure!="j20":
@@ -272,6 +284,10 @@ def render(out,frames=360,seed=41,threshold=.034,neural=False,pressure="j20",cla
     video=out.with_suffix('.silent.mp4')
     ff=subprocess.Popen(['ffmpeg','-loglevel','error','-y','-f','rawvideo','-pix_fmt','rgb24',
         '-s','1280x720','-r','30','-i','-','-c:v','libx264','-crf','16','-pix_fmt','yuv420p',str(video)],stdin=subprocess.PIPE)
+    if follow:
+        from cloud_window import FrontExperiment
+        if cut_at is not None:raise ValueError("follow uses automatic cutoff")
+        experiment=FrontExperiment(s,True)
     events=[]
     log=[]
     size_log=[]
@@ -285,6 +301,9 @@ def render(out,frames=360,seed=41,threshold=.034,neural=False,pressure="j20",cla
             event=s.discharge(threshold)
             if event is not None:
                 age=0
+                if follow:
+                    dz,dx=experiment.window.offset
+                    event=(event[0]+[dz,0,dx],event[1])
                 events.append((i,*event))
             if droplets:
                 sizes=s.bins.sum((0,1,2),dtype=cp.float64).get()
@@ -292,6 +311,9 @@ def render(out,frames=360,seed=41,threshold=.034,neural=False,pressure="j20",cla
                 size_log.append([s.time,*sizes,sizes.sum()/max(area,1e-20)])
             log.append([s.time,s.field()[1].max(),float(s.q[...,2].sum()),*s.ice.sum((0,1,2),dtype=cp.float64).get()])
         power=[1.,.16,.035][age] if age<3 else 0.
+        if follow:
+            experiment.update(s)
+            s.view=experiment.camera-experiment.window.offset
         ff.stdin.write(s.render(1280,720,-.22+i*.0008,power).tobytes())
         age+=1
     # Keep moving the camera during the acoustic tail, holding the last state.
@@ -300,6 +322,7 @@ def render(out,frames=360,seed=41,threshold=.034,neural=False,pressure="j20",cla
         ff.stdin.write(s.render(1280,720,-.22+(frames+j)*.0008,power).tobytes())
         age+=1
     ff.stdin.close()
+    if follow:experiment.save(out)
     if ff.wait():raise RuntimeError('video')
     np.savetxt(out.with_suffix('.csv'),log,delimiter=',',header='step,E_after,liquid,ice,graupel,positive,negative')
     if droplets:
@@ -349,4 +372,6 @@ if __name__=='__main__':
     ap.add_argument("--padding",type=int,default=0)
     ap.add_argument("--inflow-rh",type=float,help="open x faces with prescribed surface RH")
     ap.add_argument("--cut-at",type=int,help="stop surface forcing and restore ambient inlet after N updates")
+    ap.add_argument("--follow",action="store_true")
+    ap.add_argument("--ground-charge",action="store_true")
     render(**vars(ap.parse_args()))
