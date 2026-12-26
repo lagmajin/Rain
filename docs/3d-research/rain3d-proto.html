@@ -503,6 +503,14 @@ void main(){
     baseSlope+=basin*(bankWave/.12);
     vec2 waveSlope=rip.xy*(.87+.62*pdep+.99*cap.x+.56*fetch.y);
     vec2 wob=waveSlope*inversesqrt(1.+1.08*dot(waveSlope,waveSlope))+baseSlope;
+    // Capillary detail moves continuously in world space. Fade before
+    // subpixel wavelengths can flicker, especially at grazing incidence.
+    float footprint=max(length(dFdx(hit.xz)),length(dFdy(hit.xz)));
+    float detail=facetMask*(1.-smoothstep(.008,.036,footprint));
+    vec2 phaseUV=hit.xz+.009*fetch+.004*waveSlope;
+    vec2 facets=vec2(n(phaseUV*vec2(38.,54.)+uT*vec2(7.1,-2.8)),
+                     n(phaseUV.yx*vec2(43.,32.)+uT*vec2(3.6,6.3)))-.5;
+    wob+=facets*detail*(.85*windStrength+.72*min(1.,length(waveSlope)));
     // far road: puddles blend into one wet sheen, so hard blotches do not pile up at the horizon
     puddle=mix(0.55,puddle,exp(-dist/55.0));
     float bare=clamp(1.0-puddle-film*0.75,0.0,1.0);
@@ -579,6 +587,10 @@ void main(){
       wsum+=weight;
     }
     refl/=wsum;
+    // Break bright regions with local slope changes, retaining dark troughs.
+    float sparkle=dot(facets,vec2(.68,.92))+.31*wob.y;
+    float contrast=detail*smoothstep(.018,.15,dot(refl,vec3(.2126,.7152,.0722)));
+    refl*=mix(1.,clamp(.84+1.45*sparkle,.22,1.95),contrast);
     vec3 wetN=normalize(vec3(wob.x*.12+roadSlope.x*.22*(1.-.75*puddle),1.,wob.y*.12+roadSlope.y*.22*(1.-.75*puddle)));
     float cosT=clamp(-dot(d,wetN),0.,1.);
     float F=0.02+0.98*pow(1.-cosT,5.0);
@@ -1689,7 +1701,11 @@ window.rainWaterMM3=()=>{
   const glass={drops:l.live*unit,film:(l.film+l.pending)*unit,transfer,
     runoff:l.exited*unit,evaporated:l.evaporated*unit,expired:l.expired*unit,discarded:l.discarded*unit};
   const glassResidual=w.glassInput-Object.values(glass).reduce((a,b)=>a+b,0);
-  return {...w,roadRain:w.rain,rain:w.rain+w.glassInput,glass,glassResidual,
+  const basin=pool?.setup?.budget();
+  const outsideGrid=basin?w.offGrid:w.road;
+  const stored=basin?(basin.insideL+basin.outsideL-basin.initialL)*1e6:0;
+  const combinedResidual=w.rain-outsideGrid-stored-w.air-w.wall+glassResidual;
+  return {combinedResidual,stored,outsideGrid,...w,roadRain:w.rain,rain:w.rain+w.glassInput,glass,glassResidual,
     roadResidual:w.residual,residual:w.residual+glassResidual};
 };
 window.rainPollutionUg=()=>pollution.read(particleSolver.committedIndex,surfaceState.grime);

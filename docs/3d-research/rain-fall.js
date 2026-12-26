@@ -417,7 +417,7 @@ void main(){
       if(fluid)fluid.restore(entry.wind);
       windModel.mist?.restore(entry.mist);rainVolume?.restore(entry.density);windModel.branches?.restore(entry.branches);
       windModel.fragments?.restore(entry.fragments);
-      if(pool)pool.restore(entry.pool);waterBudget.restore(entry.volume);pollution.restore(entry.pollution,index);
+      waterBudget.restore(entry.volume);if(pool)pool.restore(entry.pool);pollution.restore(entry.pollution,index);
       // Pool wind reconstruction uses a fullscreen shader during restore.
       gl.bindVertexArray(vao);gl.useProgram(program);
       tick=start;
@@ -537,7 +537,7 @@ void main(){
   float radius=clamp(hw*1.38*diffuse,1.55,5.2);
   float cap=radius*(3.2+1.4*aParam.z)*mix(1.,.82+.36*dropHash(seed+109u),${dropVariety.toFixed(3)});
   float path=cap*(1.0-exp(-len/cap));
-  energy*=clamp(hw/radius,0.48,1.)*min(1.65,(len+radius)/(path+radius));
+  energy*=clamp(hw/radius,0.48,1.)*sqrt((path+radius)/(len+radius));
   hw=radius;
   pt=ph-dir*(path+radius);
   ph+=dir*radius;`}
@@ -567,6 +567,9 @@ void main(){
   }
   vAux=${AUX_RAIN.toFixed(2)}*aux;
   vAuxC=aux>1e-6?auxC/aux:vec3(1.0,0.70,0.42);
+  // Projected dwell time matters most away from direct illumination.
+  float fast=smoothstep(2.,11.,len/max(hw,.5));
+  vEnergy*=1.-.55*fast*(1.-smoothstep(.015,.32,vLamp+vAux));
   vY=y;
 }`;
 const rainFS=`#version 300 es
@@ -644,8 +647,10 @@ void main(){
   float retreat=smoothstep(.0,1.55,-uCam.z);
   float travel=min(length(vel)*uShutter*(.47+.17*retreat),
       ${oldStyle?'min((3.6+1.8*aParam.z)*R,24.0*dist/focal)':'min((2.0+1.3*aParam.z+1.7*retreat)*R,(15.0+6.*retreat)*dist/focal)'});
+  vec3 sight=normalize(head-uCam);
+  float sweep=length(cross(vel,sight))*uShutter;
   // Midpoint weights average to one. The leading samples carry more light.
-  vWeight=(1.65-1.30*phase)*smoothstep(.12,.36,dist)*mix(.14,1.,smoothstep(.36,1.25,dist))*smoothstep(.02,.18,head.z);
+  vWeight=mix(1.,.56,smoothstep(3.,15.,sweep/max(R,.0001)))*(1.65-1.30*phase)*smoothstep(.12,.36,dist)*mix(.14,1.,smoothstep(.36,1.25,dist))*smoothstep(.02,.18,head.z);
   ${dropShape==='off'?'float halfLen=R*(0.88+0.18*fract(aBase.w*9.37));':`
   R*=pow(solvedShape.w,-1./3.);
   float halfLen=R*solvedShape.w;`}
@@ -765,6 +770,9 @@ void main(){
   col+=spec;
   // Add premultiplied exposure samples. Suppress isolated subpixel specular spikes.
   float w=vWeight*vFog*(1.0-smoothstep(2.0,${NEAR_D.toFixed(2)},distance(uEye,vCenter)))/${DROP_SAMPLES}.0;
+  float incident=dot(texture(uScene,puv).rgb,vec3(.2126,.7152,.0722));
+  float dark=1.-smoothstep(.014,.18,incident+.4*lampW);
+  w*=1.-.58*dark;
   o=vec4(min(col,vec3(1.8))*w,w);
 }`;
 const dropCompFS=`#version 300 es

@@ -26,7 +26,15 @@ function catchmentBed(gl,heights){
   for(const key of [gl.TEXTURE_MIN_FILTER,gl.TEXTURE_MAG_FILTER])gl.texParameteri(gl.TEXTURE_2D,key,gl.NEAREST);
   return {tex};
 }
-function createWindSetup(gpu,bed,wind,spill=false){
+// Each 125 mm rain cell covers four 62.5 mm solver cells. The cumulative
+// depth is added to the reference surface, never integrated a second time.
+const waterSourceGLSL=`
+uniform highp sampler2D deposits;
+float depositedDepth(ivec2 i){
+  vec3 v=texelFetch(deposits,ivec2(33,9)+i/2,0).rgb;
+  return (v.r-v.g+v.b)/15625.;
+}`;
+function createWindSetup(gpu,bed,wind,spill=false,ledger=null){
   const {gl,program,fsVS,makeRT,bindTarget,drawFullscreen,loc}=gpu;
   const w=256,h=192,alloc=()=>makeRT(w,h,false,true),vao=gl.createVertexArray();
   let a=alloc(),b=alloc();
@@ -34,6 +42,7 @@ function createWindSetup(gpu,bed,wind,spill=false){
 precision highp float;
 precision highp sampler2D;
 uniform sampler2D history,bed,wind;
+${ledger?waterSourceGLSL:''}
 out vec4 result;
 const float dt=1./60., invDx=16.;
 struct Cell { vec4 s; float bottom; };
@@ -44,6 +53,7 @@ Cell column(ivec2 p){
   vec4 s=texelFetch(history,p,0);
   vec2 geometry=1000.*texelFetch(bed,ivec2(st*vec2(textureSize(bed,0))),0).rg;
   s.a=geometry.r;
+  s.r+=${ledger?'depositedDepth(p)':'0.'};
   return Cell(s,${spill?'geometry.g':'s.a<1.?1.e5:-s.a'});
 }
 float flux(Cell l,Cell r,float old,float tau){
@@ -68,7 +78,7 @@ vec2 stress(vec2 st){
 void main(){
   ivec2 i=ivec2(gl_FragCoord.xy),x=ivec2(1,0),z=ivec2(0,1);
   Cell cell=column(i),l=column(i-x),b=column(i-z);
-  vec4 c=cell.s;
+  vec4 c=texelFetch(history,i,0);c.a=cell.s.a;
   vec2 e=1./vec2(textureSize(history,0)),uv=gl_FragCoord.xy*e;
   vec2 ex=vec2(.5*e.x,0.),ez=vec2(0.,.5*e.y);
   float qx=flux(cell,column(i+x),c.g,stress(uv+ex).x);
@@ -87,22 +97,30 @@ void main(){
     const data=new Float32Array(w*h*4),old=gl.getParameter(gl.FRAMEBUFFER_BINDING);
     gl.bindFramebuffer(gl.FRAMEBUFFER,a.fbo);gl.readPixels(0,0,w,h,gl.RGBA,gl.FLOAT,data);
     gl.bindFramebuffer(gl.FRAMEBUFFER,old);
-    let initial=0,inside=0,outside=0,minimum=Infinity;
+    const source=ledger?.().depths();
+    let initial=0,inside=0,outside=0,minimum=Infinity,net=0;
     for(let i=0;i<data.length;i+=4){
-      const depth=data[i]+data[i+3];
+      const cell=i/4;
+      const added=source?source[Math.floor(cell%w/2)+128*Math.floor(cell/(2*w))]:0;
+      net+=added;
+      const depth=data[i]+data[i+3]+added;
       initial+=data[i+3];
       if(data[i+3]>0)inside+=depth;else outside+=depth;
       minimum=Math.min(minimum,depth);
     }
     // 1 mm over 1 m² is 1 litre. Cells measure 1/16 m on both axes.
     return {initialL:initial/256,insideL:inside/256,outsideL:outside/256,
-            residualL:(inside+outside-initial)/256,minDepthMM:minimum};
+            rainNetL:net/256,residualL:(inside+outside-initial-net)/256,minDepthMM:minimum};
   }
   return {budget,get field(){return a;},step(){
     gl.disable(gl.RASTERIZER_DISCARD);gl.bindVertexArray(vao);bindTarget(b);gl.useProgram(solve);
     for(const [key,unit,rt] of [['history',0,a],['bed',1,bed],['wind',2,wind]]){
       gl.activeTexture(gl.TEXTURE0+unit);gl.bindTexture(gl.TEXTURE_2D,rt.tex);
       gl.uniform1i(loc(solve,key),unit);
+    }
+    if(ledger){
+      gl.activeTexture(gl.TEXTURE3);gl.bindTexture(gl.TEXTURE_2D,ledger().texture);
+      gl.uniform1i(loc(solve,'deposits'),3);
     }
     drawFullscreen();[a,b]=[b,a];gl.activeTexture(gl.TEXTURE0);
   },snapshot(){const dst=alloc();copy(a,dst);return dst;},restore(src){copy(src,a);},
@@ -193,6 +211,7 @@ precision highp float;
 precision highp sampler2D;
 in vec2 vUv;out vec2 o;
 uniform sampler2D initial,level;
+${waterSourceGLSL}
 void main(){
   vec2 st=(${origin}+vUv*${size}-vec2(-8.,1.))/vec2(16.,12.);
   vec2 p=st*vec2(textureSize(level,0))-.5;
@@ -202,6 +221,7 @@ void main(){
                   texelFetch(level,clamp(i+ivec2(1,0),ivec2(0),mx),0).r,f.x),
               mix(texelFetch(level,clamp(i+ivec2(0,1),ivec2(0),mx),0).r,
                   texelFetch(level,clamp(i+ivec2(1),ivec2(0),mx),0).r,f.x),f.y);
+  h+=depositedDepth(clamp(ivec2(floor(p+.5)),ivec2(0),mx));
   float original=texture(initial,vUv).r;
   float depth=max(0.,original+.001*h);
   o=vec2(depth<.00015?0.:depth,depth-original);
@@ -209,7 +229,7 @@ void main(){
   function refreshDepth(){
     if(!wet)return;
     gl.disable(gl.RASTERIZER_DISCARD);gl.bindVertexArray(vao);bindTarget(bed);gl.useProgram(wet);
-    tex(wet,'initial',0,terrain);tex(wet,'level',1,pool.setup.field);drawFullscreen();
+    tex(wet,'initial',0,terrain);tex(wet,'level',1,pool.setup.field);tex(wet,'deposits',2,{tex:waterBudget.texture});drawFullscreen();
     gl.bindFramebuffer(gl.FRAMEBUFFER,null);
   }
   const transported=windMap&&alloc();
@@ -356,7 +376,7 @@ if(pool&&finePool){
 if(pool&&windMap){
   const {snapshot,restore,free}=pool;
   const basin=soil&&spill&&windSetup?catchmentBed(gl,soil):pool.terrain;
-  const setup=pool.setup=windSetup?createWindSetup(gpu,basin,windMap,spill):null;
+  const setup=pool.setup=windSetup?createWindSetup(gpu,basin,windMap,spill,()=>waterBudget):null;
   pool.snapshot=()=>[snapshot(),setup?.snapshot()];
   pool.restore=([waves,level])=>{restore(waves);setup?.restore(level);pool.refreshDepth();pool.near?.refreshDepth();refreshWind();};
   pool.free=([waves,level])=>{free(waves);setup?.free(level);};
@@ -466,6 +486,12 @@ void main(){ivec2 i=ivec2(gl_FragCoord.xy);o=texelFetch(a,i,0)+texelFetch(b,i,0)
     const data=new Float32Array(w*h*4),sum=[0,0,0,0];
     gl.bindFramebuffer(gl.FRAMEBUFFER,total.fbo);gl.readPixels(0,0,w,h,gl.RGBA,gl.FLOAT,data);
     gl.bindFramebuffer(gl.FRAMEBUFFER,null);
+    let outsideGrid=0;
+    for(let y=0;y<h-1;y++)for(let x=0;x<w;x++){
+      if(x>=33&&x<161&&y>=9&&y<105)continue;
+      const i=4*(y*w+x);
+      outsideGrid+=data[i]-data[i+1]+data[i+2];
+    }
     let glassInput=0;
     for(let i=0;i<data.length-4*w;i++)sum[i%4]+=data[i];
     for(let i=data.length-4*w;i<data.length;i+=4)glassInput+=data[i];
@@ -474,9 +500,19 @@ void main(){ivec2 i=ivec2(gl_FragCoord.xy);o=texelFetch(a,i,0)+texelFetch(b,i,0)
     let air=0;
     for(let i=0;i<a.length;i+=12)if(a[i+11]===0)air+=Math.PI/6*a[i+7]**3;
     const [rain,lift,returned,wall]=sum,road=rain-lift+returned;
-    return {direct,rain,glassInput,lift,returned,road,air,wall,residual:rain-road-air-wall};
+    return {direct,rain,offGrid:outsideGrid,glassInput,lift,returned,road,air,wall,residual:rain-road-air-wall};
   }
-  return {read,step,get texture(){return total.tex;},
+  function depths(){
+    const data=new Float32Array(128*96*4),old=gl.getParameter(gl.FRAMEBUFFER_BINDING);
+    gl.bindFramebuffer(gl.FRAMEBUFFER,total.fbo);
+    gl.readPixels(33,9,128,96,gl.RGBA,gl.FLOAT,data);
+    gl.bindFramebuffer(gl.FRAMEBUFFER,old);
+    return Float64Array.from({length:128*96},(_,j)=>{
+      const i=j*4;
+      return (data[i]-data[i+1]+data[i+2])/15625;
+    });
+  }
+  return {read,step,depths,get texture(){return total.tex;},
     snapshot(){const dst=alloc();copy(total,dst);return dst;},
     restore(src){copy(src,total);},
     free(rt){gl.deleteFramebuffer(rt.fbo);gl.deleteTexture(rt.tex);}

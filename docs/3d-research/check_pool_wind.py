@@ -18,7 +18,13 @@ probe = """()=>{
     for(let j=0;j<a.length;j+=4)mean+=a[j];
     return mean/(m.w*m.h);
   };
-  const air=[drift(1),drift(3.3),drift(1)];
+  const balances=[];
+  const measure=t=>{
+    const velocity=drift(t), w=window.rainWaterMM3();
+    balances.push([w.stored,w.outsideGrid,w.combinedResidual,pool.setup.budget().minDepthMM]);
+    return velocity;
+  };
+  const air=[measure(1),measure(3.3),measure(1)];
   const trial=(model,rate,cells)=>{
     const {w,h}=model.surface;
     const depth=makeRT(w,h,true);
@@ -94,7 +100,7 @@ probe = """()=>{
     }
     return [run(0,10),run(.18,120),run(0,480)];
   };
-  return {shore:shore(),basin:basin(),air,far:trial(pool,60,64),near:trial(pool.near,120,96)};
+  return {balances,shore:shore(),basin:basin(),air,far:trial(pool,60,64),near:trial(pool.near,120,96)};
 }"""
 
 if __name__=='__main__':
@@ -107,6 +113,9 @@ if __name__=='__main__':
         page.goto(url+'?mode=storm&bg=misty_pines&showmesh=1&occupancy=texture&windMode=neural&controls=0',timeout=240000)
         result=page.evaluate(probe)
         print(result)
+        first,peak,replay=result['balances']
+        assert 0<first[0]<peak[0] and abs(first[0]-replay[0])<1
+        assert all(off>0 and abs(err)<1 and low>=-1e-5 for _,off,err,low in result['balances'])
         rest,surge,recovery=result['shore']
         assert rest['outsideL']==0 and surge['outsideL']>.01
         assert recovery['outsideL']<surge['outsideL']
