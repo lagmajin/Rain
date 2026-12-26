@@ -5,7 +5,72 @@ function rainFacetGain(wind){
   return Math.min(1.5,Math.pow(ratio,.78));
 }
 
-function createRainWater({finePool=false,storm=false,airField=null,
+// Closed-basin wind setup. R is displacement in mm, GB are east/north
+// face discharges (mm m/s). A stores the original wet depth in mm.
+// Each face is evaluated in the same order from both cells. Its donor
+// may spend at most a quarter of its remaining column per step.
+function createWindSetup(gpu,bed,wind){
+  const {gl,program,fsVS,makeRT,bindTarget,drawFullscreen,loc}=gpu;
+  const w=256,h=192,alloc=()=>makeRT(w,h),vao=gl.createVertexArray();
+  let a=alloc(),b=alloc();
+  const solve=program(fsVS,`#version 300 es
+precision highp float;
+precision highp sampler2D;
+uniform sampler2D history,bed,wind;
+out vec4 result;
+const float dt=1./60., invDx=16.;
+vec4 column(ivec2 p){
+  if(any(lessThan(p,ivec2(0)))||any(greaterThanEqual(p,textureSize(history,0))))return vec4(0.);
+  vec2 st=(vec2(p)+.5)/vec2(textureSize(history,0));
+  vec4 s=texelFetch(history,p,0);
+  s.a=1000.*textureLod(bed,st,0.).r;
+  return s;
+}
+float flux(vec4 l,vec4 r,float old,float tau){
+  if(min(l.a,r.a)<1.)return 0.;
+  float hl=max(0.,l.a+l.r),hr=max(0.,r.a+r.r);
+  float depth=clamp(.5*(hl+hr),.5,60.);
+  float q=old+dt*(tau-9.81*.001*depth*(r.r-l.r)*invDx);
+  q/=1.+dt*(1.6+15./depth+5.*abs(old)/depth);
+  return clamp(q,-.245*hr/(dt*invDx),.245*hl/(dt*invDx));
+}
+vec2 stress(vec2 st){
+  vec4 u=textureLod(wind,st,0.);
+  // Recover speed from the bounded drift model. Effective stress gain
+  // includes unresolved surface roughness; not a calibrated drag law.
+  vec2 v=u.xy/max(.009,.026-.061*length(u.xy));
+  return .015*v*length(v)*(1.+.55*u.a);
+}
+void main(){
+  ivec2 i=ivec2(gl_FragCoord.xy),x=ivec2(1,0),z=ivec2(0,1);
+  vec4 c=column(i);
+  if(c.a<1.){result=vec4(0.);return;}
+  vec4 l=column(i-x),b=column(i-z);
+  vec2 e=1./vec2(textureSize(history,0)),uv=gl_FragCoord.xy*e;
+  vec2 ex=vec2(.5*e.x,0.),ez=vec2(0.,.5*e.y);
+  float qx=flux(c,column(i+x),c.g,stress(uv+ex).x);
+  float qz=flux(c,column(i+z),c.b,stress(uv+ez).y);
+  float incoming=flux(l,c,l.g,stress(uv-ex).x)+flux(b,c,b.b,stress(uv-ez).y);
+  result=vec4(c.r+dt*invDx*(incoming-qx-qz),qx,qz,c.a);
+}`);
+  function copy(src,dst){
+    gl.bindFramebuffer(gl.FRAMEBUFFER,src.fbo);gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D,dst.tex);
+    gl.copyTexSubImage2D(gl.TEXTURE_2D,0,0,0,0,0,w,h);
+    gl.bindFramebuffer(gl.FRAMEBUFFER,null);
+  }
+  return {get field(){return a;},step(){
+    gl.disable(gl.RASTERIZER_DISCARD);gl.bindVertexArray(vao);bindTarget(b);gl.useProgram(solve);
+    for(const [key,unit,rt] of [['history',0,a],['bed',1,bed],['wind',2,wind]]){
+      gl.activeTexture(gl.TEXTURE0+unit);gl.bindTexture(gl.TEXTURE_2D,rt.tex);
+      gl.uniform1i(loc(solve,key),unit);
+    }
+    drawFullscreen();[a,b]=[b,a];gl.activeTexture(gl.TEXTURE0);
+  },snapshot(){const dst=alloc();copy(a,dst);return dst;},restore(src){copy(src,a);},
+    free(rt){gl.deleteFramebuffer(rt.fbo);gl.deleteTexture(rt.tex);}};
+}
+
+function createRainWater({finePool=false,storm=false,airField=null,windSetup=true,
   gpu,roadNoise,roadSurface,PUD_LO,PUD_HI,impactGLSL,paramBuf,COUNT,
   secondaryWaves,sprayCount,poolWaves,diameters,groundDepthTexture
 }){
@@ -180,7 +245,7 @@ void main(){
   }
   return {bed,windMap,propagate,get surface(){return a;},
     step(t,buf,beads,t0=t-1/60){
-      if(!finePool)refreshWind();
+      if(!finePool){refreshWind();pool.setup?.step();}
       gl.disable(gl.RASTERIZER_DISCARD);
       // Two half steps keep the Courant number below the 2D stability limit.
       if(finePool){
@@ -219,8 +284,11 @@ if(pool&&finePool){
   pool.free=([far,local])=>{base.free(far);near.free(local);};
 }
 if(pool&&windMap){
-  const restore=pool.restore;
-  pool.restore=src=>{restore(src);refreshWind();};
+  const {snapshot,restore,free}=pool;
+  const setup=pool.setup=windSetup?createWindSetup(gpu,pool.bed,windMap):null;
+  pool.snapshot=()=>[snapshot(),setup?.snapshot()];
+  pool.restore=([waves,level])=>{restore(waves);setup?.restore(level);refreshWind();};
+  pool.free=([waves,level])=>{free(waves);setup?.free(level);};
 }
 // Interleaved xyz/birth, velocity/diameter, and last xz/time/down-speed.
 // A return is an event, never a new source of spray.
@@ -565,11 +633,11 @@ vec3 throughMist(vec3 color,vec3 origin,vec3 ray,float depth){
     sum+=mix(rho.y,rho.x,mistTime);
   }
   // Soft limit for overlapping plumes.
-  float opacity=.068*(1.-exp(-mistGain*sum*ds/.068));
-  return mix(color,vec3(.081,.098,.12),opacity);
+  float opacity=.125*(1.-exp(-mistGain*sum*ds/.125));
+  return mix(color,vec3(.124,.149,.18),opacity);
 }`;
 
-function createImpactMist({gpu,fluid,diameters,paramBuf,COUNT,amount}){
+function createImpactMist({gpu,fluid,soil=null,diameters,paramBuf,COUNT,amount}){
   if(!fluid||!amount)return null;
   const {gl,program,fsVS,makeRT,bindTarget,drawFullscreen,loc}=gpu;
   const vao=gl.createVertexArray(),source=makeRT(96,96,true);
@@ -599,7 +667,7 @@ precision highp float;
 precision highp int;
 ${fluid.sampleGLSL}
 ${mistSampleGLSL}
-uniform highp sampler2D history,source;
+uniform highp sampler2D history,source,soilBed;
 uniform vec3 prevailing;
 out vec2 result;
 void main(){
@@ -609,12 +677,21 @@ void main(){
   ${fluid.bounded?'if(inBuilding(p)){result=vec2(0.);return;}':''}
   vec3 v=windFluctuation(p)${fluid.bounded?'':'+prevailing'};
   // Short upward ejection at the surface. Above it the field carries the mist.
-  v.y+=.54*exp(-p.y*7.)-.045;
+  float base=0.;
+  ${soil?`vec2 uv=(p.xz-vec2(-8.,1.))/vec2(16.,12.);
+  if(all(greaterThanEqual(uv,vec2(0.)))&&all(lessThanEqual(uv,vec2(1.))))
+    base=dot(textureLod(soilBed,uv,0.).rg,vec2(1.));`:''}
+  float altitude=p.y-base;
+  if(altitude<-.03125){result=vec2(0.);return;}
+  float ejection=exp(-max(0.,altitude)*7.);
+  v.y+=.67*ejection-.055;
+  // A thin cloud of fine spray sees faster air a little above the bed.
+  v.xz=mix(v.xz,windFluctuation(p+vec3(0.,.16,0.)).xz,.48*ejection);
   float dt=1./${fluid.hz}.;
   vec3 from=p-v*dt;
   float advected=mistSample(history,from).r;
   ${fluid.bounded?'if(inBuilding(from)||inBuilding(.5*(from+p)))advected=0.;':''}
-  float injection=texelFetch(source,xz,0).r*exp(-p.y*11.);
+  float injection=texelFetch(source,xz,0).r*exp(-max(0.,altitude)*14.);
   result=vec2(advected*exp(-dt*2.45)+injection,texelFetch(history,pixel,0).r);
 }`);
   function step(t,wind,drops){
@@ -629,6 +706,10 @@ void main(){
     gl.drawArrays(gl.POINTS,0,COUNT);
     bindTarget(b);gl.useProgram(update);fluid.bind(update);
     gl.uniform3fv(loc(update,'prevailing'),wind);
+    if(soil){
+      gl.activeTexture(gl.TEXTURE10);gl.bindTexture(gl.TEXTURE_2D,soil);
+      gl.uniform1i(loc(update,'soilBed'),10);
+    }
     for(const [name,u,rt] of [['history',0,a],['source',1,source]]){
       gl.activeTexture(gl.TEXTURE0+u);gl.bindTexture(gl.TEXTURE_2D,rt.tex);
       gl.uniform1i(loc(update,name),u);
@@ -644,7 +725,7 @@ void main(){
   }
   return {step,get field(){return a;},bind(p,t){
     gl.activeTexture(gl.TEXTURE3);gl.bindTexture(gl.TEXTURE_2D,a.tex);
-    gl.uniform1i(loc(p,'uMist'),3);gl.uniform1f(loc(p,'mistGain'),amount*.10);
+    gl.uniform1i(loc(p,'uMist'),3);gl.uniform1f(loc(p,'mistGain'),amount*.19);
     gl.uniform1f(loc(p,'mistTime'),t*fluid.hz-Math.floor(t*fluid.hz+1e-8));
     gl.activeTexture(gl.TEXTURE0);
   },snapshot(){const dst=alloc();copy(a,dst);return dst;},

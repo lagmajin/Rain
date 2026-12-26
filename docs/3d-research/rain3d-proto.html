@@ -331,7 +331,14 @@ vec3 skyCol(vec3 d){
   base+=vec3(.009,.006,.004)*exp(-max(d.y,0.)*16.0);
   return base;
 }
-uniform highp sampler2D uImpacts,uPool,uNearPool;
+uniform highp sampler2D uImpacts,uPool,uNearPool,uSetup;
+uniform bool hasSetup;
+float levelAt(vec2 xz){
+  vec2 st=(xz-vec2(-8.,1.))/vec2(16.,12.);
+  if(!hasSetup||any(lessThan(st,vec2(0.)))||any(greaterThan(st,vec2(1.))))return 0.;
+  vec4 s=textureLod(uSetup,st,0.);
+  return .001*clamp(s.r,-s.a,24.);
+}
 ${surfaceGLSL}
 uniform bool multiScatter;
 vec3 indirectAt(vec3 p){
@@ -419,10 +426,15 @@ void main(){
     if(groundT<12.){
       for(int j=0;j<2;j++){
         vec2 bed=texture(uGroundDepth,(hit.xz-vec2(-8.,1.))/vec2(16.,12.)).rg;
-        groundT=(bed.x+bed.y-eye.y)/d.y;
+        groundT=(bed.x+bed.y+levelAt(hit.xz)-eye.y)/d.y;
         hit=eye+d*groundT;
       }
     }`:''}
+    ${naturalSoil?'':`
+    if(hasSetup&&groundT<15.){
+      groundT=(levelAt(hit.xz)-eye.y)/d.y;
+      hit=eye+d*groundT;
+    }`}
     float dist=groundT;
     depthV=groundT;
     ${roadSurface}
@@ -438,6 +450,9 @@ void main(){
     grain=clamp(grain-12.*length(soilSlope),0.,1.);
     float rainMM=texelFetch(uPollution,clamp(ivec2((hit.xz+vec2(12.,0.))*8.)+1,ivec2(0),ivec2(193,241)),0).g/15625.;
     pn+=.04*smoothstep(.0,.018,rainMM);`:''}
+    float liftWater=levelAt(hit.xz);
+    ${naturalSoil?'terrainDepth=max(0.,terrainDepth+liftWater);':''}
+    pn+=liftWater*6.25;
     vec2 roadUV=hit.xz/2.1;
     vec2 roadSlope=vec2(0.);
     if(uRoadMaterial>.5){
@@ -474,6 +489,18 @@ void main(){
     float facetMask=(.24+.76*max(puddle,.94*film))*resolved;
     float windStrength=(.65+.36*gust)*(.95+.51*fetch.x)*${rainFacetGain(WIND).toFixed(6)};
     vec2 baseSlope=((cap+1.08*small)*windStrength+mslope*.092+fetch*.082)*facetMask;
+    // Spatial derivative of the displaced interface in world metres.
+    // The reflection shader converts its slope units to normals by .12.
+    vec2 dxs=vec2(.046,0.),dzs=dxs.yx;
+    vec2 basin=vec2(levelAt(hit.xz-dxs)-levelAt(hit.xz+dxs),
+                    levelAt(hit.xz-dzs)-levelAt(hit.xz+dzs))/.092;
+    float bankWave=resolved*max(puddle,.65*film);
+    float swept=smoothstep(.00015,.0028,abs(liftWater))*bankWave;
+    float rim=smoothstep(.003,.032,length(basin))*bankWave;
+    // The broad depression is smoother at its bottom. Steep sides
+    // break the reflection into small facets with the local wind.
+    baseSlope*=1.+.74*rim-.38*swept*(1.-rim);
+    baseSlope+=basin*(bankWave/.12);
     vec2 waveSlope=rip.xy*(.87+.62*pdep+.99*cap.x+.56*fetch.y);
     vec2 wob=waveSlope*inversesqrt(1.+1.08*dot(waveSlope,waveSlope))+baseSlope;
     // far road: puddles blend into one wet sheen, so hard blotches do not pile up at the horizon
@@ -517,6 +544,16 @@ void main(){
     vec4 clip=uVPM*vec4(hit,1.0);
     vec2 ruv=clip.xy/clip.w*0.5+0.5;
     ruv+=wob*vec2(mix(.010,.024,puddle),mix(.006,.014,puddle));
+    // Project the difference in reflected direction a few metres
+    // along the ray. Fade it for very shallow viewing angles.
+    if(bankWave>0.&&hasSetup){
+      vec3 bankN=normalize(vec3(basin.x,1.,basin.y));
+      vec3 flatRay=reflect(d,vec3(0.,1.,0.));
+      vec4 displaced=uVPM*vec4(hit+reflect(d,bankN)*5.,1.);
+      vec4 flatClip=uVPM*vec4(hit+flatRay*5.,1.);
+      vec2 shift=.5*(displaced.xy/max(.1,displaced.w)-flatClip.xy/max(.1,flatClip.w));
+      ruv+=clamp(shift,vec2(-.06),vec2(.06))*bankWave*smoothstep(.06,.25,-d.y);
+    }
     // micro slope breaks the mirror image into fine irregular pieces (fades with distance)
     ruv+=mslope*0.022*bare*exp(-dist/28.0);
     // per-stone tilt: a random tilt per stone and a rounded edge bevel bend the mirror image stone by stone
@@ -555,6 +592,7 @@ void main(){
     // meniscus rim: the curved water edge catches a thin line of lamp and sky light
     col+=(vec3(.035,.042,.058)+vec3(.50,.33,.16)*(0.10*pool+0.05*poolA))*men*0.22;
     col+=vec3(.018,.023,.034)*film*0.35;
+    col*=1.+.24*swept*sign(liftWater)+.14*rim;
     // tiny aggregate glints near the lamp: grain peaks on bare wet asphalt catch the light
     float glint=smoothstep(0.68,0.84,grain)*bare*(0.20+0.80*pool);
     col+=vec3(1.0,.74,.44)*glint*0.06;
@@ -1207,6 +1245,7 @@ const windModel=createWindField({
 });
 const {fluidProfile,flowSeed,boundary,fluid,flowGLSL,rainVolume}=windModel;
 const waterModel=createRainWater({storm:STORM,
+  windSetup:physicsOptions.get('windSetup')!=='0',
   airField:physicsOptions.get('poolWind')==='0'?null:fluid,
   finePool:localWater,
   gpu,roadNoise,roadSurface,PUD_LO,PUD_HI,impactGLSL,paramBuf,COUNT,
@@ -1214,7 +1253,7 @@ const waterModel=createRainWater({storm:STORM,
 });
 const {pool,drawReturns,waterBudget}=waterModel;
 const pollution=createRainPollution({gpu,COUNT,sprayCount,diameters,paramBuf,flowTerrain});
-windModel.mist=createImpactMist({gpu,fluid,diameters,paramBuf,COUNT,amount:setting('impactMist',1,0,3)});
+windModel.mist=createImpactMist({gpu,fluid,soil:naturalSoil?groundDepthTexture:null,diameters,paramBuf,COUNT,amount:setting('impactMist',1,0,3)});
 const pineMesh=pineScene&&fluid?rainPines():null;
 if(pineMesh)windModel.branches=pineSprings(gpu,fluid,pineMesh.tips);
 const stones=pineMesh&&naturalSoil?pineStones(groundHeightSamples):null;
@@ -1384,6 +1423,11 @@ function drawBG(t,cam,reflect,reflTex,vpm,scatterPass){
   gl.useProgram(bgP);
   gl.activeTexture(gl.TEXTURE4);gl.bindTexture(gl.TEXTURE_2D,rippleRT.tex);
   gl.uniform1i(loc(bgP,'uImpacts'),4);
+  gl.uniform1i(loc(bgP,'hasSetup'),!!pool?.setup);
+  if(pool?.setup){
+    gl.activeTexture(gl.TEXTURE6);gl.bindTexture(gl.TEXTURE_2D,pool.setup.field.tex);
+    gl.uniform1i(loc(bgP,'uSetup'),6);
+  }
   if(pool){
     gl.activeTexture(gl.TEXTURE5);gl.bindTexture(gl.TEXTURE_2D,pool.surface.tex);
     gl.uniform1i(loc(bgP,'uPool'),5);

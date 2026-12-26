@@ -48,7 +48,36 @@ probe = """()=>{
       return moment/total/cells;
     });
   };
-  return {air,far:trial(pool,60,64),near:trial(pool.near,120,96)};
+  // A rectangular pool at rest with dead-flat bathymetry. Reverse the
+  // wind, then release the displaced water and check recovery.
+  const basin=()=>{
+    const bottom=makeRT(256,192,true);
+    const wind=makeRT(128,96);
+    const fill=(rt,v)=>{bindTarget(rt);gl.clearBufferfv(gl.COLOR,0,new Float32Array(v));};
+    fill(bottom,[0,0,0,0]);
+    gl.enable(gl.SCISSOR_TEST);gl.scissor(120,88,16,16);
+    gl.clearBufferfv(gl.COLOR,0,new Float32Array([.016,0,0,0]));
+    gl.disable(gl.SCISSOR_TEST);
+    const sim=createWindSetup(gpu,bottom,wind);
+    function run(speed,n){
+      fill(wind,[speed,0,0,0]);
+      for(let k=0;k<n;k++)sim.step();
+      const data=read(sim.field,120,88,16,16);
+      let mean=0,tilt=0,min=Infinity;
+      for(let i=0;i<256;i++){
+        const h=data[4*i];
+        mean+=h/256;
+        tilt+=(i%16<8?-h:h)/256;
+        min=Math.min(min,h+data[4*i+3]);
+      }
+      return [mean,tilt,min];
+    }
+    const still=run(0,12),initial=sim.snapshot();
+    const positive=run(.16,90),calm=run(0,240);
+    sim.restore(initial);sim.free(initial);
+    return [still,positive,calm,run(-.16,90)];
+  };
+  return {basin:basin(),air,far:trial(pool,60,64),near:trial(pool.near,120,96)};
 }"""
 
 if __name__=='__main__':
@@ -61,6 +90,10 @@ if __name__=='__main__':
         page.goto(url+'?mode=storm&bg=misty_pines&showmesh=1&occupancy=texture&windMode=neural&controls=0',timeout=240000)
         result=page.evaluate(probe)
         print(result)
+        still,forward,calm,back=result['basin']
+        assert still[:2]==[0,0] and forward[1]>.1 and abs(back[1]+forward[1])<.01
+        assert abs(calm[1])<.2*forward[1]
+        assert all(abs(mean)<.01 and depth>=0 for mean,_,depth in result['basin'])
         a,b,c=result['air']
         assert b<a<0 and abs(c-a)<1e-4
         for key in ['near','far']:
