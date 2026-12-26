@@ -238,7 +238,7 @@ const {motionGLSL,rainVS,rainFS,dropVS,dropFS,dropCompFS}=rainShaders({
   DROP_RAD,DROP_BOOST,DROP_MAX_PX
 });
 const {impactGLSL,rippleVS,rippleFS,sprayCount,secondaryWaves,splVS,splFS,roadNoise,roadSurface}=
-  waterShaders({diameters,interference,COUNT,physicsOptions,H,tanH,sceneGeometry,PUD_LO,groundDepth:!!groundDepthTexture,groundFallback});
+  waterShaders({storm:STORM,diameters,interference,COUNT,physicsOptions,H,tanH,sceneGeometry,PUD_LO,groundDepth:!!groundDepthTexture,groundFallback});
 // ---- fullscreen background / road / reflection / mist shader ----
 const fsVS=`#version 300 es
 precision highp float;
@@ -425,6 +425,13 @@ void main(){
     depthV=groundT;
     ${roadSurface}
     ${naturalSoil?`
+    vec2 bedUV=(hit.xz-vec2(-8.,1.))/vec2(16.,12.);
+    vec2 ex=vec2(1./128.,0.),ez=vec2(0.,1./96.);
+    vec4 banks=vec4(texture(uGroundDepth,bedUV-ex).g,texture(uGroundDepth,bedUV+ex).g,
+                    texture(uGroundDepth,bedUV-ez).g,texture(uGroundDepth,bedUV+ez).g);
+    vec2 grade=4.*(banks.yw-banks.xz);
+    float hollow=dot(banks,vec4(.25))-texture(uGroundDepth,bedUV).g;
+    float reliefLight=clamp(1.+dot(grade,vec2(-1.35,.86))-18.*hollow,.54,1.38);
     vec2 soilSlope=vec2(dFdx(hit.y),dFdy(hit.y));
     grain=clamp(grain-12.*length(soilSlope),0.,1.);
     float rainMM=texelFetch(uPollution,clamp(ivec2((hit.xz+vec2(12.,0.))*8.)+1,ivec2(0),ivec2(193,241)),0).g/15625.;
@@ -581,7 +588,9 @@ void main(){
       vec3 floorRGB=skyCol(d)*ambient;
       ${naturalSoil?`
       float shore=1.-smoothstep(4.8,8.5,dist);
-      float water=smoothstep(.001,.011,terrainDepth+.002*(grain-.5));
+      float margin=(n(hit.xz*19.+.36*mslope)-.5)*.006+.004*(grain-.5);
+      float water=smoothstep(.001,.011,terrainDepth+margin);
+      floorRGB*=mix(1.,reliefLight,shore);
       col=mix(floorRGB*(.78+.38*grain),col,shore*(.06+.88*water));
       `:`
       float shore=smoothstep(2.1,6.4,dist+abs(hit.x)*.7+sin(hit.x*5.)*.21);
@@ -1175,7 +1184,7 @@ const flowTerrain=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,flowTerrain);
 gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.NEAREST);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.NEAREST);
 gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
 gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA32F,194,242,0,gl.RGBA,gl.FLOAT,flowTerrainData);
-const waterModel=createRainWater({
+const waterModel=createRainWater({storm:STORM,
   finePool:localWater,
   gpu,roadNoise,roadSurface,PUD_LO,PUD_HI,impactGLSL,paramBuf,COUNT,
   secondaryWaves,sprayCount,poolWaves,diameters,groundDepthTexture

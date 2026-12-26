@@ -5,7 +5,7 @@ function rainFacetGain(wind){
   return Math.min(1.5,Math.pow(ratio,.78));
 }
 
-function createRainWater({finePool=false,
+function createRainWater({finePool=false,storm=false,
   gpu,roadNoise,roadSurface,PUD_LO,PUD_HI,impactGLSL,paramBuf,COUNT,
   secondaryWaves,sprayCount,poolWaves,diameters,groundDepthTexture
 }){
@@ -31,6 +31,8 @@ void main(){
   ivec2 X=ivec2(1,0),Y=X.yx;
   float change=flux(i+X,d,s.x)+flux(i-X,d,s.x)+flux(i+Y,d,s.x)+flux(i-Y,d,s.x);
   float v=s.y+9.80665*${finePool?'(96./120.)*(96./120.)':'(64./60.)*(64./60.)'}*change;
+  // Shallow margins lose momentum faster. Match damping per second at both rates.
+  ${storm?'v*=1.-'+(finePool?'.032':'.063')+'*(1.-smoothstep(.004,.016,d));':''}
   result=vec2(s.x+v,v)*decay;
 }`;
 function makePool(finePool){
@@ -78,6 +80,11 @@ void main(){
   float size=impactPower();
   float stretch=1.+.68*skew*skew;
   float radius=.013+.012*size;
+  ${storm?`
+  float seed=fract(sin(dot(impact.xyz,vec3(63.3,29.7,5.1)))*4637.);
+  stretch*=.93+.36*seed;
+  radius*=.81+.37*fract(seed*7.3);
+  skew*=.5+.92*seed;`:''}
   strength=pow(size,1.45)/sqrt(stretch);
   delta=corner*3.;
   vec2 footprint=mat2(axis,vec2(-axis.y,axis.x))*(delta*radius*vec2(stretch,1.));
@@ -277,7 +284,7 @@ void main(){ivec2 i=ivec2(gl_FragCoord.xy);o=texelFetch(a,i,0)+texelFetch(b,i,0)
   return {pool,drawReturns,volumeGLSL,waterBudget};
 }
 
-function waterShaders({diameters,interference,COUNT,physicsOptions,H,tanH,sceneGeometry,PUD_LO,groundDepth,groundFallback}){
+function waterShaders({storm=false,diameters,interference,COUNT,physicsOptions,H,tanH,sceneGeometry,PUD_LO,groundDepth,groundFallback}){
 // ---- splash shader (crown droplets, instanced, additive) ----
 // Impact is the last downward plane crossing, in displayed XZ, time and m/s.
 const impactGLSL=`
@@ -309,7 +316,8 @@ flat out vec4 basis;
 flat out float eventVariety;
 void main(){
   float power=impactPower();
-  float age=(uT-impact.z)/((.21+.18*power)*(secondary?.70:1.));
+  eventVariety=fract(sin(dot(impact.xyz,vec3(12.9898,78.233,19.13)))*43758.5453);
+  float age=(uT-impact.z)/((.21+.18*power)*(secondary?.70:1.)${storm?'*(.64+.58*eventVariety)':''});
   if(age<=0.||age>=1.||impact.w<=0.){gl_Position=vec4(2.,2.,0.,1.);return;}
   float radius=(secondary?.64:1.)*(.092+.115*power)*age*(1.28-.28*age);
   float width=(.010+.006*power)*(.85+.48*age);
@@ -323,7 +331,6 @@ void main(){
   delta=corner*(radius+3.*width);
   vec2 world=axis*(delta.x*stretch+.50*bias*radius)+vec2(-axis.y,axis.x)*delta.y;
   wave=vec4(radius,width,age,power);
-  eventVariety=fract(sin(dot(impact.xyz,vec3(12.9898,78.233,19.13)))*43758.5453);
   gl_Position=vec4((impact.xy+world-vec2(-12.,0.))/vec2(24.,30.)*2.-1.,0.,1.);
 }`;
 const rippleFS=`#version 300 es
@@ -338,8 +345,17 @@ void main(){
   // Inverse transpose maps the packet gradient back to road coordinates.
   vec2 normal=(basis.xy*(delta.x*basis.z)+vec2(-basis.y,basis.x)*delta.y)/r;
   float x=(r-wave.x)/wave.y;
+  ${storm?`
+  // Break the lip into arcs in a stable impact-local frame.
+  vec2 dir=delta/r;
+  float phase=6.283185*eventVariety;
+  float edge=sin(5.*dir.x+phase+wave.z)*cos(3.*dir.y-phase)
+            +.5*sin(9.*dir.y+4.*dir.x+2.*phase);
+  float grown=smoothstep(.016,.08,wave.x);
+  x+=.68*grown*edge;`:''}
   float amp=smoothstep(0.,.08,wave.z)*(1.-smoothstep(.08,1.,wave.z))*wave.w;
   amp*=1.+.78*basis.w*delta.x/r;
+  ${storm?'amp*=mix(1.,.15+1.12*smoothstep(-.63,.55,edge),grown);':''}
   ${interference?`
   // Outward packet with a trailing trough and a weaker second crest.
   // All packets use the same height unit. Differentiate before summing.

@@ -19,10 +19,16 @@ ${treeFlow?`
   float flexibility=branch.x;
   if(flexibility>=0.){
   vec3 air=windFluctuation(position);
-  float bend=.004*position.y*position.y;
-  world.xz+=flexibility*texelFetch(branchState,ivec2(int(branch.y),0),0).xy;
+  int link=int(branch.y);
+  vec2 sway=texelFetch(branchState,ivec2(link/1024,0),0).xy;
+  vec2 shoot=texelFetch(branchState,ivec2(link%1024,0),0).xy;
+  // Root-clamped bend with a small vertical shortening at high deflection.
+  float h=max(0.,position.y)*.1;
+  float bend=h*h*(2.4-1.4*h);
+  world.xz+=sway*bend+flexibility*shoot;
+  world.y-=.065*dot(sway,sway)*h*h*h;
   float flutter=sin(dot(position,vec3(3.7,5.1,2.3))+time*6.)*.035*flexibility;
-  world+=bend*air/(9.+length(air));
+
   world.y+=flutter*min(1.,length(air)*.2)-.016*length(air.xz)*flexibility;
   }
 `:''}

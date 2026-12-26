@@ -5,12 +5,13 @@ function pineBlocks(){
   return pineRoots.map(([x,z,h])=>({trunk:true,min:[x,0,z],max:[x+.001,h,z+.001]}));
 }
 function rainPines(){
-  const positions=[],colors=[],flex=[],tips=[];
+  const positions=[],colors=[],flex=[],tips=pineRoots.flatMap(([x,z,h])=>[x,.72*h,z]);
+  let tree=-1;
   let seed=852;
   const rand=()=>((seed=Math.imul(1664525,seed)+1013904223>>>0)/4294967296);
   const add=(a,b,k=1)=>a.map((x,i)=>x+b[i]*k);
   function tri(a,b,c,tint,f,g,h){
-    positions.push(...a,...b,...c);const id=Math.max(0,tips.length/3-1);flex.push(f,id,g,id,h,id);
+    positions.push(...a,...b,...c);const id=tree*1024+tips.length/3-1;flex.push(f,id,g,id,h,id);
     for(let i=0;i<3;i++) colors.push(...tint);
   }
   function limb(a,b,r,s,f,g,n){
@@ -26,6 +27,7 @@ function rainPines(){
     }
   }
   for(const [x,z,height,radius] of pineRoots){
+    tree++;
     const trunk=y=>[x+.022*y,y,z+.035*y];
     const levels=[0,.22,...Array.from({length:24},(_,i)=>1.95+i*.265),height];
     const width=y=>radius*(1-.87*y/height)*(y===0?1.4:1);
@@ -70,7 +72,17 @@ void main(){
   vec3 air=windFluctuation(tips[i]);
   vec2 target=.62*air.xz/(7.+length(air));
   float omega=mix(5.2,9.4,fract(float(i)*.618034));
-  vec2 v=old.zw+(omega*omega*(target-old.xy)-.42*omega*old.zw)/30.;
+  bool crown=i<${pineRoots.length};
+  if(crown){
+    // Sample outside the solid trunk, at two heights in the canopy.
+    vec3 p=tips[i],side=vec3(.92,0.,.68);
+    air=.5*(windFluctuation(p+side)+windFluctuation(p-side));
+    p.y*=.69;
+    air=.65*air+.175*(windFluctuation(p+side)+windFluctuation(p-side));
+    target=1.46*air.xz/(8.+length(air));
+    omega=mix(2.75,4.1,fract(.33+float(i)*.618034));
+  }
+  vec2 v=old.zw+(omega*omega*(target-old.xy)-(crown?.64:.42)*omega*old.zw)/30.;
   state=vec4(old.xy+v/30.,v);
 }`);
   function copy(src,dst){

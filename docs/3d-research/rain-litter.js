@@ -1,14 +1,29 @@
 // Metres, shared by the catchment solver, visible soil and leaf drift.
 function pineSoil(){
   const h=new Float32Array(128*96);
+  // Stationary clods and eroded banks at two scales, shared by water and soil.
+  function relief(x,z){
+    const a=Math.floor(x),b=Math.floor(z);
+    const f=x-a,g=z-b,u=f*f*(3-2*f),v=g*g*(3-2*g);
+    function sample(i,j){
+      let k=Math.imul(i,374761393)+Math.imul(j,668265263);
+      k=Math.imul(k^(k>>>13),1274126177);
+      return ((k^(k>>>16))>>>0)/4294967296-.5;
+    }
+    return (1-v)*((1-u)*sample(a,b)+u*sample(a+1,b))
+      +v*((1-u)*sample(a,b+1)+u*sample(a+1,b+1));
+  }
   for(let i=0;i<h.length;i++){
     const x=(i%128+.5)/8-8,z=(Math.floor(i/128)+.5)/8+1;
     // Isolated hollows on cross-cutting ridges, no central drainage axis.
     const u=x+.13*Math.sin(5*z+2*x),v=z+.1*Math.sin(4*x-z);
     const hollow=(a,b,w,d)=>Math.exp(-(((u-a)/w)**2+((v-b)/d)**2));
-    h[i]=.055+.009*Math.sin(2.7*z+1.3*x)+.008*Math.cos(3.1*x-1.5*z)
+    const bank=relief(2.6*x+.7*z,2.2*z-.4*x);
+    const clod=relief(6.3*x,5.9*z);
+    h[i]=.066+.037*bank+.021*clod+.024*Math.max(0,bank+clod-.18)
+      +.009*Math.sin(2.7*z+1.3*x)+.008*Math.cos(3.1*x-1.5*z)
       +.004*Math.sin(9*z+7*x)+.003*Math.cos(13*x-8*z)
-      -.032*hollow(-1.25,3.35,.91,.58)-.038*hollow(.95,4.55,1.13,.7)
+      -.041*hollow(-1.25,3.35,.91,.58)-.047*hollow(.95,4.55,1.13,.7)
       -.026*hollow(2.64,3.1,.56,.46)-.021*hollow(-2.85,5.6,1.2,.54);
   }
   return h;
