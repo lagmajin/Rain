@@ -100,4 +100,13 @@ check_mist.py は巻き戻しと、発生源を止めて速度場を固定した
 
     python docs/3d-research/capture_mesh_scene.py preview/pines.json preview/gustbits.mp4 --background misty_pines --mode storm --sound --seconds 6 --fps 30 --debris 1.3
 
-pines.json は空配列。URL の debris または録画の --debris は0〜2。森の storm の既定は1、他は0。0で停止。風の突風積分に追従する短い飛行をシードと時刻から復元し、二枚の折れた三角形を露光中18時点で合成する。奥行きと鏡面反射に対応。流体格子の直接積分、衝突、着地後の堆積は扱わない。雨水収支に加えない乾いた小片の視覚モデル。
+pines.json は空配列。URL の debris または録画の --debris は0〜2。森の既定は雨量に関係なく1、他は0。0で停止。
+種類は debrisKinds=grass,leaf,twig,fleck または --debris-kinds grass leaf twig fleck で指定する。順に切れた草、葉の破片、小枝、微細な小片。debrisSeed または --debris-seed で飛来物だけのシードを変更できる。
+
+rain-debris.js の createWindFragments は雨や WebGL から独立して動く。windAt(t) には水平速度 vx,vz（m/s）とその時間積分 x,z（m）を渡す。sample(t) が形状と種類別の個数を返す。描画側は露光中18時点を合成する。森では突風の速度と移動距離を共有する。飛来物の流体格子の直接積分、衝突、着地後の堆積は扱わない。水や汚れの収支に含めない。node check_fragments.js で無降雨の動作を検査できる。
+
+## 水面の風
+
+3D風速場と格子波が有効なら、地上45 cmの風を128×96点で標本化する。水平風から推定した表層速度で波高と時間増分を移流し、岸の傾斜と風の変動から波を励起する。短い光学的な波紋は着水点付近の現在の流速と経過時間を使ってずらす。風から流速への換算と励起係数は映像用の近似。水量輸送・飛沫には作用しない。poolWind=0 または --no-pool-wind でこの結合だけを停止できる。
+
+python check_pool_wind.py で風の時刻再現と一様流中の波を検査する。静水深16 mm、表層速度±0.14 m/s、0.25秒後の絶対波高の重心移動は全域格子で±34.4 mm、手前で±35.2 mm。これは移流処理の試験で、実際の風から水流への換算精度は未検証。

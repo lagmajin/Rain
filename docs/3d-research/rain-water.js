@@ -5,14 +5,37 @@ function rainFacetGain(wind){
   return Math.min(1.5,Math.pow(ratio,.78));
 }
 
-function createRainWater({finePool=false,storm=false,
+function createRainWater({finePool=false,storm=false,airField=null,
   gpu,roadNoise,roadSurface,PUD_LO,PUD_HI,impactGLSL,paramBuf,COUNT,
   secondaryWaves,sprayCount,poolWaves,diameters,groundDepthTexture
 }){
   const {gl,makeRT,program,fsVS,bindTarget,drawFullscreen,loc}=gpu;
 // Linear shallow-water height equation. RG = elevation and per-step change.
 // Zero face conductance at a dry neighbour reflects the incoming wave.
-const poolStepFS=`#version 300 es
+// Project the MAC field once per water tick. RG is a bounded drift proxy
+// (m/s), B local agitation and A a signed wind-pressure perturbation.
+const windMap=airField&&poolWaves?makeRT(128,96):null;
+const sampleWind=windMap&&program(fsVS,`#version 300 es
+precision highp float;
+in vec2 vUv;out vec4 field;
+${airField.sampleGLSL}
+void main(){
+  vec2 p=vec2(-8.,1.)+vUv*vec2(16.,12.);
+  vec3 air=windFluctuation(vec3(p.x,.45,p.y));
+  float speed=length(air.xz);
+  vec2 drift=air.xz*(.026/(1.+speed*.061));
+  float gust=smoothstep(1.,10.,speed);
+  field=vec4(drift,gust,gust*clamp(.23*air.y+.035*speed,-1.,1.));
+}`);
+const windVao=windMap&&gl.createVertexArray();
+function refreshWind(){
+  if(!windMap)return;
+  gl.disable(gl.RASTERIZER_DISCARD);gl.disable(gl.BLEND);
+  gl.bindVertexArray(windVao);bindTarget(windMap);gl.useProgram(sampleWind);
+  airField.bind(sampleWind);drawFullscreen();
+  gl.bindFramebuffer(gl.FRAMEBUFFER,null);gl.enable(gl.RASTERIZER_DISCARD);
+}
+const poolStepFS=finePool=>`#version 300 es
 precision highp float;
 precision highp sampler2D;
 uniform sampler2D state,bed;
@@ -54,7 +77,34 @@ void main(){
   ${groundDepthTexture?`if(terrainDepth>=0.)depth=pn<${(PUD_LO-.025).toFixed(3)}?0.:terrainDepth;`:''}
   o=vec2(depth,0.);
 }`);
-  const solve=program(fsVS,poolStepFS);
+  const solve=program(fsVS,poolStepFS(finePool));
+  const transported=windMap&&alloc();
+  const moveWave=windMap&&program(fsVS,`#version 300 es
+precision highp float;
+precision highp sampler2D;
+uniform sampler2D state,bed,surfaceWind;
+in vec2 vUv;out vec2 result;
+void main(){
+  ivec2 i=ivec2(gl_FragCoord.xy);
+  float depth=texelFetch(bed,i,0).r;
+  vec2 grad=vec2(dFdx(depth),dFdy(depth))*${finePool?'96.':'64.'};
+  if(depth<=0.){result=vec2(0.);return;}
+  vec2 xz=${origin}+vUv*${size};
+  vec2 uv=(xz-vec2(-8.,1.))/vec2(16.,12.);
+  vec4 wind=texture(surfaceWind,uv);
+  float dt=${finePool?'1./120.':'1./60.'};
+  float wet=smoothstep(.001,.012,depth);
+  vec2 from=vUv-wind.xy*wet*dt/${size};
+  // Both signed elevation and increment travel together. Dry edges
+  // suppress transport, leaving the reflecting wave solve in charge.
+  vec2 s=texture(state,from).rg;
+  vec2 here=texelFetch(state,i,0).rg;
+  result=mix(here,s,smoothstep(.0,.004,texture(bed,from).r));
+  float bank=clamp(dot(grad,wind.xy)*12.,-1.,1.);
+  float pressure=wind.a-texture(surfaceWind,uv-wind.xy*.17/vec2(16.,12.)).a;
+  result.y+=(.025*pressure-.004*bank)*wet*dt*dt*3600.;
+  result.y*=1.-dt*wind.b*(.9+2.*abs(bank));
+}`);
   const splash=program(`#version 300 es
 
 precision highp float;
@@ -111,7 +161,14 @@ void main(){
     gl.uniform1i(loc(p,key),unit);
   }
   function propagate(src,dst,depth,decay){
-    gl.bindVertexArray(vao);bindTarget(dst);gl.useProgram(solve);
+    gl.bindVertexArray(vao);
+    if(windMap){
+      bindTarget(transported);gl.useProgram(moveWave);
+      tex(moveWave,'state',0,src);tex(moveWave,'bed',1,depth);
+      tex(moveWave,'surfaceWind',2,windMap);drawFullscreen();
+      src=transported;
+    }
+    bindTarget(dst);gl.useProgram(solve);
     tex(solve,'state',0,src);tex(solve,'bed',1,depth);
     gl.uniform1f(loc(solve,'decay'),decay);drawFullscreen();
   }
@@ -121,8 +178,9 @@ void main(){
     gl.copyTexSubImage2D(gl.TEXTURE_2D,0,0,0,0,0,w,h);
     gl.bindFramebuffer(gl.FRAMEBUFFER,null);
   }
-  return {bed,propagate,get surface(){return a;},
+  return {bed,windMap,propagate,get surface(){return a;},
     step(t,buf,beads,t0=t-1/60){
+      if(!finePool)refreshWind();
       gl.disable(gl.RASTERIZER_DISCARD);
       // Two half steps keep the Courant number below the 2D stability limit.
       if(finePool){
@@ -159,6 +217,10 @@ if(pool&&finePool){
   pool.snapshot=()=>[base.snapshot(),near.snapshot()];
   pool.restore=([far,local])=>{base.restore(far);near.restore(local);};
   pool.free=([far,local])=>{base.free(far);near.free(local);};
+}
+if(pool&&windMap){
+  const restore=pool.restore;
+  pool.restore=src=>{restore(src);refreshWind();};
 }
 // Interleaved xyz/birth, velocity/diameter, and last xz/time/down-speed.
 // A return is an event, never a new source of spray.
@@ -309,6 +371,8 @@ const rippleVS=`#version 300 es
 precision highp float;
 layout(location=0) in vec2 corner;
 uniform float uT;
+uniform highp sampler2D surfaceWind;
+uniform bool windCoupled;
 ${impactGLSL}
 out vec2 delta;
 flat out vec4 wave;
@@ -330,6 +394,12 @@ void main(){
   basis=vec4(axis,1./stretch,bias);
   delta=corner*(radius+3.*width);
   vec2 world=axis*(delta.x*stretch+.50*bias*radius)+vec2(-axis.y,axis.x)*delta.y;
+  vec2 uv=(impact.xy-vec2(-8.,1.))/vec2(16.,12.);
+  if(windCoupled&&all(greaterThanEqual(uv,vec2(0.)))&&all(lessThanEqual(uv,vec2(1.)))){
+    vec4 flow=textureLod(surfaceWind,uv,0.);
+    world+=flow.xy*(uT-impact.z)*smoothstep(.0,.24,age);
+    power*=1.-.58*age*flow.b;
+  }
   wave=vec4(radius,width,age,power);
   gl_Position=vec4((impact.xy+world-vec2(-12.,0.))/vec2(24.,30.)*2.-1.,0.,1.);
 }`;

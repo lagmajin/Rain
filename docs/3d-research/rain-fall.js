@@ -416,6 +416,8 @@ void main(){
       if(fluid)fluid.restore(entry.wind);
       windModel.mist?.restore(entry.mist);rainVolume?.restore(entry.density);windModel.branches?.restore(entry.branches);
       if(pool)pool.restore(entry.pool);waterBudget.restore(entry.volume);pollution.restore(entry.pollution,index);
+      // Pool wind reconstruction uses a fullscreen shader during restore.
+      gl.bindVertexArray(vao);gl.useProgram(program);
       tick=start;
     }
     if(fluid)fluid.bind(program);

@@ -8,7 +8,7 @@ layout(location=0) in vec3 position;
 layout(location=1) in vec3 albedo;
 layout(location=2) in vec2 uv;
 uniform mat4 vp;
-layout(location=3) in vec2 branch;
+layout(location=3) in vec3 branch;
 uniform highp sampler2D branchState;
 ${treeFlow}
 uniform float time;
@@ -18,18 +18,17 @@ void main(){world=position;
 ${treeFlow?`
   float flexibility=branch.x;
   if(flexibility>=0.){
-  vec3 air=windFluctuation(position);
+  // Use a shared affine deformation along each shoot so twigs cannot detach.
   int link=int(branch.y);
   vec2 sway=texelFetch(branchState,ivec2(link/1024,0),0).xy;
   vec2 shoot=texelFetch(branchState,ivec2(link%1024,0),0).xy;
   // Root-clamped bend with a small vertical shortening at high deflection.
-  float h=max(0.,position.y)*.1;
+  float h=max(0.,branch.z<0.?position.y:branch.z)*.1;
   float bend=h*h*(2.4-1.4*h);
   world.xz+=sway*bend+flexibility*shoot;
   world.y-=.065*dot(sway,sway)*h*h*h;
-  float flutter=sin(dot(position,vec3(3.7,5.1,2.3))+time*6.)*.035*flexibility;
-
-  world.y+=flutter*min(1.,length(air)*.2)-.016*length(air.xz)*flexibility;
+  float flutter=sin(float(link%1024)*3.7+time*6.)*.035;
+  world.y+=flexibility*(flutter*min(1.,length(shoot)*5.)-.42*length(shoot));
   }
 `:''}
 vertexAlbedo=albedo;vertexUv=uv;gl_Position=vp*vec4(world,1.);}`;
@@ -245,7 +244,7 @@ void main(){
       if(bindTree&&!entry.flexBuffer)gl.vertexAttrib1f(3,-1);
       if(entry.flexBuffer){
         gl.bindBuffer(gl.ARRAY_BUFFER,entry.flexBuffer);gl.enableVertexAttribArray(3);
-        gl.vertexAttribPointer(3,2,gl.FLOAT,false,0,0);gl.vertexAttribDivisor(3,0);
+        gl.vertexAttribPointer(3,3,gl.FLOAT,false,0,0);gl.vertexAttribDivisor(3,0);
       }
       gl.drawArrays(gl.TRIANGLES,0,entry.count);
       if(entry.flexBuffer)gl.disableVertexAttribArray(3);

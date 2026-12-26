@@ -1184,18 +1184,19 @@ const flowTerrain=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,flowTerrain);
 gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.NEAREST);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.NEAREST);
 gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
 gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA32F,194,242,0,gl.RGBA,gl.FLOAT,flowTerrainData);
+const windModel=createWindField({
+  gpu,weather,forcing,physicsOptions,spatial,eddyScale,createRainFluid,
+  mulberry,norm,cross,stepHz,airScale,liftGain,sceneGeometry
+});
+const {fluidProfile,flowSeed,boundary,fluid,flowGLSL,rainVolume}=windModel;
 const waterModel=createRainWater({storm:STORM,
+  airField:physicsOptions.get('poolWind')==='0'?null:fluid,
   finePool:localWater,
   gpu,roadNoise,roadSurface,PUD_LO,PUD_HI,impactGLSL,paramBuf,COUNT,
   secondaryWaves,sprayCount,poolWaves,diameters,groundDepthTexture
 });
 const {pool,drawReturns,waterBudget}=waterModel;
 const pollution=createRainPollution({gpu,COUNT,sprayCount,diameters,paramBuf,flowTerrain});
-const windModel=createWindField({
-  gpu,weather,forcing,physicsOptions,spatial,eddyScale,createRainFluid,
-  mulberry,norm,cross,stepHz,airScale,liftGain,sceneGeometry
-});
-const {fluidProfile,flowSeed,boundary,fluid,flowGLSL,rainVolume}=windModel;
 windModel.mist=createImpactMist({gpu,fluid,diameters,paramBuf,COUNT,amount:setting('impactMist',1,0,3)});
 const pineMesh=pineScene&&fluid?rainPines():null;
 if(pineMesh)windModel.branches=pineSprings(gpu,fluid,pineMesh.tips);
@@ -1296,6 +1297,11 @@ function drawImpacts(t){
   gl.clearBufferfv(gl.COLOR,0,new Float32Array(4));
   gl.useProgram(rippleP);
   gl.uniform1f(loc(rippleP,'uT'),t);
+  gl.uniform1i(loc(rippleP,'windCoupled'),pool?.windMap?1:0);
+  if(pool?.windMap){
+    gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,pool.windMap.tex);
+    gl.uniform1i(loc(rippleP,'surfaceWind'),0);
+  }
   particleSolver.bindImpact();
   gl.enable(gl.BLEND);gl.blendFunc(gl.ONE,gl.ONE);
   gl.drawArraysInstanced(gl.TRIANGLE_STRIP,0,4,COUNT);
@@ -1416,9 +1422,17 @@ function updateLensWater(t){
   const state=lensWater.seek(Math.max(0,t));lensTrailRenderer.draw(state.trails);
   return state;
 }
-const debrisAmount=setting("debris",forest&&STORM?1:0,0,2);
-const windDebris=debrisAmount?createRainDebris({gl,program,mulberry,squall,
-  wind:WIND,storm:STORM,amount:debrisAmount,shutter:SHUTTER}):null;
+const debrisAmount=setting("debris",forest?1:0,0,2);
+const fragmentKinds=(physicsOptions.get('debrisKinds')??'grass,leaf,twig,fleck')
+  .split(',').filter(k=>['grass','leaf','twig','fleck'].includes(k));
+const windDebris=debrisAmount?createFragmentView({gl,program,emitter:createWindFragments({
+  mulberry,amount:debrisAmount,shutter:SHUTTER,kinds:fragmentKinds,
+  seed:setting('debrisSeed',19341,0,2147483647),
+  windAt(t){
+    const gust=STORM?squall(t):{speed:0,travel:0};
+    return {vx:WIND[0]-gust.speed,vz:WIND[2],x:WIND[0]*t-gust.travel,z:WIND[2]*t};
+  }
+})}):null;
 let lastRenderTime=0;
 function renderAt(t,scatterPass=scattering){
   lastRenderTime=t;

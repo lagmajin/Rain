@@ -6,12 +6,13 @@ function pineBlocks(){
 }
 function rainPines(){
   const positions=[],colors=[],flex=[],tips=pineRoots.flatMap(([x,z,h])=>[x,.72*h,z]);
-  let tree=-1;
+  let tree=-1,anchor=-1;
   let seed=852;
   const rand=()=>((seed=Math.imul(1664525,seed)+1013904223>>>0)/4294967296);
   const add=(a,b,k=1)=>a.map((x,i)=>x+b[i]*k);
   function tri(a,b,c,tint,f,g,h){
-    positions.push(...a,...b,...c);const id=tree*1024+tips.length/3-1;flex.push(f,id,g,id,h,id);
+    positions.push(...a,...b,...c);const id=tree*1024+tips.length/3-1;// All descendants inherit their joint height. Trunk rings bend at their own height.
+    flex.push(f,id,anchor,g,id,anchor,h,id,anchor);
     for(let i=0;i<3;i++) colors.push(...tint);
   }
   function limb(a,b,r,s,f,g,n){
@@ -27,7 +28,7 @@ function rainPines(){
     }
   }
   for(const [x,z,height,radius] of pineRoots){
-    tree++;
+    tree++;anchor=-1;
     const trunk=y=>[x+.022*y,y,z+.035*y];
     const levels=[0,.22,...Array.from({length:24},(_,i)=>1.95+i*.265),height];
     const width=y=>radius*(1-.87*y/height)*(y===0?1.4:1);
@@ -39,13 +40,13 @@ function rainPines(){
       const y=levels[j+2],a=j*2.4+rand(),l=(1.3+rand()*1.45)*(1-y/14);
       const dir=[Math.cos(a),rand()*.42-.23,Math.sin(a)],side=[-dir[2],0,dir[0]];
       const start=trunk(y),tip=add(start,dir,l),soft=.5+rand()*.55;
-      tips.push(...tip);
-      limb(start,tip,.032,.003,0,soft,5);
+      anchor=y;tips.push(...tip);
+      limb(start,tip,.039,.006,0,soft,5);
       for(let i=0;i<18;i++){
         const t=.15+.84*rand(),base=add(start,dir,l*t),f=t*soft;
         const end=add(add(base,side,(i%2?1:-1)*(.14+rand()*.42)*(1.3-t)),dir,.23);
         end[1]+=.15-rand()*.36;
-        limb(base,end,.008,.002,f,f+.21,3);
+        limb(base,end,.012,.004,f,f+.21,3);
         for(let k=0;k<25;k++){
           const h=rand(),p=add(base,end.map((v,b)=>v-base[b]),h),w=f+h*.21;
           const q=add(p,[rand()-.5,rand()-.37,rand()-.5],.29),b=.085+rand()*.21;
