@@ -69,3 +69,12 @@ const hit=tracker.intersect([0,0,.2],[.1,.1,0]);
 assert.deepEqual(hit,{x:.75,y:.75,f:.5});
 assert.equal(tracker.intersect([0,0,0],[0,0,.2]),null);
 assert.equal(tracker.intersect([1,0,.2],[1,0,0]),null);
+
+// A fast oblique impact makes a fan. It must split the original sphere.
+const splash=createLensWater({initial:[],births:false,contacts:i=>i===1?
+  [{x:.6,y:.7,r:.02,vx:.07,vy:-.11,diameter:4,normal:6}]:[]});
+const fan=splash.seek(1/60);
+assert(fan.drops.length>1);
+assert(Math.abs(fan.live-.02**3)<1e-16);
+assert(Math.abs(balance(splash.seek(4)))<1e-16);
+assert.deepEqual(splash.seek(1/60),fan);

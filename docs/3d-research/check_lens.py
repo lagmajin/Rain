@@ -30,6 +30,27 @@ with sync_playwright() as p:
       if(!wet.drops.some(d=>Math.hypot(d.x-first.x,d.y-first.y)<1e-7))
         throw Error('Droplet not deposited at intersection');
       if(updateLensWater((slot-1)/60).drops.length)throw Error('Droplet before contact');
+      function inspect(tick){
+        particleSolver.seek(tick/stepHz);
+        particleSolver.bindImpact();
+        const buf=gl.getVertexAttrib(1,gl.VERTEX_ATTRIB_ARRAY_BUFFER_BINDING);
+        gl.bindBuffer(gl.ARRAY_BUFFER,buf);
+        const row=new Float32Array(22);
+        gl.getBufferSubData(gl.ARRAY_BUFFER,88*first.id,row);
+        const w=rainWaterMM3();
+        if(Math.abs(w.residual)>.001||Math.abs(w.glassResidual)>.0001)
+          throw Error('Unbalanced water ledger '+JSON.stringify(w));
+        return {row,w};
+      }
+      const before=inspect(first.tick-1),at=inspect(first.tick),after=inspect(slot*2);
+      const sphere=Math.PI/6*first.diameter**3;
+      if(at.row[19]>=0||at.row[1]<H_TOP-.02||at.row[3]===before.row[3]||
+         at.row[14]!==before.row[14])throw Error('Capture did not replace rain generation cleanly');
+      if(Math.abs(at.w.glassInput-before.w.glassInput-sphere)>.0001||
+         Math.abs(after.w.glass.drops-sphere)>.0001)throw Error('First impact transfer');
+      const replay=inspect(8*stepHz);
+      inspect(first.tick);
+      if(JSON.stringify(inspect(8*stepHz).w)!==JSON.stringify(replay.w))throw Error('Ledger seek mismatch');
       function frame(enabled,drops,fog){
         Object.assign(rainLens,{enabled,drops,fog});renderAt(5);
         const pixels=new Uint8Array(W*H*4);

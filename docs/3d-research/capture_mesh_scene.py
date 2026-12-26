@@ -33,6 +33,7 @@ def main():
     ap.add_argument('--start', type=float, default=0)
     ap.add_argument('--background', default='vignaioli_night')
     ap.add_argument('--fov', type=float, default=44, help='vertical field of view in degrees')
+    ap.add_argument('--mode', choices=('storm','rain','drizzle'), default='storm')
     ap.add_argument('--aim-x', type=float, default=.5)
     ap.add_argument('--aim-y', type=float, default=-.35)
     ap.add_argument('--drop-variety', type=float, default=1, help='visual per-drop variation, 0 to 1')
@@ -66,7 +67,7 @@ def main():
         ap.error('road material must contain color, normal and height')
     if boundary is not None and (not isinstance(boundary,list) or not boundary):
         ap.error('boundary must be a nonempty array of min/max boxes')
-    params = dict(mode='storm', mesh='voxel', occupancy='texture', showmesh=1, bg=args.background,
+    params = dict(mode=args.mode, mesh='voxel', occupancy='texture', showmesh=1, bg=args.background,
                   fov=args.fov, aimX=args.aim_x, aimY=args.aim_y,
                   dropVariety=args.drop_variety, micro=args.micro, subgrid=args.subgrid, grime=args.grime, farRain=args.far_rain,
                   lens=1 if args.lens=='on' else 0, lensDrops=args.lens_drops, lensFog=args.lens_fog,
@@ -149,6 +150,8 @@ def main():
                   reclaimed:s.reclaimed,recoveries:s.recoveries,
                   volumeProxyResidual:s.created-s.exited-s.live-s.film-s.pending-s.evaporated-s.expired-s.discarded};}''')
                 print('Lens surface:', stats, flush=True)
+                print('Glass contacts (s, px, px):',page.evaluate('''()=>[...rainLensHits.values()].flat()
+                    .map(h=>[h.tick/stepHz,Math.round(h.x*H),Math.round((1-h.y)*H)])'''),flush=True)
             print('Pollution (µg):', page.evaluate('rainPollutionUg()'), flush=True)
             print('Water (mm³):', page.evaluate('rainWaterMM3()'), flush=True)
         finally:

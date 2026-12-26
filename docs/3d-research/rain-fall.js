@@ -102,7 +102,7 @@ vec3 rotateDrop(vec3 slip,float d,float q){
   float R=.0005*d, a=R*pow(q,-1./3.);
   float mass=4188.7902*R*R*R;
   float I=.2*mass*a*a*(1.+q*q);
-  vec3 n=priorShape.xyz,L=priorSpin.xyz;
+  vec3 n=priorShape.xyz,L=priorSpin.w<0.?vec3(0.):priorSpin.xyz;
   vec3 flow=slip/max(.0001,length(slip));
   float K=.6*dot(slip,slip)*3.14159265*a*a*a*.32*(1.-q);
   float damping=1.4*sqrt(K/I)+4.;
@@ -173,6 +173,23 @@ void main(){
   // Use the unwrapped segment before recycling, never a wall/roof respawn.
   nextHit=priorHit;nextApproach=priorApproach;
   ${fluid?.sceneGeometry && fluid?.blocks.length?'bool roofHit=crossesBuilding(prevPos.xyz,p);':'bool roofHit=false;'}
+  // A captured generation ends before any ground event. Keep the previous
+  // ground timestamp intact so the existing spray history isn't re-triggered.
+  ${lensTracker?`
+  if(mesh&&!roofHit&&clock>0.){
+    vec3 a=prevPos.xyz,b=p;
+    ${STORM?'a.x+=gustOffset(a,0);b.x+=gustOffset(b,0);':''}
+    ${lensTracker.contactGLSL}
+    if(contact && mix(prevPos.y,p.y,fraction)>0.){
+      // A new generation has no angular momentum. Its first spin record
+      // carries the intersection for one tick (negative speed is reserved).
+      nextSpin=vec4(glassUV,(da-db)/h,-1.-fraction);
+      nextPos=vec4(seed.x,${H_TOP.toFixed(1)}-.01,seed.z,prevPos.w-1.);
+      nextVel=vec4(background-vec3(0.,V,0.),prevVel.w);
+      nextShape=vec4(0.,1.,0.,q0);
+      gl_Position=vec4(0.,0.,0.,1.);return;
+    }
+  }`:''}
   if(!roofHit&&prevPos.y>=0.&&p.y<0.){
     float f=prevPos.y/(prevPos.y-p.y);
     vec3 hit=mix(prevPos.xyz,p,f);
@@ -429,7 +446,7 @@ void main(){
     output=buffers[frac>1e-9?2:index];last=t;
     gl.disable(gl.RASTERIZER_DISCARD);gl.bindVertexArray(null);
   }
-  return {seek,get audioSource(){return output;},get committedIndex(){return index;},get renderIndex(){return output===buffers[2]?2:index;},get committedBeads(){return spray[index];},get beads(){return spray[output===buffers[2]?2:index];},bindImpact(){
+  return {seek,get committedTick(){return tick;},get audioSource(){return output;},get committedIndex(){return index;},get renderIndex(){return output===buffers[2]?2:index;},get committedBeads(){return spray[index];},get beads(){return spray[output===buffers[2]?2:index];},bindImpact(){
     attribute(1,output,4,88,48,1);
     attribute(3,output,2,88,80,1);
     attribute(2,paramBuf,3,0,0,1);

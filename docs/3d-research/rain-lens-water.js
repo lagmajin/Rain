@@ -129,7 +129,7 @@ function createLensWater({aspect=16/9,contacts=null,impactAt=null,windAt=()=>0,s
       }
     }
     for(let i=drops.length-1;i>=0;i--){const d=drops[i],r=Math.cbrt(d.volume);
-      if(d.y < -r || d.x < -r || d.x > aspect+r){flushTrail(d,t,0);exited+=d.volume;drops.splice(i,1);}}
+      if(d.y>1+r&&contacts || d.y < -r || d.x < -r || d.x > aspect+r){flushTrail(d,t,0);exited+=d.volume;drops.splice(i,1);}}
     const remaining=[];
     for(const v of trails){
       const next=v.volume*Math.exp(-dt/7.2);evaporated+=v.volume-next;v.volume=next;
@@ -140,8 +140,33 @@ function createLensWater({aspect=16/9,contacts=null,impactAt=null,windAt=()=>0,s
       discarded+=removed.reduce((sum,v)=>sum+v.volume,0);}
     // Insert at the intersection after motion, so first visible position is exact.
     if(contacts)for(const hit of contacts(stepIndex+1)){
-      if(drops.length<maxDrops)add(hit.x,hit.y,hit.r,hit.vx,hit.vy);
-      else {created+=hit.r**3;discarded+=hit.r**3;}
+      const volume=hit.r**3;
+      if(drops.length>=maxDrops){
+        // At the rendering cap, wet the film locally instead of losing water.
+        created+=volume;
+        trails.push({x0:hit.x,y0:hit.y,x1:hit.x+.001,y1:hit.y,width:hit.r,born:t,volume,owner:null});
+        continue;
+      }
+      // Phenomenological splash fan. Split volume, never radius, between beads.
+      const speed=Math.hypot(hit.vx,hit.vy)/.012;
+      const energy=hit.diameter*(hit.normal**2+.09*speed**2)/.072;
+      const strength=Number.isFinite(energy)?Math.min(1,Math.max(0,(energy-45)/530)):0;
+      const count=Math.min(maxDrops-drops.length-1,Math.floor(strength*(3+3*random())));
+      const share=count?strength*(.07+.09*random()):0;
+      const heading=Math.atan2(hit.vy,hit.vx);
+      add(hit.x,hit.y,Math.cbrt(volume*(1-share)),hit.vx,hit.vy);
+      drops.at(-1).stretch=1+.68*strength;
+      let remaining=share*volume;
+      for(let j=0;j<count;j++){
+        const part=j===count-1?remaining:remaining*(.6+.7*random())/(count-j);
+        remaining-=part;
+        const angle=heading+((j+random())/count-.5)*(2.3+2*hit.normal/(1+speed+hit.normal));
+        const dx=Math.cos(angle),dy=Math.sin(angle),reach=hit.r*(1.4+random()*1.3);
+        const impulse=.035+.10*strength*random();
+        add(hit.x+reach*dx,hit.y+reach*dy,Math.cbrt(part),
+          hit.vx*.42+dx*impulse,hit.vy*.42+dy*impulse);
+        drops.at(-1).stretch=1.35+.65*random();
+      }
     }
     stepIndex++;
   }
@@ -260,27 +285,15 @@ function createLensTracker({camera,aspect,precipitation,weather,forcing,distance
     gl.bindBuffer(gl.COPY_WRITE_BUFFER,null);
     let count=0,last=0;
     const prior=initial.slice(0,stride);
-    function place(row,i,g){
-      let x=row[i],y=row[i+1],z=row[i+2];
-      if(g)for(let k=0;k<12;k+=4){
-        const w=Math.max(0,1-((row[i]-g[k])**2+.64*(z-g[k+1])**2)*g[k+2]);
-        x-=g[k+3]*w*w*(.38+.98*Math.exp(-y*.47));
-      }
-      return [x-eye[0],y-eye[1],z-eye[2]];
-    }
     function scan(row,tick){
-      const g=t=>weather.STORM?forcing.gustPackets(t/stepHz):null;
-      const before=g(tick-1),after=g(tick);
       for(let i=0;i<stride;i+=22){
-        if(row[i+3]!==prior[i+3]||row[i+7]!==prior[i+7])continue;
-        if(Math.abs(row[i+1]-eye[1])>height+distance+.3)continue;
-        const a=place(prior,i,before),b=place(row,i,after),hit=intersect(a,b);
-        if(!hit)continue;
+        if(row[i+19]>=0)continue;
         const slot=Math.ceil(tick*60/stepHz),id=i/22;
-        const v=b.map((x,k)=>(x-a[k])*stepHz);
-        const r=Math.min(.035,diameters[param[id*3]]*.00085/height);
+        const v=prior.subarray(i+4,i+7),diameter=diameters[param[id*3]];
         if(!events.has(slot))events.set(slot,[]);
-        events.get(slot).push({...hit,id,tick,r,vx:dot(v,right)*.012,vy:dot(v,up)*.012});
+        events.get(slot).push({x:row[i+16],y:row[i+17],normal:row[i+18],
+          f:-row[i+19]-1,id,tick,diameter,r:diameter*scale,
+          vx:dot(v,right)*.012,vy:dot(v,up)*.012});
       }
       prior.set(row);last=tick;
     }
@@ -297,6 +310,18 @@ function createLensTracker({camera,aspect,precipitation,weather,forcing,distance
       gl.bindBuffer(gl.COPY_READ_BUFFER,null);gl.bindBuffer(gl.COPY_WRITE_BUFFER,null);
     }};
   }
-  return {events,intersect,createBatch};
+  const scale=Math.min(.035/Math.max(...diameters),.00085/height);
+  const mm3PerUnit=Math.PI/(6*scale**3);
+  const vec=v=>'vec3('+Array.from(v,x=>x.toFixed(10)).join(',')+')';
+  const contactGLSL=`
+    a-=${vec(eye)};b-=${vec(eye)};
+    float da=dot(a,${vec(fwd)})-${distance.toFixed(9)};
+    float db=dot(b,${vec(fwd)})-${distance.toFixed(9)};
+    float fraction=da/max(da-db,1.e-9);
+    vec3 relative=mix(a,b,clamp(fraction,0.,1.));
+    vec2 bounds=vec2(${aspect.toFixed(9)},1.);
+    vec2 glassUV=.5*bounds+vec2(dot(relative,${vec(right)}),dot(relative,${vec(up)}))/${height.toFixed(9)};
+    bool contact=da>0.&&db<=0.&&all(greaterThanEqual(glassUV,vec2(0.)))&&all(lessThanEqual(glassUV,bounds));`;
+  return {events,intersect,createBatch,contactGLSL,mm3PerUnit};
 }
 if(typeof module!=='undefined')module.exports.createLensTracker=createLensTracker;

@@ -22,7 +22,7 @@ void main(){
   bool mesh=gl_VertexID<${NEAR};
 
   vec2 cycle=particleMotion(seed,params,mesh,p,v);
-  spin=solvedSpin;orientation=solvedShape;landing=solvedHit;
+  spin=solvedSpin.w<0.?vec4(0.):solvedSpin;orientation=solvedShape;landing=solvedHit;
   pos=vec4(p,cycle.x);
   velocity=vec4(v,cycle.y);
   area=vec4(1.);field=vec4(0.); eddy=vec4(0.);

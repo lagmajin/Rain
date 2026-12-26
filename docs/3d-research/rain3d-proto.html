@@ -865,7 +865,13 @@ void main(){
           vec3 throughGlass=refract(inside,vec3(0.,0.,1.),1.333/1.5);
           vec2 displacement=basePoint-p+throughGlass.xy*(radius*.65/max(.05,-throughGlass.z));
           vec2 worldShift=vec2(-down.y,down.x)*displacement.x-down*displacement.y;
-          vec3 refracted=texture(uScene,vUv+worldShift/asp).rgb;
+          // Include the refracted exit angle across the gap to the entrance pupil.
+          vec2 angular=vec2(-down.y,down.x)*throughGlass.x-down*throughGlass.y;
+          vec3 refracted=texture(uScene,clamp(vUv+(worldShift+angular*min(.19,8.*radius))/asp,.001,.999)).rgb;
+          vec2 skyN=vec2(-down.y,down.x)*normal.x-down*normal.y;
+          float arc=exp(-18.*pow(abs(skyN.y-.59),2.)-4.*skyN.x*skyN.x);
+          refracted*=1.-.23*smoothstep(.4,.95,q)*smoothstep(-.12,.52,-skyN.y);
+          refracted+=vec3(.032,.040,.050)*arc;
           refracted*=mix(vec3(1.),vec3(.84,.75,.61),uGrime*(.4+.6*motion.w));
           float fresnel=.02+.98*pow(1.-normal.z,5.);
           vec3 reflected=texture(uScene,vUv-worldShift*.25/asp).rgb;
@@ -1270,6 +1276,7 @@ function drawImpacts(t){
   gl.drawArraysInstanced(gl.TRIANGLE_STRIP,0,4,COUNT);
   if(secondaryWaves)drawReturns(rippleP,particleSolver.beads);
 }
+const drawImpactMist=createImpactMist({gl,program,impactGLSL,amount:setting('impactMist',1,0,3)});
 function drawSplashes(t,vpm){
   gl.useProgram(splP);
   // Scene-mesh drawing changes attribute zero; restore the quad explicitly.
@@ -1405,6 +1412,7 @@ function renderAt(t,scatterPass=scattering){
   gl.drawBuffers([gl.COLOR_ATTACHMENT0,gl.NONE]);
   gl.enable(gl.BLEND);gl.blendFunc(gl.ONE,gl.ONE);
   drawSplashes(t,vp);
+  drawImpactMist(particleSolver,t,vp,camera,[WIND[0]-(STORM?squall(t).speed:0),0,WIND[2]],lamp,COUNT);
   drawRain(t,vp,W,H,1);
   gl.depthMask(true);
   // ---- pass 2b: near drops as real 3D water meshes ----
@@ -1524,7 +1532,19 @@ window.debugRT=(name)=>{
     gl.bindTexture(gl.TEXTURE_2D,rippleRT.tex);gl.uniform1i(loc(waveDebug,'uTex'),0);drawFullscreen();return;
   }
   const rt=name==='refl'?reflRT:name==='main'?mainRT:name==='bloom'?bloomA:name==='drop'?dropRT:null;bindTarget(null);gl.useProgram(dbgP);gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,rt.tex);gl.uniform1i(loc(dbgP,'uTex'),0);drawFullscreen();gl.finish();};
-window.rainWaterMM3=()=>waterBudget.read(particleSolver.committedBeads);
+// Road and glass inputs are independent GPU counts. The glass film evolves at
+// 60 Hz, so an odd 120 Hz tick may still have a transfer in flight.
+window.rainWaterMM3=()=>{
+  const w=waterBudget.read(particleSolver.committedBeads),tick=particleSolver.committedTick;
+  const l=lensWater.seek(tick/stepHz),unit=lensTracker.mm3PerUnit;
+  const transfer=tick%2?(lensTracker.events.get((tick+1)/2)||[])
+    .filter(e=>e.tick<=tick).reduce((a,e)=>a+Math.PI/6*e.diameter**3,0):0;
+  const glass={drops:l.live*unit,film:(l.film+l.pending)*unit,transfer,
+    runoff:l.exited*unit,evaporated:l.evaporated*unit,expired:l.expired*unit,discarded:l.discarded*unit};
+  const glassResidual=w.glassInput-Object.values(glass).reduce((a,b)=>a+b,0);
+  return {...w,roadRain:w.rain,rain:w.rain+w.glassInput,glass,glassResidual,
+    roadResidual:w.residual,residual:w.residual+glassResidual};
+};
 window.rainPollutionUg=()=>pollution.read(particleSolver.committedIndex,surfaceState.grime);
 window.rain3dInfo={version:68,weather:weather.name,camera:{eye,fov},optics,densityGrid:rainVolume?[64,32,64]:null,secondaryWaves,poolWaves,interference,deformation,attitude,dropShape,coupling,boundary,fluidGrid:fluid?.dims,nonlinear,spatial,oldStyle,dropSamples:DROP_SAMPLES,mode:weather.name,bg:bgReady?BGNAME:null,drops:COUNT,splashSlots:sprayCount,height:H_TOP,fallSpeed:terminal[meshStart],diameters,terminal,wind:WIND,shutter:SHUTTER,lamp,
   nearDrops:NEAR,dropMeshTriangles:dropMeshIdx.length/3,dropMSAA:DROP_MSAA,

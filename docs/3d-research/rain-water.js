@@ -173,7 +173,7 @@ ivec2 waterCell(vec2 xz){
 }
 `;
 const waterBudget=(()=>{
-  const w=194,h=242,vao=gl.createVertexArray();
+  const w=194,h=243,vao=gl.createVertexArray();
   const alloc=()=>makeRT(w,h,false,true);
   const direct=!!gl.getExtension('EXT_float_blend');
   let total=alloc(),scratch=direct?null:makeRT(w,h),next=direct?null:alloc();
@@ -186,6 +186,7 @@ layout(location=3) in vec4 velocity;
 layout(location=4) in vec4 landing;
 layout(location=5) in float previousRain;
 layout(location=6) in float previousLanding;
+layout(location=7) in float spinTag;
 
 out vec4 volume;
 const float mm[${diameters.length}]=float[](${diameters.map(d=>d.toFixed(2)).join(',')});
@@ -194,6 +195,14 @@ float sphere(float d){return .5235987756*d*d*d;}
 void main(){
   gl_PointSize=1.;gl_Position=vec4(2.,2.,0.,1.);volume=vec4(0.);
   bool rain=gl_VertexID==0;
+  // Last row is a separate ledger of incident rain captured at the glass.
+  if(rain&&spinTag<0.){
+    if(gl_InstanceID%4==0){
+      volume.r=sphere(mm[int(bin)]);
+      gl_Position=vec4((vec2((gl_InstanceID/4)%194,242)+.5)/vec2(194.,243.)*2.-1.,0.,1.);
+    }
+    return;
+  }
   vec4 hit=rain?primary:landing;
   // Compare successive committed records. A rounded crossing time can
   // coincide with the left edge even when the event first appeared now.
@@ -204,7 +213,7 @@ void main(){
     volume.g=bead.w==primary.z?v:0.;
   }else if(hit.w>0.)volume.b=v;
   else volume.a=v;
-  gl_Position=vec4((vec2(waterCell(hit.xy))+.5)/vec2(194.,242.)*2.-1.,0.,1.);
+  gl_Position=vec4((vec2(waterCell(hit.xy))+.5)/vec2(194.,243.)*2.-1.,0.,1.);
 }`,`#version 300 es
 precision highp float;
 in vec4 volume;out vec4 o;
@@ -230,6 +239,7 @@ void main(){ivec2 i=ivec2(gl_FragCoord.xy);o=texelFetch(a,i,0)+texelFetch(b,i,0)
     stream(0,drops,4,88,48,4);stream(1,paramBuf,1,12,0,4);
     for(let i=0;i<3;i++)stream(i+2,beads,4,48,i*16,1);
     gl.enable(gl.BLEND);gl.blendFunc(gl.ONE,gl.ONE);
+    stream(7,drops,1,88,76,4);
     stream(5,oldDrops,1,88,56,4);stream(6,oldBeads,1,48,40,1);
     gl.drawArraysInstanced(gl.POINTS,0,2,sprayCount);
     gl.disable(gl.BLEND);
@@ -248,13 +258,15 @@ void main(){ivec2 i=ivec2(gl_FragCoord.xy);o=texelFetch(a,i,0)+texelFetch(b,i,0)
     const data=new Float32Array(w*h*4),sum=[0,0,0,0];
     gl.bindFramebuffer(gl.FRAMEBUFFER,total.fbo);gl.readPixels(0,0,w,h,gl.RGBA,gl.FLOAT,data);
     gl.bindFramebuffer(gl.FRAMEBUFFER,null);
-    for(let i=0;i<data.length;i++)sum[i%4]+=data[i];
+    let glassInput=0;
+    for(let i=0;i<data.length-4*w;i++)sum[i%4]+=data[i];
+    for(let i=data.length-4*w;i<data.length;i+=4)glassInput+=data[i];
     const a=new Float32Array(sprayCount*12);
     gl.bindBuffer(gl.ARRAY_BUFFER,beadBuffer);gl.getBufferSubData(gl.ARRAY_BUFFER,0,a);
     let air=0;
     for(let i=0;i<a.length;i+=12)if(a[i+11]===0)air+=Math.PI/6*a[i+7]**3;
     const [rain,lift,returned,wall]=sum,road=rain-lift+returned;
-    return {direct,rain,lift,returned,road,air,wall,residual:rain-road-air-wall};
+    return {direct,rain,glassInput,lift,returned,road,air,wall,residual:rain-road-air-wall};
   }
   return {read,step,get texture(){return total.tex;},
     snapshot(){const dst=alloc();copy(total,dst);return dst;},
@@ -437,4 +449,64 @@ const roadSurface=`    // warp the puddle noise with a slow second noise: breaks
     ${sceneGeometry?.some(b=>b.min[1]<=0) ? `if(${sceneGeometry.filter(b=>b.min[1]<=0).map(b=>`(hit.x>=${Number(b.min[0]).toFixed(6)}&&hit.x<${Number(b.max[0]).toFixed(6)}&&hit.z>=${Number(b.min[2]).toFixed(6)}&&hit.z<${Number(b.max[2]).toFixed(6)})`).join('||')})pn=${(PUD_LO-.1).toFixed(6)};` : ''}
 `;
   return {impactGLSL,rippleVS,rippleFS,sprayCount,secondaryWaves,splVS,splFS,roadNoise,roadSurface};
+}
+
+// Optical envelope of unresolved spray, tied to the primary impact clock.
+// This does not inject a second particle mass into the water solver.
+function createImpactMist({gl,program,impactGLSL,amount}){
+  const p=program(`#version 300 es
+precision highp float;
+${impactGLSL}
+layout(location=0) in vec2 corner;
+uniform mat4 vp;
+uniform vec3 wind,eye,right,up,lamp;
+uniform float time;
+out vec2 uv;
+out vec3 light;
+out float seed;
+void main(){
+  float age=time-impact.z;
+  seed=fract(sin(dot(impact.xy,vec2(31.37,17.83)))*438.37);
+  float life=.30+.28*seed;
+  float t=age/life;
+  if(impact.w<=0.||t<0.||t>=1.){gl_Position=vec4(2.,2.,2.,1.);return;}
+  float power=impactPower();
+  float calm=1.-smoothstep(2.5,8.,length(wind));
+  vec3 center=vec3(impact.x,0.,impact.y);
+  float puff=sqrt(t);
+  center.xz+=wind.xz*age*(.12+.22*t)+incidence()*.10*puff;
+  center.y=(.02+.14*puff)*(.55+.65*seed)*power;
+  float w=(.035+.21*puff)*(.55+.55*power);
+  vec3 world=center+right*w*corner.x+up*center.y*corner.y;
+  world.xz+=wind.xz*corner.y*.022*puff;
+  gl_Position=vp*vec4(world,1.);
+  uv=corner;
+  float fade=smoothstep(0.,.10,t)*(1.-smoothstep(.16,1.,t));
+  float dist=distance(eye,center);
+  float back=1./(1.+.25*dot(lamp-center,lamp-center));
+  light=(vec3(.48,.64,.82)+back*vec3(1.,.76,.45))*
+    (${amount.toFixed(4)}*(.003+.013*calm)*fade*power*power*exp(-.10*dist)*smoothstep(.6,1.6,dist));
+}`,`#version 300 es
+precision highp float;
+in vec2 uv;
+in vec3 light;
+in float seed;
+out vec4 color;
+void main(){
+  vec2 q=uv;
+  q.x+=.15*sin(q.y*4.+seed*32.)*q.y;
+  q.y+=.10*sin(q.x*7.+seed*18.);
+  float d=dot(q,q);
+  float wisps=.83+.17*sin(10.*q.x+seed*27.+2.*sin(4.*q.y));
+  color=vec4(light*wisps*exp(-3.2*d)*(1.-smoothstep(.65,1.,dot(uv,uv))),0.);
+}`);
+  return (solver,t,matrix,view,wind,lamp,count)=>{
+    if(!amount)return;
+    gl.useProgram(p);solver.bindImpact();
+    gl.uniformMatrix4fv(gl.getUniformLocation(p,'vp'),false,matrix);
+    gl.uniform1f(gl.getUniformLocation(p,'time'),t);
+    for(const [name,v] of Object.entries({eye:view.eye,right:view.right,up:view.up,wind,lamp}))
+      gl.uniform3fv(gl.getUniformLocation(p,name),v);
+    gl.drawArraysInstanced(gl.TRIANGLE_STRIP,0,4,count);
+  };
 }
