@@ -21,6 +21,7 @@ def main():
     ap.add_argument('--legacy-acoustics',action='store_true',help='use edge approximation and up to two reflections')
     ap.add_argument('--first-order',action='store_true',help='disable double reflections and edge diffraction')
     ap.add_argument('--no-reflections',action='store_true',help='omit reflected sound paths only')
+    ap.add_argument('--fragment-trace',action='store_true',help='write screen-space fragment tracks and mass ratios')
     ap.add_argument('--debris-preset',choices=['forest','urban'])
     ap.add_argument('--debris-kinds',nargs='+',choices=['grass','leaf','twig','fleck','seed','bark',
                     'paper','receipt','carton','film','wrapper','can'])
@@ -38,6 +39,7 @@ def main():
     ap.add_argument('--fps', type=int, default=30)
     ap.add_argument('--start', type=float, default=0)
     ap.add_argument('--background', default='vignaioli_night')
+    ap.add_argument('--setback',type=float,default=0,help='move camera back in metres, 0 to 4')
     ap.add_argument('--fov', type=float, default=44, help='vertical field of view in degrees')
     ap.add_argument('--wind-mode',choices=['full','neural'],default='full')
     ap.add_argument('--potential-mode',choices=['full','neural','tip'],default='full')
@@ -79,7 +81,7 @@ def main():
     if boundary is not None and (not isinstance(boundary,list) or not boundary):
         ap.error('boundary must be a nonempty array of min/max boxes')
     params = dict(windMode=args.wind_mode,lightning=1 if args.lightning else 0, mode=args.mode, mesh='voxel', occupancy='texture', showmesh=1, bg=args.background,
-                  fov=args.fov, aimX=args.aim_x, aimY=args.aim_y,
+                  setback=args.setback,fov=args.fov, aimX=args.aim_x, aimY=args.aim_y,
                   dropVariety=args.drop_variety, micro=args.micro, subgrid=args.subgrid, grime=args.grime, farRain=args.far_rain,
                   lens=1 if args.lens=='on' else 0, lensDrops=args.lens_drops, lensFog=args.lens_fog,
                   lensDiffraction=args.lens_diffraction,
@@ -153,6 +155,7 @@ def main():
             page.evaluate('''([echo,detail,advanced,volume])=>{window.probe=forestProbe();window.mixer=new ForestSound(48000,weatherPaths(),echo,detail,advanced,volume);
                 window.stats={water:0,leaves:0,peakRustle:0};}''',[not args.no_reflections,not args.first_order,not args.legacy_acoustics,not args.wave_2d])
             audio=bytearray()
+        tracks=[]
         encoder = subprocess.Popen(cmd, stdin=subprocess.PIPE)
         try:
             for frame in range(round(args.seconds * args.fps)):
@@ -160,6 +163,12 @@ def main():
                                      args.start + frame / args.fps)
                 if args.field_probe and frame % max(1,round(args.fps/4))==0:
                     probe.sample(page)
+                if args.fragment_trace:
+                    tracks.append(page.evaluate("""()=> (windModel.fragments?.snapshot().bodies??[]).map(p=>{
+                      const clip=r=>vp[r]*p.x+vp[r+4]*p.y+vp[r+8]*p.z+vp[r+12];
+                      return {id:p.phase,kind:p.kind,mode:p.mode,ratio:p.mass/p.dryMass,
+                              x:W*.5*(1+clip(0)/clip(3)),y:H*.5*(1-clip(1)/clip(3))};
+                    })"""))
                 encoder.stdin.write(base64.b64decode(data))
                 if args.sound:
                     count=round((frame+1)*48000/args.fps)-round(frame*48000/args.fps)
@@ -189,6 +198,8 @@ def main():
             print('Pollution (µg):', page.evaluate('rainPollutionUg()'), flush=True)
             if args.field_probe:
                 probe.finish(page,args.output)
+            if args.fragment_trace:
+                args.output.with_suffix('.tracks.json').write_text(json.dumps(dict(fps=args.fps,frames=tracks)))
             print('Fragments:',page.evaluate('windModel.fragments?.stats'),flush=True)
             print('Water (mm³):', page.evaluate('rainWaterMM3()'), flush=True)
         finally:

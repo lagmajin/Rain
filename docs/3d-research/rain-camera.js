@@ -1,4 +1,4 @@
-function createRainCamera({W,H,lamp,norm,cross,cameraHeight=1.65,fovDegrees=44,aimX=.5,aimY=-.35}){
+function createRainCamera({W,H,lamp,norm,cross,cameraHeight=1.65,setback=0,fovDegrees=44,aimX=.5,aimY=-.35}){
 // ---- math ----
 function perspective(fovy,asp,n,f){const t=1/Math.tan(fovy/2);return new Float32Array([t/asp,0,0,0, 0,t,0,0, 0,0,(f+n)/(n-f),-1, 0,0,2*f*n/(n-f),0])}
 function lookAt(e,c,u){
@@ -8,7 +8,7 @@ function lookAt(e,c,u){
   return new Float32Array([x[0],y[0],z[0],0, x[1],y[1],z[1],0, x[2],y[2],z[2],0, -(x[0]*e[0]+x[1]*e[1]+x[2]*e[2]),-(y[0]*e[0]+y[1]*e[1]+y[2]*e[2]),-(z[0]*e[0]+z[1]*e[1]+z[2]*e[2]),1]);
 }
 function mul(a,b){const o=new Float32Array(16);for(let c=0;c<4;c++)for(let r=0;r<4;r++){let s=0;for(let k=0;k<4;k++)s+=a[k*4+r]*b[c*4+k];o[c*4+r]=s}return o}
-const eye=[0,cameraHeight,0], fov=fovDegrees*Math.PI/180;
+const eye=[0,cameraHeight,-setback], fov=fovDegrees*Math.PI/180;
 const camTarget=[aimX,aimY,12]; // default pitch keeps wet road and lamp reflection in frame
 const view=lookAt(eye,camTarget,[0,1,0]);
 const proj=perspective(fov,W/H,0.08,250);

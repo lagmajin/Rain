@@ -21,14 +21,17 @@ const fragmentPresets={
 };
 
 function createFragmentDynamics({mulberry,amount=1,seed=19341,kinds=fragmentPresets.forest,
-  shutter=1/60,obstacles=[],supply,source,capacity=96}){
-  let bodies=[],stats={emitted:0,tree:0,wall:0,ground:0,water:0,drift:0};
+  shutter=1/60,obstacles=[],canopy=[],supply,source,capacity=96}){
+  let bodies=[],stats={emitted:0,tree:0,wall:0,ground:0,water:0,drift:0,caught:0,released:0,absorbedKg:0,peakMassRatio:1};
   function spawn(kind,x,y,z,vx,vy,vz,id){
     const r=mulberry(id),[lo,hi,aspect,density,cd,flex,floats,tint]=fragmentTypes[kind];
     const length=lo+(hi-lo)*r()**1.75,width=length*aspect*(.8+.4*r());
     const area=length*width,mass=area*density*(.7+.65*r());
     const phase=r()*6.283;
-    const p={x,y,z,vx,vy,vz,kind,length,width,mass,area,cd,flex,floats,
+    const retention=({paper:1.7,receipt:1.4,carton:1.25,bark:.42,twig:.21,film:.12,can:.015,
+      wrapper:.16,grass:.5,leaf:.42,seed:.74,fleck:.65})[kind];
+    const p={x,y,z,vx,vy,vz,kind,length,width,mass,dryMass:mass,retention,area,cd,flex,floats,
+      cooldown:0,hold:null,
       phase,angle:phase,roll:r()*6.28,spin:(r()-.5)*(6+19*flex),
       color:tint.map(c=>c*(.63+.48*r())),age:0,mode:'air',life:6+r()*4};
     bodies.push(p);stats.emitted++;
@@ -61,6 +64,53 @@ function createFragmentDynamics({mulberry,amount=1,seed=19341,kinds=fragmentPres
     p.spin+=vn*2;
     stats[shape.trunk?'tree':'wall']++;
   }
+  function hook(p){
+    if(p.mode!=='air'||p.cooldown>0||!canopy.length)return false;
+    // Segment capsules in world space. Store only stable indices in snapshots.
+    for(let i=0;i<canopy.length;i++){
+      const {a,b,radius}=canopy[i],r=radius+.38*p.length;
+      if(p.y<Math.min(a[1],b[1])-r||p.y>Math.max(a[1],b[1])+r||
+         p.x<Math.min(a[0],b[0])-r||p.x>Math.max(a[0],b[0])+r||
+         p.z<Math.min(a[2],b[2])-r||p.z>Math.max(a[2],b[2])+r)continue;
+      const dx=b[0]-a[0],dy=b[1]-a[1],dz=b[2]-a[2];
+      const u=Math.max(0,Math.min(1,((p.x-a[0])*dx+(p.y-a[1])*dy+(p.z-a[2])*dz)/
+        Math.max(1e-9,dx*dx+dy*dy+dz*dz)));
+      const x=a[0]+u*dx,y=a[1]+u*dy,z=a[2]+u*dz;
+      if(Math.hypot(p.x-x,p.y-y,p.z-z)>r)continue;
+      // Heavy, fast pieces deflect rather than fastening to foliage.
+      if(p.mass*Math.hypot(p.vx,p.vy,p.vz)>p.area*(2.4+1.3*p.flex)){
+        p.vy-=.4;p.vx*=.78;p.vz*=.78;p.cooldown=.12;return false;
+      }
+      // A central snag requires more work to loosen than an edge catch.
+      const engagement=1-Math.min(1,Math.hypot(p.x-x,p.y-y,p.z-z)/r);
+      p.hold={i,u,strain:0,engagement};
+      p.x=x;p.y=y;p.z=z;p.mode='caught';p.vx=p.vy=p.vz=0;
+      stats.caught++;return true;
+    }
+    return false;
+  }
+  function attached(p,air,dt){
+    const h=p.hold,{a,b}=canopy[h.i];
+    const at=j=>a[j]+(b[j]-a[j])*h.u;
+    p.vx=(at(0)-p.x)/dt;p.vy=(at(1)-p.y)/dt;p.vz=(at(2)-p.z)/dt;
+    p.x=at(0);p.y=at(1);p.z=at(2);
+    const relative=Math.hypot(air[0]-p.vx,air[1]-p.vy,air[2]-p.vz);
+
+    p.spin*=Math.exp(-dt*6);
+    p.roll+=dt*relative*.65;
+    const drag=.6*p.cd*p.area*relative**2;
+    const grip=p.area*(2.8+2.4*p.flex+1.2*Math.sin(p.phase))*(1+2*h.engagement);
+    // Accumulate overload relative to the moving anchor. A lull lets the
+    // branch relax. Bound the response to a single noisy velocity sample.
+    const load=Math.hypot(drag,p.mass*9.81)/grip;
+    const rate=Math.min(12,Math.max(0,load-.94))/(.84+.86*h.engagement+.4*p.flex);
+    h.strain=h.strain*Math.exp(-dt*(load<1?2.8:.36))+dt*rate;
+    if(h.strain>1){
+      p.mode='air';p.hold=null;p.cooldown=.38;p.spin+=relative;
+      stats.released++;return false;
+    }
+    return true;
+  }
   function step(t,dt){
     if(source&&bodies.length<capacity&&amount>0&&kinds.length){
       const r=mulberry(Math.imul(Math.round(t/dt),7331)+seed);
@@ -74,6 +124,16 @@ function createFragmentDynamics({mulberry,amount=1,seed=19341,kinds=fragmentPres
     const fields=supply(bodies,t);
     for(let i=0;i<bodies.length;i++){
       const p=bodies[i],{air,bed,depth,current}=fields[i];
+      // External liquid flux in kg/m²/s, optional. Bounded absorption
+      // affects gravity load and the drag/mass ratio, not just color.
+      const capacityKg=p.dryMass*p.retention;
+      const flux=Math.max(0,fields[i].waterFlux??0)+(p.mode==='water'?.35:0);
+      const added=(capacityKg-(p.mass-p.dryMass))*
+        -Math.expm1(-flux*dt*p.area*(.2+.68*p.flex)/capacityKg);
+      p.mass+=added;stats.absorbedKg+=added;
+      stats.peakMassRatio=Math.max(stats.peakMassRatio,p.mass/p.dryMass);
+      p.cooldown-=dt;
+      if(p.hold&&attached(p,air,dt)){p.age+=dt;continue;}
       const radius=p.kind==='can'?p.width*.5:.002;
       const floor=bed+radius,wet=depth>.002&&p.floats;
       const n=Math.max(2,Math.ceil(dt*Math.hypot(p.vx,p.vz)/.05)),h=dt/n;
@@ -104,6 +164,7 @@ function createFragmentDynamics({mulberry,amount=1,seed=19341,kinds=fragmentPres
         p.angle+=h*p.spin;
         p.x+=p.vx*h;p.z+=p.vz*h;p.y+=p.vy*h;
         for(const obstacle of obstacles)contact(p,obstacle);
+        if(hook(p))break;
         if(p.y<=floor+(wet?depth:0)){
           const mode=wet?'water':'ground';
           if(mode!==p.mode)stats[mode]++;
@@ -130,14 +191,14 @@ function fragmentGeometry(bodies,shutter,t){
   for(const p of bodies){
     const {kind,length:L,width:W,phase,flex}=p;
     counts[kind]++;
-    const air=p.mode==='air',can=kind==='can',steps=air?14:1;
+    const air=p.mode==='air'||p.mode==='caught',can=kind==='can',steps=air?14:1;
     const fade=Math.min(1,p.age*14,(p.life-p.age)*3,(p.z-.55)*2);
     const alpha=fade*(kind==='film'?.36:.9);
     for(let k=0;k<steps;k++){
       const dt=shutter*.72*((k+.5)/steps-.5);
       const a=p.angle+p.spin*dt,b=p.roll+p.spin*.58*dt;
       const c=Math.cos(a),s=Math.sin(a),u=Math.sin(b),v=Math.cos(b);
-      const light=(air?.047:.026)*(.52+1.2*Math.abs(v*s));
+      const light=(.58+.42*p.dryMass/p.mass)*(air?.047:.026)*(.52+1.2*Math.abs(v*s));
       const emit=([l,w,d],tone=1)=>{
         l*=L;w*=W;d*=air||can?W:.002;
         const x=air?c*l-s*(w*v-d*u):c*l-s*w;

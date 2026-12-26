@@ -5,7 +5,7 @@ function pineBlocks(){
   return pineRoots.map(([x,z,h])=>({trunk:true,min:[x,0,z],max:[x+.001,h,z+.001]}));
 }
 function rainPines(){
-  const positions=[],colors=[],flex=[],tips=pineRoots.flatMap(([x,z,h])=>[x,.72*h,z]);
+  const shoots=[],positions=[],colors=[],flex=[],tips=pineRoots.flatMap(([x,z,h])=>[x,.72*h,z]);
   let tree=-1,anchor=-1;
   let seed=852;
   const rand=()=>((seed=Math.imul(1664525,seed)+1013904223>>>0)/4294967296);
@@ -53,12 +53,16 @@ function rainPines(){
       const dir=[Math.cos(a),rand()*.42-.23,Math.sin(a)],side=[-dir[2],0,dir[0]];
       const start=trunk(y),tip=add(start,dir,l),soft=.5+rand()*.55;
       anchor=y;tips.push(...tip);
+      const joint={tree,id:tips.length/3-1,y};
+      shoots.push({...joint,start,end:tip,f:0,g:soft,radius:.025});
       limb(start,tip,.039,.006,0,soft,5);
       for(let i=0;i<18;i++){
         const t=.15+.84*rand(),base=add(start,dir,l*t),f=t*soft;
         const end=add(add(base,side,(i%2?1:-1)*(.14+rand()*.42)*(1.3-t)),dir,.23);
         end[1]+=.15-rand()*.36;
         limb(base,end,.012,.004,f,f+.21,3);
+        // A capsule encloses the needles of each twig, not every triangle.
+        shoots.push({...joint,start:base,end,f,g:f+.21,radius:.086});
         for(let k=0;k<25;k++){
           const h=rand(),p=add(base,end.map((v,b)=>v-base[b]),h),w=f+h*.21;
           const q=add(p,[rand()-.5,rand()-.37,rand()-.5],.29),b=.085+rand()*.21;
@@ -67,7 +71,7 @@ function rainPines(){
       }
     }
   }
-  return {positions,colors,flex,tips};
+  return {positions,colors,flex,tips,shoots};
 }
 
 function pineSprings({gl,makeRT,program,fsVS,bindTarget,drawFullscreen,loc},fluid,tips){

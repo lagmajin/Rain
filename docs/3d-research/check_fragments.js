@@ -54,3 +54,31 @@ wet.restore(snap);
 wet.step(1,1/30);
 assert.deepEqual(wet.sample(1),after);
 console.log('mass, trunk, wall, puddle drift, deposition and replay passed');
+
+const branch={a:[0,2,2],b:[0,2,4],radius:.06};
+let gust=0,waterFlux=0;
+const caught=createFragmentDynamics({mulberry,canopy:[branch],supply:ps=>ps.map(()=>({
+  air:[gust,0,0],bed:0,depth:0,current:[0,0],waterFlux
+}))});
+const leaf=caught.spawn('leaf',0,2,3,0,0,0,33);
+caught.step(0,1/30);
+assert.equal(leaf.mode,'caught');
+assert.equal(leaf.mass,leaf.dryMass);
+branch.a[0]=branch.b[0]=.025;
+waterFlux=.028;
+for(let i=1;i<=30;i++)caught.step(i/30,1/30);
+assert.equal(leaf.mode,'caught');
+assert.equal(leaf.x,.025);
+assert(leaf.mass>leaf.dryMass);
+const saved=caught.snapshot();
+gust=-10;
+for(let i=31;i<61;i++)caught.step(i/30,1/30);
+assert.equal(leaf.mode,'air');
+assert(leaf.vx<0 && caught.stats.released===1);
+const replay=caught.snapshot();
+caught.restore(saved);for(let i=31;i<61;i++)caught.step(i/30,1/30);
+assert.deepEqual(caught.snapshot(),replay);
+waterFlux=100;
+caught.step(32/30,1/30);
+assert(caught.stats.peakMassRatio<=1+leaf.retention+1e-9);
+console.log('dry hold, moving anchor, soaking, gust release, replay and saturation passed');
