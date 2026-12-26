@@ -274,3 +274,32 @@ RTX 4070 Tiで順次実行。373〜732更新の物理＋追跡の同期中央値
 標準では514更新で最高4.79 km。仮温位由来の浮力−0.052 m/s²。全域の雲水＋氷晶の単純和は300更新77182から732更新41739へ減った。移動窓に含まれる領域が変わるので水量収支とは区別する。前節と同じLogroño実写の4フレームと比較。上部が横に広がるが、孤立した塔が再成長する様子は弱い。旧版と検出時刻・追跡する気塊が異なり、最高高度の差を密度だけに帰属できない。
 
 RTX 4070 Ti、192×112×128、連成AMR、n4、物理のみ交互測定。81〜240更新の中央値は一定密度20.73 ms、成層23.78 ms（+14.7%）。成層側は温位混合も含む。本編サイズの標準試験では301更新以降の診断なし更新の物理中央値44.79 ms。単独検査で鉛直流による水分パルスの重み付き和540.52691→540.52693、単純和1000→1088.29。矩形速度パルスの質量発散L2ノルムは親格子のn4圧力補正で7.91→2.40。有限反復の残差がある。
+
+## 気塊の鉛直運動量収支
+
+    python docs/3d-research/electrified_cloud.py --droplets --cs .23 --sublimation --pressure n4 --convection --composite --frames 732 --anelastic --follow --momentum --ground-charge --cold-pool --conservative --padding 40 --inflow-rh .88 --edge .95 --out preview/momentum.mp4
+    python docs/3d-research/check_unified.py --fv --padding 40 --inflow-rh .88 --budget --anelastic --follow --momentum --steps 732 --out preview/momentum-budget.csv
+    python docs/3d-research/check_momentum.py preview/matched.csv --steps 480 --schedule preview/momentum.window.csv
+    python docs/3d-research/check_momentum.py preview/no-load.csv --steps 480 --case no-load --schedule preview/momentum.window.csv
+    python docs/3d-research/check_momentum.py preview/no-sgs.csv --steps 480 --case no-sgs --schedule preview/momentum.window.csv
+    python docs/3d-research/check_momentum.py preview/no-damping.csv --steps 480 --case no-damping --schedule preview/momentum.window.csv
+    python docs/3d-research/track_overlay.py preview/momentum.front.csv preview/forces.ass --window preview/momentum.window.csv --padding 40 --frames 732
+    cd preview
+    ffmpeg -i momentum.silent.mp4 -i momentum.wav -vf "ass=forces.ass" -c:v libx264 -crf 15 -c:a aac -b:a 192k -movflags +faststart forces.mp4
+
+[上昇流の運動方程式](https://doi.org/10.1029/2008GL036692)と[LESの渦粘性](https://doi.org/10.1007/s10546-025-00919-8)を参考に、単位質量あたりの鉛直運動量を格子速度で集計。既存の浮力ブレンドと雲水・氷晶・霰の荷重に加え、--momentum で雨の荷重と鉛直速度の乱流拡散を有効にする。--follow との併用では冷気縁で地表供給を切った時点から有効。雲水と同じ係数0.026を雨にも使用。格子未満の拡散はひずみから得たスカラー拡散率に0.7を掛け、隣り合う鉛直速度の差に比例する運動量を小さい側の面密度で交換する。全応力テンソルは解かない。速度に0.984を掛ける既存の減衰は独立に記録。
+
+momentum-budget.forces.csv は更新前座標で移流、浮力、雲水、氷・霰、雨、一律減衰、拡散、境界、親格子の圧力差、AMRによる補正を積算し、更新後の速度場で位置移動分を加える。外へ出た点は除外。圧力項は内点で −Δφ/ρ面、固定境界ではその拘束を含む。浮力はコードが実際に速度へ加えた値で、別表の仮温位由来の浮力とは異なる。732更新で5604点時刻の最大閉合誤差4.59e−8。乾燥質量加重の累積残差は水分−2.23e−9 kg/kg、熱+0.192 J/kg。
+
+seed 41の13点について381〜449更新の累積寄与を平均すると、一律減衰−0.0888、荷重計−0.0785、移流と追跡位置−0.0348、圧力+0.0518、AMR−0.0051、浮力+0.0024、乱流拡散+0.00007。平均速度は+0.1523から−0.0006へ。同じ初期条件と窓経路で荷重なしは480更新まで正、乱流拡散なしは449、一律減衰なしは430更新で初めて負。減衰を外すと軌道と圧力場も変わる。今回の失速に荷重が寄与したという感度試験で、自然界での普遍的な順位は示さない。
+
+本編は732更新までに1点が流出し、最高4.92 km。窓内雲水＋氷晶の単純和は約77182から31613まで減少した。Logroñoの実写の4時点に比べ、横に広がる上部が目立ち、独立した塔の再成長は弱い。自律的に成長し続ける深い対流は未確認。動画と収支の軌跡は一致。下記切替追加後の再コンパイルでは丸め差により軌跡がわずかに変わるため、対照同士は同一ビルドで比較する。
+
+## 雨と雷の局所モデルの切替
+
+    python docs/3d-research/weather_surrogate.py
+    python docs/3d-research/check_weather_modes.py preview/weather-modes.csv
+
+上記の雲動画コマンドへ --rain-mode neural と --lightning-mode neural を独立に追加できる。既定は両方 full。実行中は Storm.set_weather_modes(rain="full",lightning="neural") などで両方を設定。雨は統合熱力学モデルの雨滴蒸発・給湿用飽和蒸気圧、雷は氷晶と霰の衝突帯電の温度応答のみ。雨の輸送、電場、放電経路、雷鳴は物理計算のまま。森のWebGLシーンとは別。圧力予測は --pressure n4 で維持し、--pressure j20 で従来反復に戻せる。
+
+−80〜48 ℃の4097点で固定ReLU基底128個の出力層を最小二乗学習。推論は区間ごとの傾きと切片に変換し、範囲外では解析式へ戻す。混相柱の単段比較で蒸発量・帯電量の相対L2誤差は0.014%、0.062%。RTX 4070 Tiの同期中央値は雨0.687→0.685 ms、帯電1.031→1.040 ms。192×112×128の同じ発達過程で設定を往復し、最初の80更新を除く40回ずつの中央値は従来48.28 ms、運動量追加48.72 ms、両局所モデルをニューラル化して運動量追加47.67 ms。高速化の確証はない。描画、追跡収支、電場探索は除外。長時間の軌道一致は未検証。

@@ -95,3 +95,9 @@ impactMist（0～3、既定1）は着水で生じる水煙の光学濃度。0で
 check_mist.py は巻き戻しと、発生源を止めて速度場を固定したときの密度重心の移動を検査する。capture_mesh_scene.py は --mode rain、drizzle、storm（既定）を選択できる。
 
 [LUMA の光学条件](https://github.com/lagmajin/LightRaysLensFlareSim/blob/main/docs/bokeh.md) を参考に、画角と sensorMM（センサー横幅、既定36 mm）、fstop（1.4）、focus（9 m）から符号付き錯乱円半径を計算する。絞りは blades（7枚）と画面位置による口径食を使う。aperture は半径の演出用倍率。最大9画素、24標本の画面空間近似で、遮蔽の裏側は復元しない。ガラス上の水滴には別途、従来の屈折とぼけの近似を使う。
+
+## 突風で横切る小片
+
+    python docs/3d-research/capture_mesh_scene.py preview/pines.json preview/gustbits.mp4 --background misty_pines --mode storm --sound --seconds 6 --fps 30 --debris 1.3
+
+pines.json は空配列。URL の debris または録画の --debris は0〜2。森の storm の既定は1、他は0。0で停止。風の突風積分に追従する短い飛行をシードと時刻から復元し、二枚の折れた三角形を露光中18時点で合成する。奥行きと鏡面反射に対応。流体格子の直接積分、衝突、着地後の堆積は扱わない。雨水収支に加えない乾いた小片の視覚モデル。

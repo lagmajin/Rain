@@ -111,6 +111,7 @@ class FrontExperiment:
             self.trigger=i
             s.forcing=s.supply=0.
             s.set_inflow()
+            if getattr(s,"momentum",False):s.enable_momentum()
             print("front",i,loc[0],len(zx),flush=True)
         else:self.points=track(s,self.points)
         pts=self.points.get()

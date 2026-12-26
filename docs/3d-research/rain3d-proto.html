@@ -27,6 +27,7 @@ html,body{margin:0;background:#000}canvas{display:block}
 <script src="rain-lens-water.js"></script>
 <script src="rain-outdoor.js"></script>
 <script src="rain-sound.js"></script>
+<script src="rain-debris.js"></script>
 <script src="rain-litter.js"></script>
 <script src="rain-pines.js"></script>
 <script src="rain-fluid.js"></script>
@@ -1405,6 +1406,9 @@ function updateLensWater(t){
   const state=lensWater.seek(Math.max(0,t));lensTrailRenderer.draw(state.trails);
   return state;
 }
+const debrisAmount=setting("debris",forest&&STORM?1:0,0,2);
+const windDebris=debrisAmount?createRainDebris({gl,program,mulberry,squall,
+  wind:WIND,storm:STORM,amount:debrisAmount,shutter:SHUTTER}):null;
 let lastRenderTime=0;
 function renderAt(t,scatterPass=scattering){
   lastRenderTime=t;
@@ -1417,6 +1421,7 @@ function renderAt(t,scatterPass=scattering){
   drawBG(t,{eye:eyeM,fwd:fwdM,right:rightM,up:upM},true,null,vpM,scatterPass);
   if(sceneView){sceneView.draw(vpM,eyeM,lamp,t,WIND,useSurfaceLight?scatterPass:null);gl.depthMask(false);}
   gl.enable(gl.BLEND);gl.blendFunc(gl.ONE,gl.ONE);
+  windDebris?.draw(t,vpM,!!sceneView);gl.blendFunc(gl.ONE,gl.ONE);
   lightning.draw(t,vpM);
   drawRain(t,vpM,REW,REH,0);
   gl.depthMask(true);
@@ -1428,6 +1433,7 @@ function renderAt(t,scatterPass=scattering){
   // keep only color attachment 0 for the additive passes (depth target is final now)
   gl.drawBuffers([gl.COLOR_ATTACHMENT0,gl.NONE]);
   gl.enable(gl.BLEND);gl.blendFunc(gl.ONE,gl.ONE);
+  windDebris?.draw(t,vp,!!sceneView);gl.blendFunc(gl.ONE,gl.ONE);
   lightning.draw(t,vp);
   drawSplashes(t,vp);
 

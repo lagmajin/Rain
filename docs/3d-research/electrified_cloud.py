@@ -3,7 +3,7 @@ from storm_cloud import Cloud,SHAPE,F,cp,np
 from scipy.fft import dstn,idstn
 
 class Storm(Cloud):
-    def __init__(self,seed=41,efficiency=1.,droplets=False,cs=0.,sublimation=False,convection=False,amr=False,two_way=False,composite=False,cold_pool=False,cape=False,lapse=6.6,surface_rh=.78,history=False,edge=0.,unified=False,conservative=False,padding=0,inflow_rh=None,ground_charge=False,anelastic=False):
+    def __init__(self,seed=41,efficiency=1.,droplets=False,cs=0.,sublimation=False,convection=False,amr=False,two_way=False,composite=False,cold_pool=False,cape=False,lapse=6.6,surface_rh=.78,history=False,edge=0.,unified=False,conservative=False,padding=0,inflow_rh=None,ground_charge=False,anelastic=False,rain_mode="full",lightning_mode="full"):
         if cs<0 or not np.isfinite(cs) or (cs and not droplets):
             raise ValueError("cs requires a finite nonnegative coefficient and droplet bins")
         self.cs,self.sublimation=cs,sublimation
@@ -56,6 +56,14 @@ class Storm(Cloud):
         self.rng=np.random.default_rng(seed)
         if unified:self.integrate_water()
         if self.through:self.set_inflow(inflow_rh)
+        self.set_weather_modes(rain_mode,lightning_mode)
+
+    def set_weather_modes(self,rain="full",lightning="full"):
+        from weather_surrogate import select
+        if rain=="neural" and not self.unified:
+            raise ValueError("neural rain requires unified thermodynamics")
+        self.rain_net,self.charge_net=select("rain",rain),select("lightning",lightning)
+
 
     def set_inflow(self,rh=None):
         """None restores the ambient sounding while keeping the through-flow."""
@@ -103,13 +111,22 @@ class Storm(Cloud):
         self.parcels[...,:2]=self.env[None,:,None,:2]
         self.updated=cp.empty_like(self.q)
 
+    def enable_momentum(self,viscosity=1.,load=1.,damping=.984):
+        if not self.cold_pool or not self.cs:raise ValueError("momentum requires precipitation and strain mixing")
+        self.include_rain=True
+        self.viscosity,self.load_factor,self.damping=viscosity,load,damping
+
     def step(self,latent=1.2,wind=.34):
         self.wind=F(wind)
         if self.through and not 0<=wind<=.65:raise ValueError("through-flow wind must be in [0,.65]")
         if isinstance(self.reserve,cp.ndarray):
             self.call('recharge',self.reserve,self.v,n=self.reserve.size)
+        self.stress=np.uint64(0)
         if self.cs:
             self.call('strain_k',self.v,self.rhs,F(self.cs))
+            if self.viscosity:
+                self.stress=self.tmp
+                self.call('vertical_stress',self.v,self.rhs,self.stress,F(self.viscosity))
             if self.anelastic:
                 self.call('mix_theta',self.rhs,self.parcels,self.updated,self.env)
                 self.parcels,self.updated=self.updated,self.parcels
@@ -118,10 +135,11 @@ class Storm(Cloud):
             self.bins,self.next_bins=self.next_bins,self.bins
             self.ice,self.tmpice=self.tmpice,self.ice
         if isinstance(self.reserve,cp.ndarray):self.loading=self.ice
+        self.rain_load=self.rain if getattr(self,"include_rain",False) else np.uint64(0)
         super().step(latent,wind)
         if self.sublimation:
             self.call('sublimate',self.q,self.ice,F(latent),self.profile,self.thermal,self.env)
-        self.call('mixed',self.v,self.q,self.ice,self.tmpice,F(self.efficiency),self.bins,self.rain,self.profile,self.thermal,self.env,self.wet,self.lost)
+        self.call('mixed',self.v,self.q,self.ice,self.tmpice,F(self.efficiency),self.bins,self.rain,self.profile,self.thermal,self.env,self.wet,self.lost,self.charge_net)
         self.ice,self.tmpice=self.tmpice,self.ice
         for axis in range(3):
             self.call('transport',self.v,self.ice,self.tmpice,np.int32(axis))
@@ -138,7 +156,7 @@ class Storm(Cloud):
                 self.wet,self.wet_tmp=self.wet_tmp,self.wet
                 self.rain,self.rain_tmp=self.rain_tmp,self.rain
         self.call('rain_exchange',self.q,self.v,self.rain,self.cold,self.cold_tmp,
-                  F(latent),F(self.cooling),F(self.supply),self.source,self.origin,self.parcels,self.env,np.int32(self.unified))
+                  F(latent),F(self.cooling),F(self.supply),self.source,self.origin,self.parcels,self.env,np.int32(self.unified),self.rain_net)
         self.cold,self.cold_tmp=self.cold_tmp,self.cold
 
     def refine(self,latent):
@@ -290,11 +308,13 @@ class Storm(Cloud):
         return segments,amount
 
 
-def render(out,frames=360,seed=41,threshold=.034,neural=False,pressure="j20",classic=False,droplets=False,cs=0.,sublimation=False,convection=False,amr=False,two_way=False,composite=False,cold_pool=False,cape=False,lapse=6.6,surface_rh=.78,history=False,edge=0.,unified=False,conservative=False,padding=0,inflow_rh=None,cut_at=None,follow=False,ground_charge=False,anelastic=False):
+def render(out,frames=360,seed=41,threshold=.034,neural=False,pressure="j20",classic=False,droplets=False,cs=0.,sublimation=False,convection=False,amr=False,two_way=False,composite=False,cold_pool=False,cape=False,lapse=6.6,surface_rh=.78,history=False,edge=0.,unified=False,conservative=False,padding=0,inflow_rh=None,cut_at=None,follow=False,ground_charge=False,anelastic=False,momentum=False,rain_mode="full",lightning_mode="full"):
     import subprocess
     from scipy.io import wavfile
     from lightning_thunder import pressure_sources,thunder
-    s=Storm(seed,droplets=droplets,cs=cs,sublimation=sublimation,convection=convection,amr=amr,two_way=two_way,composite=composite,cold_pool=cold_pool,cape=cape,lapse=lapse,surface_rh=surface_rh,history=history,edge=edge,unified=unified,conservative=conservative,padding=padding,inflow_rh=inflow_rh,ground_charge=ground_charge,anelastic=anelastic)
+    s=Storm(seed,droplets=droplets,cs=cs,sublimation=sublimation,convection=convection,amr=amr,two_way=two_way,composite=composite,cold_pool=cold_pool,cape=cape,lapse=lapse,surface_rh=surface_rh,history=history,edge=edge,unified=unified,conservative=conservative,padding=padding,inflow_rh=inflow_rh,ground_charge=ground_charge,anelastic=anelastic,rain_mode=rain_mode,lightning_mode=lightning_mode)
+    s.momentum=momentum
+    if momentum and not follow:s.enable_momentum()
     if unified or conservative:history=droplets=True
     s.sculpt=not classic
     if pressure!="j20":
@@ -401,4 +421,7 @@ if __name__=='__main__':
     ap.add_argument("--follow",action="store_true")
     ap.add_argument("--ground-charge",action="store_true")
     ap.add_argument("--anelastic",action="store_true")
+    ap.add_argument("--momentum",action="store_true")
+    ap.add_argument("--rain-mode",choices=("full","neural"),default="full",help="saturation pressure for rain evaporation")
+    ap.add_argument("--lightning-mode",choices=("full","neural"),default="full",help="temperature response of collision charging")
     render(**vars(ap.parse_args()))

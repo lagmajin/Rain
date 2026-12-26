@@ -73,9 +73,10 @@ def benchmark(out,fv=False,**domain):
     print('median',np.nanmedian(np.array(rows)[100:],0))
 
 
-def budget(out,fv=False,follow=False,steps=450,**domain):
+def budget(out,fv=False,follow=False,steps=450,momentum=False,**domain):
     s=make(True,**domain)
     s.conservative=fv
+    s.momentum=momentum
     s.work=cp.empty_like(s.p)
     if not fv:
         # Same reference as the flux integral. Interpolate departure theta
@@ -128,12 +129,19 @@ extern "C" __global__ void legacy_work(float4* v,float4* parcels,float4* env,flo
             else:flux[5]+=.5*total(u*s.rain[:,:,-1])*scale
         dispatch(name,*args,**kwargs)
     s.call=observe
+    if momentum:
+        from check_momentum import VerticalBudget
+        from pathlib import Path
+        vertical=VerticalBudget(s)
     rows=[]
     prev=None
     for i in range(1,steps+1):
         flux=np.zeros(6)
         s.after_adjustment=None
+        probe=momentum and experiment.trigger is not None
+        if probe:vertical.begin(experiment.points)
         s.step()
+        if probe:vertical.end(experiment.points,experiment.active)
         if i%4==0:s.discharge()
         a,b=s.ledger
         errors=cp.abs(a[...,:2]).max((0,1,2)).get()
@@ -174,6 +182,9 @@ extern "C" __global__ void legacy_work(float4* v,float4* parcels,float4* env,flo
                      feed,heat,total(b[...,2]),total(a[...,3]),*early,*late,relax,work,early[1]-relax-work,*flux,*window,top,*end])
     np.savetxt(out,rows,delimiter=',',header='step,max_dwater,max_dheat,condense,evaporate,feed,feed_heat,fade,liquid_fade,early_water,early_heat,late_water,late_heat,relax,work,heat_residual,in_vapor,out_vapor_liquid,in_heat,out_heat,out_ice,out_rain,window_in_water,window_out_water,window_in_heat,window_out_heat,top_ice,inventory_incl_runoff,enthalpy')
     a=np.array(rows)
+    if momentum and vertical.rows:
+        vertical.save(Path(out).with_suffix('.forces.csv'))
+        experiment.save(Path(out))
     print('weight',s.shape[0]*s.shape[2]*float(s.weights.sum(dtype=cp.float64)))
     print('initial',start,'final',a[-1,-2:],'max',a[:,1:3].max(0),'sum',a[:,3:-2].sum(0))
 
@@ -192,7 +203,9 @@ if __name__=='__main__':
     ap.add_argument("--follow",action="store_true")
     ap.add_argument("--steps",type=int,default=450)
     ap.add_argument("--anelastic",action="store_true")
+    ap.add_argument("--momentum",action="store_true")
     args=ap.parse_args()
+    if args.momentum and not args.follow:ap.error("momentum audit requires --follow")
     domain={}
     if args.padding or args.inflow_rh is not None:
         if not args.fv or args.switch:ap.error("use --fv without --switch for domain comparisons")
@@ -202,7 +215,7 @@ if __name__=='__main__':
         domain.update(anelastic=True,conservative=True)
     if args.follow:
         if not args.budget or args.inflow_rh is None:ap.error("follow requires --budget --fv --inflow-rh")
-        budget(args.out,True,follow=True,steps=args.steps,ground_charge=True,**domain)
+        budget(args.out,True,follow=True,momentum=args.momentum,steps=args.steps,ground_charge=True,**domain)
     elif args.native:native(args.out,args.fv,args.switch,args.earliest,args.duration,**domain)
     elif args.budget:budget(args.out,args.fv,steps=args.steps,**domain)
     else:benchmark(args.out,args.fv,**domain)

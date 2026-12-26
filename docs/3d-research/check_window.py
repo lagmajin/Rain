@@ -14,7 +14,7 @@ def smoke():
     s.ice.fill(0)
     s.ice[32,0,33]=cp.asarray([.1,.2,.04,-.08])
     for _ in range(5):
-        s.call('mixed',s.v,s.q,s.ice,s.tmpice,np.float32(0),s.bins,s.rain,s.profile,s.thermal,s.env,s.wet,s.lost)
+        s.call('mixed',s.v,s.q,s.ice,s.tmpice,np.float32(0),s.bins,s.rain,s.profile,s.thermal,s.env,s.wet,s.lost,s.charge_net)
         s.ice,s.tmpice=s.tmpice,s.ice
         s.precipitation(1.2)
     deposited=s.ground[32,33].get()

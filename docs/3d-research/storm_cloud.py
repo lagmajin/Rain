@@ -41,6 +41,10 @@ class Cloud:
         self.origin=self.next_origin=self.profile=np.uint64(0)
         self.parcels=self.updated=self.env=np.uint64(0)
         self.anelastic=False
+        self.stress=self.rain_load=self.terms=np.uint64(0)
+        self.damping=.984
+        self.load_factor=1.
+        self.viscosity=0.
         self.conservative=False
         self.work=np.uint64(0)
         self.unified=False
@@ -73,7 +77,7 @@ class Cloud:
 
     def step(self,latent,wind):
         if self.conservative:self.advect_scalars()
-        self.call('evolve',self.v,self.q,self.V,self.Q,self.noise,F(self.time),F(latent),F(wind),F(self.storm),self.bins,self.next_bins,self.reserve,self.loading,self.profile,F(self.forcing),self.origin,self.next_origin,self.parcels,self.updated,self.env,F(self.feedback),np.int32(self.unified),self.ledger,np.int32(self.conservative))
+        self.call('evolve',self.v,self.q,self.V,self.Q,self.noise,F(self.time),F(latent),F(wind),F(self.storm),self.bins,self.next_bins,self.reserve,self.loading,self.profile,F(self.forcing),self.origin,self.next_origin,self.parcels,self.updated,self.env,F(self.feedback),np.int32(self.unified),self.ledger,np.int32(self.conservative),self.stress,self.rain_load,self.terms,F(self.damping),F(self.load_factor))
         self.parcels,self.updated=self.updated,self.parcels
         self.origin,self.next_origin=self.next_origin,self.origin
         self.bins,self.next_bins=self.next_bins,self.bins

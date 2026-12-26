@@ -21,6 +21,7 @@ def main():
     ap.add_argument('--legacy-acoustics',action='store_true',help='use edge approximation and up to two reflections')
     ap.add_argument('--first-order',action='store_true',help='disable double reflections and edge diffraction')
     ap.add_argument('--no-reflections',action='store_true',help='omit reflected sound paths only')
+    ap.add_argument('--debris',type=float,help='windborne debris, 0 to 2')
     ap.add_argument('--sound',action='store_true',help='synthesize stereo weather audio')
     ap.add_argument('mesh', type=Path)
     ap.add_argument('output', type=Path)
@@ -76,6 +77,9 @@ def main():
                   controls=0)
     if not args.no_auto_ground:
         params['autoground'] = 1
+    if args.debris is not None:
+        if not 0<=args.debris<=2:ap.error("debris must be 0 to 2")
+        params["debris"]=args.debris
     url = Path(__file__).with_name('rain3d-proto.html').resolve().as_uri() + '?' + urlencode(params)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with sync_playwright() as playwright:

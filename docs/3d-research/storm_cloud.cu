@@ -55,7 +55,7 @@ __device__ float4 grow(float4 m,float excess,float cap,float* exchange){
  *exchange=result.x+result.y+result.z+result.w-before;
  return result;
 }
-extern "C" __global__ void evolve(float4* v,float4* q,float4* V,float4* Q,float* noise,float time,float latent,float wind,float storm,float4* bins,float4* result,float* reserve,float4* loading,float2* profile,float forcing,float* origin,float* nextOrigin,float4* parcels,float4* updated,float4* env,float feedback,int unified,float4* audit,int fv){
+extern "C" __global__ void evolve(float4* v,float4* q,float4* V,float4* Q,float* noise,float time,float latent,float wind,float storm,float4* bins,float4* result,float* reserve,float4* loading,float2* profile,float forcing,float* origin,float* nextOrigin,float4* parcels,float4* updated,float4* env,float feedback,int unified,float4* audit,int fv,float* stress,float* rainLoad,float4* terms,float damping,float loadFactor){
  GRID
  float4 u=v[i];
  float a=x-u.x,d=y-u.y,e=z-u.z;
@@ -161,8 +161,12 @@ extern "C" __global__ void evolve(float4* v,float4* q,float4* V,float4* Q,float*
     float fraction=sat(nextOrigin[i])*sat((m.y+m.z)/fmaxf(.1f,cap));
     buoyancy=mix(buoyancy,.18f*B,(.12f+.43f*sat((y-7)/18.f))*fraction);
  }
- w.y=w.y*.984f+buoyancy-.026f*m.z;
- if(loading)w.y-=.026f*(loading[i].x+loading[i].y);
+ float cloud=-.026f*loadFactor*m.z;
+ float solid=loading?-.026f*loadFactor*(loading[i].x+loading[i].y):0;
+ if(terms)terms[i]=make_float4(w.y,buoyancy,cloud,solid);
+ w.y=w.y*damping+buoyancy+cloud+solid;
+ if(stress)w.y+=stress[i];
+ if(rainLoad)w.y-=.026f*loadFactor*rainLoad[i];
  w.z=w.z*.98f+.014f*tri(noise,x+17,y,z+7);
  w.x*=fade;w.y*=fade*sat(y*.25f);w.z*=fade;
  // Matched normal speeds give zero net air flux on each horizontal layer.
@@ -370,7 +374,23 @@ __device__ float capacity(float T,float4 ref,float scale){
  float e=fminf(.9f*ref.w,611.2f*expf(17.67f*(T-273.15f)/(T-29.65f)));
  return .622f*e/(ref.w-e)/scale;
 }
-extern "C" __global__ void mixed(float4* v,float4* q,float4* ice,float4* next,float efficiency,float4* bins,float* rain,float2* profile,float4* thermal,float4* env,float2* wet,float* lost){
+// Compiled single hidden-layer ReLU, with analytic extrapolation outside training.
+__device__ float local_net(const float2* net,float c){
+ int j=min(127,max(0,(int)floorf(c+80)));
+ float2 pair=net[j];
+ return pair.x+pair.y*(c-(j-80));
+}
+__device__ float charge_factor(float c,const float2* net){
+ if(net && c>=-80 && c<=48)return sat(local_net(net,c));
+ return expf(-sq((c+16)/10));
+}
+__device__ float rain_capacity(float T,float4 ref,float scale,const float2* net){
+ float c=T-273.15f;
+ if(!net || c< -80 || c>48)return capacity(T,ref,scale);
+ float e=fminf(.9f*ref.w,local_net(net,c));
+ return .622f*e/(ref.w-e)/scale;
+}
+extern "C" __global__ void mixed(float4* v,float4* q,float4* ice,float4* next,float efficiency,float4* bins,float* rain,float2* profile,float4* thermal,float4* env,float2* wet,float* lost,const float2* net){
  GRID
  float4 u=v[i];
  float4 a=ice[i];
@@ -406,7 +426,7 @@ extern "C" __global__ void mixed(float4* v,float4* q,float4* ice,float4* next,fl
  q[i].x+=.13f*(freeze+rime-melt*(gm+im));
  if(thermal)thermal[i].x+=333.f*env[0].y*(freeze+rime-melt*(gm+im))/env[y].z;
  // One non-inductive polarity regime. No charge source without liquid.
- float transfer=efficiency*im*gm*drop*.385f*expf(-sq((temp+16)/10));
+ float transfer=efficiency*im*gm*drop*.385f*charge_factor(temp,net);
  float fade=(1-melt)*sat((Y-1-y)*.125f);
  if(lost)lost[i]=(im+gm)*(1-melt)*(1-sat((Y-1-y)*.125f));
  float positive=a.z+transfer,negative=a.w-transfer;
@@ -555,6 +575,19 @@ extern "C" __global__ void strain_k(float4* v,float* K,float cs){
  float yz=v[t].z-v[b].z+v[h].y-v[f].y;
  float norm=sqrtf(.5f*(sq(xx)+sq(yy)+sq(zz))+.25f*(sq(xy)+sq(xz)+sq(yz)));
  K[i]=fminf(.16f,cs*cs*norm/.7f);
+}
+// Diffuse vertical momentum on its staggered control volumes.
+// Equal and opposite exchanges use a common face mass and viscosity.
+extern "C" __global__ void vertical_stress(float4* v,float* K,float* out,float factor){
+ GRID NEIGH
+ int nb[6]={l,r,b,t,f,h};
+ float dw=0;
+ for(int k=0;k<6;k++){
+    int j=nb[k],yy=j/X%Y;
+    float nu=fminf(.16f,factor*.35f*(K[i]+K[j]));
+    dw+=nu*fminf(1.f,faceR(yy)/faceR(y))*(v[j].y-v[i].y);
+ }
+ out[i]=dw;
 }
 __device__ void exchange4(float4& a,float4 center,float4 other,float k){
  a.x+=k*(other.x-center.x); a.y+=k*(other.y-center.y);
@@ -850,11 +883,11 @@ extern "C" __global__ void rain_flux(float4* v,float* a,float* dest,int axis,flo
 // Cooling tracer diagnoses recent evaporation; only the temperature
 // perturbation drives buoyancy in the next projected update.
 extern "C" __global__ void rain_exchange(float4* q,float4* v,float* rain,float* cold,
- float* next,float latent,float cooling,float supply,float* source,float* origin,float4* parcels,float4* env,int unified){
+ float* next,float latent,float cooling,float supply,float* source,float* origin,float4* parcels,float4* env,int unified,const float2* net){
  GRID
  float4 u=v[i],a=q[i];
  float cap=.98f*expf(.23f*a.x-.022f*y);
- if(unified)cap=capacity(parcels[i].x*env[y].z,env[y],env[0].y);
+ if(unified)cap=rain_capacity(parcels[i].x*env[y].z,env[y],env[0].y,net);
  float speed=sqrtf(u.x*u.x+u.z*u.z);
  float water=rain[i];
  float deficit=fmaxf(0,cap-a.y);
