@@ -290,3 +290,47 @@ extern "C" __global__ void interface_density(float* rho,float* noise,float* out,
  float d=core*mix(coverage*coverage,coverage,top);
  out[i]=fade*d*1.75f;
 }
+
+// Grid units. Store scalar diffusivity in the idle divergence buffer.
+extern "C" __global__ void strain_k(float4* v,float* K,float cs){
+ GRID NEIGH
+ float xx=v[r].x-v[l].x, yy=v[t].y-v[b].y, zz=v[h].z-v[f].z;
+ float xy=v[r].y-v[l].y+v[t].x-v[b].x;
+ float xz=v[r].z-v[l].z+v[h].x-v[f].x;
+ float yz=v[t].z-v[b].z+v[h].y-v[f].y;
+ float norm=sqrtf(.5f*(sq(xx)+sq(yy)+sq(zz))+.25f*(sq(xy)+sq(xz)+sq(yz)));
+ K[i]=fminf(.16f,cs*cs*norm/.7f);
+}
+__device__ void exchange4(float4& a,float4 center,float4 other,float k){
+ a.x+=k*(other.x-center.x); a.y+=k*(other.y-center.y);
+ a.z+=k*(other.z-center.z); a.w+=k*(other.w-center.w);
+}
+extern "C" __global__ void entrain(float* K,float4* q,float4* bins,float4* ice,
+                                  float4* Q,float4* B,float4* I){
+ GRID NEIGH
+ int neighbors[6]={l,r,b,t,f,h};
+ float4 a=q[i],m=bins[i],g=ice[i];
+ #pragma unroll
+ for(int d=0;d<6;d++){
+    int j=neighbors[d];
+    float k=.5f*(K[i]+K[j]);
+    exchange4(a,q[i],q[j],k);
+    exchange4(m,bins[i],bins[j],k);
+    exchange4(g,ice[i],ice[j],k);
+ }
+ a.z=m.x+m.y+m.z+m.w;
+ Q[i]=a; B[i]=m; I[i]=g;
+}
+// Bulk ice relaxation. Charge remains as a transported tracer.
+extern "C" __global__ void sublimate(float4* q,float4* ice,float latent){
+ GRID
+ float4 a=q[i];
+ float temp=25-.71f*y+2*a.x;
+ if(temp>=0 || ice[i].x<=0)return;
+ float cap=.98f*expf(.23f*a.x-.022f*y+.0097f*temp);
+ float deficit=fmaxf(0,cap-a.y);
+ float loss=fminf(.32f*deficit,ice[i].x*.18f*sat(deficit/cap));
+ ice[i].x-=loss;
+ q[i].y+=loss;
+ q[i].x-=(latent+.13f)*loss;
+}
