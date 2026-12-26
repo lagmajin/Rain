@@ -83,6 +83,35 @@ probe = """()=>{
     sim.restore(initial);sim.free(initial);
     return [still,positive,calm,run(-.16,90)];
   };
+  // Impulse and cross-flow tests over a flat bed with a raised obstacle.
+  const obstruction=blocked=>{
+    gl.disable(gl.RASTERIZER_DISCARD);
+    function fill(rt,v,rect){
+      bindTarget(rt);
+      if(rect){gl.enable(gl.SCISSOR_TEST);gl.scissor(...rect);}
+      gl.clearBufferfv(gl.COLOR,0,new Float32Array(v));
+      gl.disable(gl.SCISSOR_TEST);
+    }
+    const bottom=makeRT(256,192,true),wind=makeRT(128,96);
+    fill(bottom,[.016,-.016,0,0]);fill(wind,[.16,0,0,0]);
+    if(blocked)fill(bottom,[0,.045,0,0],[127,95,2,2]);
+    const sim=createWindSetup(gpu,bottom,wind,true);
+    for(let i=0;i<35;i++)sim.step();
+    const face=read(sim.field,126,95,1,1)[1];
+    const flank=read(sim.field,126,96,1,1)[2];
+    const {w,h}=pool.surface;
+    const bed=makeRT(w,h,true);
+    let a=makeRT(w,h,true),b=makeRT(w,h,true);
+    fill(bed,[.016,0,0,0]);fill(pool.windMap,[0,0,0,0]);
+    if(blocked)fill(bed,[0,0,0,0],[61,43,6,10]);
+    fill(a,[1,0,0,0],[57,47,2,2]);
+    let wake=0;
+    for(let k=0;k<33;k++){
+      pool.propagate(a,b,bed,.97);[a,b]=[b,a];
+      if(k>18)wake+=Math.abs(read(a,68,47,1,1)[0]);
+    }
+    return {face,flank,wake,residual:sim.budget().residualL};
+  };
   const shore=()=>{
     const bottom=makeRT(256,192,true),wind=makeRT(128,96);
     gl.disable(gl.RASTERIZER_DISCARD);
@@ -100,7 +129,7 @@ probe = """()=>{
     }
     return [run(0,10),run(.18,120),run(0,480)];
   };
-  return {balances,shore:shore(),basin:basin(),air,far:trial(pool,60,64),near:trial(pool.near,120,96)};
+  return {open:obstruction(false),rock:obstruction(true),balances,shore:shore(),basin:basin(),air,far:trial(pool,60,64),near:trial(pool.near,120,96)};
 }"""
 
 if __name__=='__main__':
@@ -113,6 +142,9 @@ if __name__=='__main__':
         page.goto(url+'?mode=storm&bg=misty_pines&showmesh=1&occupancy=texture&windMode=neural&controls=0',timeout=240000)
         result=page.evaluate(probe)
         print(result)
+        ref,rock=result['open'],result['rock']
+        assert ref['face']>0 and rock['face']==0 and rock['flank']>0
+        assert abs(rock['residual'])<.001 and rock['wake']<.5*ref['wake']
         first,peak,replay=result['balances']
         assert 0<first[0]<peak[0] and abs(first[0]-replay[0])<1
         assert all(off>0 and abs(err)<1 and low>=-1e-5 for _,off,err,low in result['balances'])

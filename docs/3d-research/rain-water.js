@@ -11,20 +11,28 @@ function rainFacetGain(wind){
 // may spend at most a quarter of its remaining column per step.
 // Re-flood at the solver resolution: interpolating depths and heights
 // separately across shorelines creates a pressure head even in still air.
-function catchmentBed(gl,heights){
+function catchmentBed(gl,heights,stones){
   const w=256,h=192,ground=new Float32Array(w*h);
   const at=(x,z)=>heights[Math.max(0,Math.min(95,z))*128+Math.max(0,Math.min(127,x))];
   for(let j=0;j<h;j++)for(let i=0;i<w;i++){
     const x=i*.5-.25,z=j*.5-.25,a=Math.floor(x),b=Math.floor(z),u=x-a,v=z-b;
     ground[j*w+i]=(1-v)*((1-u)*at(a,b)+u*at(a+1,b))+v*((1-u)*at(a,b+1)+u*at(a+1,b+1));
   }
+  if(stones)for(let i=0;i<ground.length;i++)ground[i]+=stones.coarse[i];
   const depth=rainGroundDepressions(ground,w,h,1);
   const data=new Float32Array(2*w*h);
   for(let i=0;i<depth.length;i++){data[2*i]=depth[i];data[2*i+1]=ground[i];}
   const tex=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,tex);
   gl.texImage2D(gl.TEXTURE_2D,0,gl.RG32F,w,h,0,gl.RG,gl.FLOAT,data);
   for(const key of [gl.TEXTURE_MIN_FILTER,gl.TEXTURE_MAG_FILTER])gl.texParameteri(gl.TEXTURE_2D,key,gl.NEAREST);
-  return {tex};
+  // Reconstruct a water column above bare soil on the two wave grids.
+  // Only a flooded coarse cell has water above the averaged obstacle.
+  const rest=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,rest);
+  const column=depth.map((d,i)=>d>0?d+(stones?.coarse[i]||0):0);
+  gl.texImage2D(gl.TEXTURE_2D,0,gl.R16F,w,h,0,gl.RED,gl.FLOAT,column);
+  for(const k of [gl.TEXTURE_MIN_FILTER,gl.TEXTURE_MAG_FILTER])gl.texParameteri(gl.TEXTURE_2D,k,gl.LINEAR);
+  for(const k of [gl.TEXTURE_WRAP_S,gl.TEXTURE_WRAP_T])gl.texParameteri(gl.TEXTURE_2D,k,gl.CLAMP_TO_EDGE);
+  return {tex,rest};
 }
 // Each 125 mm rain cell covers four 62.5 mm solver cells. The cumulative
 // depth is added to the reference surface, never integrated a second time.
@@ -64,7 +72,7 @@ float flux(Cell l,Cell r,float old,float tau){
   float left=max(0.,l.bottom+hl-sill),right=max(0.,r.bottom+hr-sill);
   if(max(left,right)<.025)return 0.;
   float depth=min(.5*(left+right),60.);
-  float q=old+dt*(tau*smoothstep(.0,2.,depth)-9.81*.001*depth*(right-left)*invDx);
+  float q=old+dt*(tau*smoothstep(.0,${ledger&&spill?'1.0':'2.0'},depth)-9.81*.001*depth*(right-left)*invDx);
   q/=1.+dt*(1.6+15./depth+5.*abs(old)/depth);
   return clamp(q,-.245*right/(dt*invDx),.245*left/(dt*invDx));
 }
@@ -73,7 +81,7 @@ vec2 stress(vec2 st){
   // Recover speed from the bounded drift model. Effective stress gain
   // includes unresolved surface roughness; not a calibrated drag law.
   vec2 v=u.xy/max(.009,.026-.061*length(u.xy));
-  return .015*v*length(v)*(1.+.55*u.a);
+  return ${ledger&&spill?'.027':'.015'}*v*length(v)*(1.+.55*u.a);
 }
 void main(){
   ivec2 i=ivec2(gl_FragCoord.xy),x=ivec2(1,0),z=ivec2(0,1);
@@ -99,6 +107,7 @@ void main(){
     gl.bindFramebuffer(gl.FRAMEBUFFER,old);
     const source=ledger?.().depths();
     let initial=0,inside=0,outside=0,minimum=Infinity,net=0;
+    let wet=0,gained=0,lost=0,shiftX=0,shiftZ=0;
     for(let i=0;i<data.length;i+=4){
       const cell=i/4;
       const added=source?source[Math.floor(cell%w/2)+128*Math.floor(cell/(2*w))]:0;
@@ -106,10 +115,16 @@ void main(){
       const depth=data[i]+data[i+3]+added;
       initial+=data[i+3];
       if(data[i+3]>0)inside+=depth;else outside+=depth;
+      const was=data[i+3]>=.5,now=depth>=.5;
+      if(now)wet++;
+      if(now&&!was)gained++;
+      if(was&&!now)lost++;
+      shiftX+=data[i]*(cell%w+.5-w/2)/16;
+      shiftZ+=data[i]*(Math.floor(cell/w)+.5-h/2)/16;
       minimum=Math.min(minimum,depth);
     }
     // 1 mm over 1 m² is 1 litre. Cells measure 1/16 m on both axes.
-    return {initialL:initial/256,insideL:inside/256,outsideL:outside/256,
+    return {wetM2:wet/256,gainedM2:gained/256,lostM2:lost/256,shiftMM:[shiftX,shiftZ].map(s=>1000*s/Math.max(1,initial+net)),initialL:initial/256,insideL:inside/256,outsideL:outside/256,
             rainNetL:net/256,residualL:(inside+outside-initial-net)/256,minDepthMM:minimum};
   }
   return {budget,get field(){return a;},step(){
@@ -127,7 +142,7 @@ void main(){
     free(rt){gl.deleteFramebuffer(rt.fbo);gl.deleteTexture(rt.tex);}};
 }
 
-function createRainWater({finePool=false,storm=false,airField=null,windSetup=true,soil=null,spill=true,
+function createRainWater({finePool=false,storm=false,airField=null,windSetup=true,soil=null,spill=true,stones=null,
   gpu,roadNoise,roadSurface,PUD_LO,PUD_HI,impactGLSL,paramBuf,COUNT,
   secondaryWaves,sprayCount,poolWaves,diameters,groundDepthTexture
 }){
@@ -180,6 +195,7 @@ void main(){
   ${storm?'v*=1.-'+(finePool?'.032':'.063')+'*(1.-smoothstep(.004,.016,d));':''}
   result=vec2(s.x+v,v)*decay;
 }`;
+const catchment=soil&&spill&&windSetup&&windMap?catchmentBed(gl,soil,stones):null;
 function makePool(finePool){
   const size=finePool?'vec2(10.,5.)':'vec2(16.,12.)';
   const origin=finePool?'vec2(-5.,1.)':'vec2(-8.,1.)';
@@ -190,6 +206,7 @@ function makePool(finePool){
   const depthP=program(fsVS,`#version 300 es
 precision highp float;
 in vec2 vUv;out vec2 o;
+uniform highp sampler2D rocks;
 ${roadNoise}
 void main(){
   vec2 worldXZ=${origin}+vUv*${size};
@@ -202,7 +219,8 @@ void main(){
   // above the resting waterline from the same wetness mask.
   float bottom=depth>0.?-depth:clamp((${(PUD_LO-.025).toFixed(4)}-pn)*.064,0.,.024);
   ${soil?`bottom=texture(uGroundDepth,groundUV).g;`:''}
-  o=vec2(depth,bottom);
+  ${stones?`float relief=texture(rocks,groundUV).r;
+  o=${terrain===bed?'vec2(max(0.,depth-relief),0.)':'vec2(terrainDepth,relief)'};`:'o=vec2(depth,bottom);'}
 }`);
   const solve=program(fsVS,poolStepFS(finePool));
   // Rebuild both fine depth maps from one authoritative FP32 volume.
@@ -210,7 +228,7 @@ void main(){
 precision highp float;
 precision highp sampler2D;
 in vec2 vUv;out vec2 o;
-uniform sampler2D initial,level;
+uniform sampler2D initial,level,restMap;
 ${waterSourceGLSL}
 void main(){
   vec2 st=(${origin}+vUv*${size}-vec2(-8.,1.))/vec2(16.,12.);
@@ -222,14 +240,17 @@ void main(){
               mix(texelFetch(level,clamp(i+ivec2(0,1),ivec2(0),mx),0).r,
                   texelFetch(level,clamp(i+ivec2(1),ivec2(0),mx),0).r,f.x),f.y);
   h+=depositedDepth(clamp(ivec2(floor(p+.5)),ivec2(0),mx));
-  float original=texture(initial,vUv).r;
-  float depth=max(0.,original+.001*h);
-  o=vec2(depth<.00015?0.:depth,depth-original);
+  vec2 ref=texture(initial,vUv).rg;
+  float column=max(0.,${catchment?'texture(restMap,st).r':'ref.r'}+.001*h);
+  float depth=max(0.,column-${stones?'ref.g':'0.'});
+  o=vec2(depth<.00015?0.:depth,column-ref.r);
 }`);
   function refreshDepth(){
     if(!wet)return;
     gl.disable(gl.RASTERIZER_DISCARD);gl.bindVertexArray(vao);bindTarget(bed);gl.useProgram(wet);
-    tex(wet,'initial',0,terrain);tex(wet,'level',1,pool.setup.field);tex(wet,'deposits',2,{tex:waterBudget.texture});drawFullscreen();
+    tex(wet,'initial',0,terrain);tex(wet,'level',1,pool.setup.field);tex(wet,'deposits',2,{tex:waterBudget.texture});
+    if(catchment)tex(wet,'restMap',3,{tex:catchment.rest});
+    drawFullscreen();
     gl.bindFramebuffer(gl.FRAMEBUFFER,null);
   }
   const transported=windMap&&alloc();
@@ -307,6 +328,7 @@ void main(){
   o=strength*1.35*vec2(cavity+.54*forward,(.42*cavity+.68*forward)*${finePool?'.5':'1.'});
 }`);
   gl.bindVertexArray(vao);bindTarget(terrain);gl.useProgram(depthP);
+  if(stones)tex(depthP,'rocks',3,stones);
   if(groundDepthTexture){gl.activeTexture(gl.TEXTURE10);gl.bindTexture(gl.TEXTURE_2D,groundDepthTexture);gl.uniform1i(loc(depthP,'uGroundDepth'),10);gl.activeTexture(gl.TEXTURE0);}
   drawFullscreen();
   gl.bindVertexArray(null);gl.bindFramebuffer(gl.FRAMEBUFFER,null);
@@ -375,7 +397,7 @@ if(pool&&finePool){
 }
 if(pool&&windMap){
   const {snapshot,restore,free}=pool;
-  const basin=soil&&spill&&windSetup?catchmentBed(gl,soil):pool.terrain;
+  const basin=catchment||pool.terrain;
   const setup=pool.setup=windSetup?createWindSetup(gpu,basin,windMap,spill,()=>waterBudget):null;
   pool.snapshot=()=>[snapshot(),setup?.snapshot()];
   pool.restore=([waves,level])=>{restore(waves);setup?.restore(level);pool.refreshDepth();pool.near?.refreshDepth();refreshWind();};

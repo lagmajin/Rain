@@ -1,6 +1,6 @@
 // Optional diagnostic rendering of the same world-space triangle soup used by
 // the wind and rain boundary. This is not a replacement for scene materials.
-function createRainSceneView(gl, program, meshes, targets, {surfaceGLSL='',mist=null,lightning=null,micro=0,curtainGLSL='',bindDensity=null,treeFlow="",bindTree=null,soil=null}={}) {
+function createRainSceneView(gl, program, meshes, targets, {surfaceGLSL='',mist=null,lightning=null,micro=0,curtainGLSL='',bindDensity=null,treeFlow="",bindTree=null,waterLevel=null,soil=null}={}) {
   if (!meshes?.length) return null;
   const vertex = `#version 300 es
 precision highp float;
@@ -38,7 +38,7 @@ ${curtainGLSL}
 in vec3 world,vertexAlbedo;
 in vec2 vertexUv;
 uniform vec3 camera,lamp,wind;
-${soil?'uniform highp sampler2D soilHeight;':''}
+${soil?'uniform highp sampler2D soilHeight,waterLevel;':''}
 ${surfaceGLSL}
 uniform float time,microStrength;
 uniform sampler2D albedoTexture,normalTexture,armTexture;
@@ -59,7 +59,7 @@ void main(){
   ${soil?`
   vec2 landUV=(world.xz-vec2(-8.,1.))/vec2(16.,12.);
   vec2 bed=texture(soilHeight,landUV).rg;
-  if(world.y<bed.g+bed.r)discard;`:''}
+  if(world.y<bed.g+bed.r${waterLevel?'+texture(waterLevel,landUV).g':''})discard;`:''}
   vec3 dpdx=dFdx(world),dpdy=dFdy(world);
   vec3 n=normalize(cross(dpdx,dpdy));
   if(useNormal){
@@ -233,6 +233,10 @@ void main(){
     if(soil){
       gl.activeTexture(gl.TEXTURE10);gl.bindTexture(gl.TEXTURE_2D,soil);
       gl.uniform1i(gl.getUniformLocation(p,'soilHeight'),10);
+      if(waterLevel){
+        gl.activeTexture(gl.TEXTURE15);gl.bindTexture(gl.TEXTURE_2D,waterLevel);
+        gl.uniform1i(gl.getUniformLocation(p,'waterLevel'),15);
+      }
     }
     if(bindTree)bindTree(p);
     if(bindDensity)bindDensity(p,time);
