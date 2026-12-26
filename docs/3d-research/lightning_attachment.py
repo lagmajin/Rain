@@ -2,7 +2,7 @@
 import argparse,json,subprocess
 from pathlib import Path
 import numpy as np
-from scipy.ndimage import convolve
+from scipy.ndimage import convolve, maximum_filter
 from PIL import Image,ImageDraw,ImageFilter,ImageChops
 from lightning_dbm import K
 
@@ -17,7 +17,7 @@ def simulate(n=36,steps=750,seed=31,eta=2.,trigger=.025,tol=2e-4):
     down=np.zeros((n,n,n),bool); up=down.copy()
     down[n//2,int(n*.72),n//2]=1
     v=np.zeros((n,n,n)); parity=(x+y+z)%2; ground=y==0
-    edges=[]; residuals=[]; connected=False; start=None
+    edges=[]; residuals=[]; connected=False; start=None; sources=[]
     for step in range(steps):
         fixed=ground|down|up
         free=~fixed
@@ -32,11 +32,19 @@ def simulate(n=36,steps=750,seed=31,eta=2.,trigger=.025,tol=2e-4):
         if residual>=tol:raise RuntimeError('Poisson solver did not converge')
         residuals.append(float(residual))
         field=-v[:,1,:]
-        if start is None and field.max()>=trigger:
-            ix,iz=np.unravel_index(np.argmax(field),field.shape)
-            up[ix,1,iz]=True
-            edges.append(dict(a=[int(ix),0,int(iz)],b=[int(ix),1,int(iz)],kind='up'))
-            start=step
+        # Distinct field peaks represent independent ground initiation sites.
+        # Recompute after each initiation, so the established channel can screen
+        # nearby sites. Threshold and minimum spacing are dimensionless.
+        if len(sources)<4:
+            peaks=(field==maximum_filter(field,size=5,mode='nearest')) & (field>=trigger)
+            for ix,iz in np.argwhere(peaks)[np.argsort(-field[peaks])]:
+                if any((ix-a)**2+(iz-b)**2<25 for a,b in sources):continue
+                if up[ix,1,iz] or down[ix,1,iz]:continue
+                up[ix,1,iz]=True
+                sources.append((int(ix),int(iz)))
+                edges.append(dict(a=[int(ix),0,int(iz)],b=[int(ix),1,int(iz)],kind='up'))
+                if start is None:start=step
+                break
         options=[]
         for kind,active,other in [('down',down,up),('up',up,down)]:
             if not active.any():continue
@@ -69,12 +77,21 @@ def simulate(n=36,steps=750,seed=31,eta=2.,trigger=.025,tol=2e-4):
                 if connected:break
             break
     return dict(n=n,eta=eta,seed=seed,trigger=trigger,edges=edges,connected=connected,
-                upward_start=start,residual_max=max(residuals),charge='three gaussian regions, dimensionless')
+                upward_start=start,upward_sources=sources,residual_max=max(residuals),charge='three gaussian regions, dimensionless')
 
 def render(data,out):
     n=data['n'];edges=data['edges'];W,H=960,720
     ff=subprocess.Popen(['ffmpeg','-loglevel','error','-y','-f','rawvideo','-pix_fmt','rgb24','-s',f'{W}x{H}','-r','30','-i','-','-c:v','libx264','-crf','19','-pix_fmt','yuv420p','-movflags','+faststart',str(out)],stdin=subprocess.PIPE)
-    def point(p):return (int(W*.5+(p[0]-n/2)*14+(p[2]-n/2)*5),int(H*.86-p[1]*16+(p[2]-n/2)*3))
+    # Stable node offsets only affect visualisation. Adjacent segments share
+    # exactly the same displaced vertex and the physical grid remains unchanged.
+    def point(p):
+        x,y,z=p
+        if y:
+            seed=int(x*73856093 ^ y*19349663 ^ z*83492791 ^ data['seed'])
+            r=np.random.default_rng(seed)
+            x,z=np.array([x,z]) + r.uniform(-.37,.37,2)
+            y=y+r.uniform(-.30,.30)
+        return (int(W*.5+(x-n/2)*14+(z-n/2)*5),int(H*.86-y*16+(z-n/2)*3))
     for frame in range(240):
         im=Image.new('RGB',(W,H),(6,10,20));layer=Image.new('RGB',(W,H));d=ImageDraw.Draw(layer)
         count=min(len(edges),int(frame/180*len(edges)))
