@@ -32,21 +32,44 @@ def conductivity(T):
     return 24000/(1 + np.exp((11500-T)/3200))
 
 
-def solve(peak, radius, duration=500, dt=.1, rise=1.5, tail=48):
+def solve(peak, radius, duration=500, dt=.1, rise=1.5, tail=48, detailed=False, expand=True):
     """Columns correspond to channels. Last array is relative visible output."""
     t = np.arange(round(duration/dt)+1)*dt
     waveform = -np.expm1(-t/rise)*np.exp(-t/tail)
     current = np.outer(waveform/waveform.max(), peak)
-    area = np.pi*radius**2
-    capacity = 560*area
+    initial = np.pi*radius**2
+    area = np.full_like(current, initial)
+    capacity = 560*initial  # fixed heat capacity per metre
     T = np.full_like(current, 6000.)
     for j in range(1,len(t)):
-        prev = T[j-1]
-        watts = current[j-1]**2/(area*conductivity(prev))
-        T[j] = prev+dt*(1e-6*watts/capacity-(prev-6000)/42)
-    sigma = conductivity(T)
-    # Greybody proxy for incremental radiation at 550 nm above leader baseline.
-    def band(k):
-        return 1/np.expm1(26160/k)
-    light = radius/.01*(band(T)-band(6000))/(band(28000)-band(6000))
-    return t, current, T, sigma, light
+        prev, a = T[j-1], area[j-1]
+        watts = current[j-1]**2/(a*conductivity(prev))
+        # Fixed gas mass, effective pressure relaxation towards ambient.
+        equilibrium = initial*(prev/6000)
+        da = (equilibrium-a)*(-np.expm1(-dt/14)) if expand else 0.
+        area[j] = a+da
+        work = 101325*(equilibrium/a)*da
+        T[j] = prev+(dt*1e-6*watts-work)/capacity-dt*(prev-6000)/42
+    r = np.sqrt(area/np.pi)
+    rgb, lines = spectrum(T, r)
+    result = t, current, T, conductivity(T), rgb @ np.array([.2126,.7152,.0722])
+    return result+(r,rgb,lines) if detailed else result
+
+
+NM = np.array([500.5,568.,615.818,746.8,777.4])
+# Approximate linear RGB camera sensitivities at each line, with IR rejection.
+FILTER = np.array([[0,.73,.32],[.65,.95,0],[1,.16,0],[.002,0,0],[.0001,0,0]])
+
+
+def spectrum(T,r):
+    # Representative continuum samples in R,G,B and effective line populations.
+    k = T[...,None]
+    x = 1.43878e7/np.array([620,550,460])
+    continuum = (x/x[1])**5*(1/np.expm1(x/k)-1/np.expm1(x/6000))
+    ion = 1/(1+np.exp((14500-k)/1800))
+    population = np.where(NM<600,ion,1-ion)
+    excitation = np.exp(np.minimum(0,(1/19000-1/k)*11604.5*
+                                   np.array([23.,21.,12.75,12.,10.74])))
+    scale = (r/.01)[...,None]
+    lines = scale*population*excitation*[.13,.085,.13,.45,.85]*np.clip((k-6000)/500,0,1)
+    return np.maximum(0,scale*continuum/.65+lines@FILTER), lines

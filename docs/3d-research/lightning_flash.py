@@ -3,7 +3,7 @@ import json, subprocess, argparse
 from pathlib import Path
 from collections import defaultdict
 import cv2 as cv
-from lightning_thermal import fractions, solve
+from lightning_thermal import fractions, solve, NM
 import numpy as np
 from lightning_attachment import stroke_distances, simulate
 
@@ -65,39 +65,61 @@ def render(data,out):
     weights=fractions(data)
     unique,lookup=np.unique(weights,return_inverse=True)
     lookup=lookup.ravel()
-    states=solve(30000*unique,.01*np.maximum(unique,.002)**.45)
-    second=solve(np.array([15000.]),.009)
-    leader=solve(np.array([500.]),.001,duration=100,rise=.45,tail=5)
+    states=solve(30000*unique,.01*np.maximum(unique,.002)**.45,detailed=True)
+    second=solve(np.array([15000.]),.009,detailed=True)
+    leader=solve(np.array([500.]),.001,duration=100,rise=.45,tail=5,detailed=True)
     np.savez_compressed(out.with_suffix('.npz'),edge_class=lookup,time_us=states[0],
                         current_A=states[1],temperature_K=states[2],
-                        sigma_S_m=states[3],relative_light=states[4])
+                        sigma_S_m=states[3],relative_light=states[4],radius_m=states[5],
+                        rgb=states[6],line_nm=NM,line_strength=states[7])
     print('peak I,T,sigma,light',*[x.max() for x in states[1:]])
+    def sample(table,age,col):
+        j=int(age*10)
+        if j+1>=len(table[0]):return np.zeros(3)
+        f=age*10-j
+        return (1-f)*table[6][j,col]+f*table[6][j+1,col]
+    integrated=[table[6].sum(axis=0)*.1/40 for table in (states,second)]
     def frame(progress,t,repeat=False,integrate=False):
-        field=np.zeros((H*2,W*2),np.float32)
+        field=np.zeros((H*2,W*2,3),np.float32)
         for path,start,dep,i,gain in lines:
             if i>=progress or (repeat and dep):continue
             age=t-start
-            v=0.
-            if not integrate:
-                local=(progress-i-1)*.7+t
-                v=14*gain*np.interp(local,leader[0],leader[4][:,0],right=0)
+            local=(progress-i-1)*.7+t
+            v=np.zeros(3) if integrate else 14*gain*sample(leader,local,0)
             if np.isfinite(start):
-                curve=second[4][:,0] if repeat else states[4][:,lookup[i]]
                 if integrate:
-                    v=18*.1*curve.sum()/40
+                    v=18*integrated[int(repeat)][0 if repeat else lookup[i]]
                 elif age>0:
-                    v+=18*np.interp(age,states[0],curve,right=0)
-            if v>.0004:cv.polylines(field,[path],False,float(v),2 if not dep else 1)
-            if not integrate and v>.0004 and progress<len(lines) and local<6:
-                # Display unresolved leader tips at their growth endpoint.
-                end=path[0] if tuple(data['edges'][i]['a']) in distances and distances[tuple(data['edges'][i]['a'])]>distances[tuple(data['edges'][i]['b'])] else path[-1]
-                cv.circle(field,tuple(end),3,float(4*v),-1)
+                    v+=18*sample(states,age,lookup[i])
+            if v.max()<.0004:continue
+            cv.polylines(field,[path],False,tuple(v),2 if not dep else 1)
+            if not integrate and progress<len(lines) and local<6:
+                e=data['edges'][i]
+                end=path[0] if distances.get(tuple(e['a']),0)>distances.get(tuple(e['b']),0) else path[-1]
+                cv.circle(field,tuple(end),3,tuple(4*v),-1)
         core=cv.resize(field,(W,H),interpolation=cv.INTER_AREA)
-        diffuse=blur(core,88)*(.45+cloud*4.2)*np.maximum(.2,1+noise*.8)
-        beam=core*trans + blur(core*(1-trans),12)*.28
-        energy=background+visible*(beam+blur(beam,3)*.92+blur(beam,21)*1.7+diffuse)
-        rgb=energy[:,:,None]*np.array([.57,.69,1.],dtype='f')
-        return np.uint8(255*np.sqrt(1-np.exp(-rgb)))
+        diffuse=blur(core,88)*((.45+cloud*4.2)*np.maximum(.2,1+noise*.8))[...,None]
+        beam=core*trans[...,None]+blur(core*(1-trans[...,None]),12)*.28
+        rgb=background[...,None]*np.array([.57,.69,1.],dtype='f')
+        rgb+=visible[...,None]*(beam+blur(beam,3)*.92+blur(beam,21)*1.7+diffuse)
+        img=np.uint8(255*np.sqrt(1-np.exp(-rgb)))
+        if t>0 and not integrate:
+            j=round(t*10)
+            r=states[5][j,-1]*1000
+            def label(y,msg):
+                cv.putText(img,msg,(50,y),cv.FONT_HERSHEY_SIMPLEX,.51,(181,201,225),1,cv.LINE_AA)
+            label(70,'GROUND   /   %.1f us'%t)
+            cv.circle(img,(110,153),round(3*r),tuple(255*np.sqrt(1-np.exp(-3*states[6][j,-1]))),-1,cv.LINE_AA)
+            cv.circle(img,(110,153),round(3*r),(156,180,200),1,cv.LINE_AA)
+            cv.circle(img,(110,153),30,(85,100,119),1,cv.LINE_AA)
+            label(236,'%.1f mm   /   %.0f K'%(2*r,states[2][j,-1]))
+            label(298,'LINES   /   nm    (relative)')
+            for k,name in enumerate(['N II','N II','O I','N I','O I']):
+                yy=336+k*30
+                label(yy,'%-5s %5.1f'%(name,NM[k]))
+                length=round(130*states[7][j,-1,k]/states[7][:,-1].max())
+                img[yy-8:yy-2,175:175+length]=(145,192,240)
+        return img
     ff=subprocess.Popen(['ffmpeg','-loglevel','error','-y','-f','rawvideo','-pix_fmt','rgb24','-s','1280x720','-r','30','-i','-','-c:v','libx264','-crf','15','-pix_fmt','yuv420p','-movflags','+faststart',str(out)],stdin=subprocess.PIPE)
     blank=frame(0,0)
     def emit(im,n=1):
@@ -115,7 +137,7 @@ def render(data,out):
 if __name__=='__main__':
     parser=argparse.ArgumentParser()
     parser.add_argument('--input',type=Path,default=Path('preview/lightning-return.json'))
-    parser.add_argument('--output',type=Path,default=Path('preview/thermal.mp4'))
+    parser.add_argument('--output',type=Path,default=Path('preview/plasma.mp4'))
     args=parser.parse_args()
     args.output.parent.mkdir(exist_ok=True,parents=True)
     render(json.loads(args.input.read_text()) if args.input.exists() else simulate(),args.output)

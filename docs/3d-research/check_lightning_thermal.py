@@ -15,3 +15,13 @@ for dt in (.1,.05):
     results.append(l.max())
     print(dt,t[i[:,1].argmax()],t[l[:,1].argmax()],T.max(),s.max(),l.max())
 assert abs(results[0]/results[1]-1)<.01
+
+fixed=solve(np.array([30000.]),.01,expand=False,detailed=True)
+a=solve(np.array([0.,30000.]),.01,detailed=True)
+b=solve(np.array([30000.]),.01,dt=.05,detailed=True)
+np.testing.assert_allclose(a[5][:,0],.01)
+assert np.all(a[7][:,0]==0) and np.all(a[6]>=0)
+assert a[2].max()<fixed[2].max()
+assert a[5].max()>.01 and abs(a[5].max()/b[5].max()-1)<.01
+print('diameter mm, peak time us',2000*a[5].max(),a[0][a[5][:,1].argmax()])
+print('line peaks us',a[0][a[7][:,1].argmax(axis=0)])
