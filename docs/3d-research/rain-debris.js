@@ -128,7 +128,7 @@ precision highp sampler2D;
 ${fluid.sampleGLSL}
 ${rainVolume?curtainGLSL:''}
 uniform vec3 particle[${limit}];
-uniform sampler2D waterBed,terrain,branchState,waterLevel;
+uniform sampler2D waterBed,terrain,branchState;
 out vec4 sampleValue;
 void main(){
   int i=int(gl_FragCoord.x);
@@ -139,7 +139,7 @@ void main(){
   bool inside=all(greaterThanEqual(uv,vec2(0.)))&&all(lessThan(uv,vec2(1.)));
   if(gl_FragCoord.y<1.){
     float water=${pool?'inside?texture(waterBed,uv).r:0.':'0.'};
-    ${pool?.setup?'if(water>0.)water=max(0.,water+.001*textureLod(waterLevel,uv,0.).r);':''}
+
     sampleValue=vec4(windFluctuation(p),water);
   }else{
     vec2 flow=windFluctuation(vec3(p.x,.45,p.z)).xz;
@@ -159,7 +159,7 @@ void main(){
     gl.disable(gl.RASTERIZER_DISCARD);gl.disable(gl.BLEND);gl.disable(gl.DEPTH_TEST);
     gl.bindVertexArray(vao);gl.useProgram(gather);fluid.bind(gather);
     if(pool)texture('waterBed',1,pool.bed.tex);
-    if(pool?.setup)texture('waterLevel',4,pool.setup.field.tex);
+
     if(soil)texture('terrain',2,ground);
     if(branches)branches.bind(gather);
     rainVolume?.bind(gather,t);

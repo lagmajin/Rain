@@ -77,7 +77,24 @@ probe = """()=>{
     sim.restore(initial);sim.free(initial);
     return [still,positive,calm,run(-.16,90)];
   };
-  return {basin:basin(),air,far:trial(pool,60,64),near:trial(pool.near,120,96)};
+  const shore=()=>{
+    const bottom=makeRT(256,192,true),wind=makeRT(128,96);
+    gl.disable(gl.RASTERIZER_DISCARD);
+    function fill(rt,v){bindTarget(rt);gl.clearBufferfv(gl.COLOR,0,new Float32Array(v));}
+    fill(bottom,[0,.04,0,0]);
+    gl.enable(gl.SCISSOR_TEST);
+    gl.scissor(112,88,32,16);fill(bottom,[0,.0006,0,0]);
+    gl.scissor(120,88,16,16);fill(bottom,[.016,-.016,0,0]);
+    gl.disable(gl.SCISSOR_TEST);
+    const sim=createWindSetup(gpu,bottom,wind,true);
+    function run(speed,n){
+      fill(wind,[speed,0,0,0]);
+      for(let k=0;k<n;k++)sim.step();
+      return sim.budget();
+    }
+    return [run(0,10),run(.18,120),run(0,480)];
+  };
+  return {shore:shore(),basin:basin(),air,far:trial(pool,60,64),near:trial(pool.near,120,96)};
 }"""
 
 if __name__=='__main__':
@@ -90,6 +107,10 @@ if __name__=='__main__':
         page.goto(url+'?mode=storm&bg=misty_pines&showmesh=1&occupancy=texture&windMode=neural&controls=0',timeout=240000)
         result=page.evaluate(probe)
         print(result)
+        rest,surge,recovery=result['shore']
+        assert rest['outsideL']==0 and surge['outsideL']>.01
+        assert recovery['outsideL']<surge['outsideL']
+        assert all(abs(b['residualL'])<.001 and b['minDepthMM']>=-1e-5 for b in result['shore'])
         still,forward,calm,back=result['basin']
         assert still[:2]==[0,0] and forward[1]>.1 and abs(back[1]+forward[1])<.01
         assert abs(calm[1])<.2*forward[1]

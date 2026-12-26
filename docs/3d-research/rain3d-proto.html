@@ -336,8 +336,7 @@ uniform bool hasSetup;
 float levelAt(vec2 xz){
   vec2 st=(xz-vec2(-8.,1.))/vec2(16.,12.);
   if(!hasSetup||any(lessThan(st,vec2(0.)))||any(greaterThan(st,vec2(1.))))return 0.;
-  vec4 s=textureLod(uSetup,st,0.);
-  return .001*clamp(s.r,-s.a,24.);
+  return textureLod(uSetup,st,0.).g;
 }
 ${surfaceGLSL}
 uniform bool multiScatter;
@@ -453,6 +452,7 @@ void main(){
     float liftWater=levelAt(hit.xz);
     ${naturalSoil?'terrainDepth=max(0.,terrainDepth+liftWater);':''}
     pn+=liftWater*6.25;
+    if(liftWater>0.)pn=max(pn,${(PUD_LO-.04).toFixed(4)}+.092*smoothstep(.0001,.0035,liftWater));
     vec2 roadUV=hit.xz/2.1;
     vec2 roadSlope=vec2(0.);
     if(uRoadMaterial>.5){
@@ -599,7 +599,13 @@ void main(){
     // Evaluate a signed change in reflected lamp radiance. The rest
     // state already contains the flat mirror, so avoid counting it twice.
     vec3 halfway=normalize(normalize(lamp-hit)-d);
-    float softness=.053+.084*rough;
+    // Reflected radiance carries tree shadows, bright sky openings and
+    // warm windows. Keep the lobe chromaticity and width local to the hit.
+    vec3 lumaWeights=vec3(.2126,.7152,.0722);
+    float radiance=dot(refl,lumaWeights);
+    float opening=smoothstep(.012,.17,radiance);
+    vec3 tint=clamp(refl/max(.018,radiance),vec3(.25),vec3(1.65));
+    float softness=(.053+.084*rough)*(.72+.46*grain+.36*rim);
     vec2 rest=halfway.xz-baseSlope*.12;
     vec2 tilted=halfway.xz-wetN.xz;
     // Two normalized slope lobes: keep a compact luminous core inside
@@ -611,7 +617,8 @@ void main(){
     // Small wind ripples break up the reflection between impacts.
     float broken=clamp(.65+cap.y+.8*fetch.x,0.,1.);
     float motion=clamp(length(rip.xy)*4.+length(baseSlope)*2.,0.,1.);
-    vec3 lampDelta=vec3(1.,.74,.42)*(.44*spec-.35*flatSpec)*visible*motion*broken;
+    vec3 incident=mix(vec3(1.,.74,.42),tint,.48);
+    vec3 lampDelta=incident*(.32+.88*opening)*(.44*spec-.35*flatSpec)*visible*motion*broken;
     col+=max(lampDelta,-.23*col);
     // The dark side of a passing slope reflects the pavement instead
     // of the sky. Preserve the paired light and dark bands through DOF.
@@ -619,7 +626,9 @@ void main(){
     float sheen=clamp(face*2.6,-.85,1.);
     float arc=visible*(.52+1.02*broken);
     col*=1.+arc*min(0.,sheen)*.47;
-    col+=vec3(.62,.77,1.)*arc*max(0.,sheen)*(.102+.12*min(1.,rip.z));
+    vec3 facetLight=mix(vec3(.44,.54,.67),tint,.74)*(.14+1.28*opening);
+    col+=facetLight*arc*max(0.,sheen)*(.079+.13*min(1.,rip.z))*(.76+.32*F);
+    col+=refl*max(0.,F-.22)*rim*.38;
     col=max(col,vec3(0.));
     // distance haze: fade to the sky colour at the horizon so the sky/road line is soft
     vec3 hz=normalize(vec3(d.x,0.018,d.z));
@@ -630,6 +639,8 @@ void main(){
       float shore=1.-smoothstep(4.8,8.5,dist);
       float margin=(n(hit.xz*19.+.36*mslope)-.5)*.006+.004*(grain-.5);
       float water=smoothstep(.001,.011,terrainDepth+margin);
+      float runnel=smoothstep(.00016,.0018,liftWater)*smoothstep(.0002,.002,terrainDepth);
+      water=max(water,.52*runnel);
       ${pineScene?`
       // Keep the physical ground under the roots even where the panorama
       // still depicts distant trunks. Blend back through an uneven treeline.
@@ -1245,6 +1256,7 @@ const windModel=createWindField({
 });
 const {fluidProfile,flowSeed,boundary,fluid,flowGLSL,rainVolume}=windModel;
 const waterModel=createRainWater({storm:STORM,
+  soil:naturalSoil?groundHeightSamples:null,spill:physicsOptions.get('spill')!=='0',
   windSetup:physicsOptions.get('windSetup')!=='0',
   airField:physicsOptions.get('poolWind')==='0'?null:fluid,
   finePool:localWater,
@@ -1425,7 +1437,7 @@ function drawBG(t,cam,reflect,reflTex,vpm,scatterPass){
   gl.uniform1i(loc(bgP,'uImpacts'),4);
   gl.uniform1i(loc(bgP,'hasSetup'),!!pool?.setup);
   if(pool?.setup){
-    gl.activeTexture(gl.TEXTURE6);gl.bindTexture(gl.TEXTURE_2D,pool.setup.field.tex);
+    gl.activeTexture(gl.TEXTURE6);gl.bindTexture(gl.TEXTURE_2D,pool.bed.tex);
     gl.uniform1i(loc(bgP,'uSetup'),6);
   }
   if(pool){

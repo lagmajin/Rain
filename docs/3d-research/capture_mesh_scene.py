@@ -156,6 +156,7 @@ def main():
                 window.stats={water:0,leaves:0,peakRustle:0};}''',[not args.no_reflections,not args.first_order,not args.legacy_acoustics,not args.wave_2d])
             audio=bytearray()
         tracks=[]
+        budgets=[]
         encoder = subprocess.Popen(cmd, stdin=subprocess.PIPE)
         try:
             for frame in range(round(args.seconds * args.fps)):
@@ -163,6 +164,8 @@ def main():
                                      args.start + frame / args.fps)
                 if args.field_probe and frame % max(1,round(args.fps/4))==0:
                     probe.sample(page)
+                if frame%max(1,round(args.fps/2))==0 or frame+1==round(args.seconds*args.fps):
+                    budgets.append(page.evaluate('()=>pool?.setup?.budget()'))
                 if args.fragment_trace:
                     tracks.append(page.evaluate("""()=> (windModel.fragments?.snapshot().bodies??[]).map(p=>{
                       const clip=r=>vp[r]*p.x+vp[r+4]*p.y+vp[r+8]*p.z+vp[r+12];
@@ -200,6 +203,8 @@ def main():
                 probe.finish(page,args.output)
             if args.fragment_trace:
                 args.output.with_suffix('.tracks.json').write_text(json.dumps(dict(fps=args.fps,frames=tracks)))
+            if budgets and budgets[0]:
+                print('Basin budget:',json.dumps(budgets),flush=True)
             print('Fragments:',page.evaluate('windModel.fragments?.stats'),flush=True)
             print('Water (mm³):', page.evaluate('rainWaterMM3()'), flush=True)
         finally:

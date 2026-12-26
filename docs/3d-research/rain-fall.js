@@ -639,8 +639,11 @@ void main(){
   R=min(R,${DROP_MAX_PX.toFixed(1)}*dist/focal);   // cap giant lens-proximate drops
   // Integrate a short effective exposure, limiting spacing for tiny drops.
   float phase=(float(gl_InstanceID % ${DROP_SAMPLES})+0.5)/${DROP_SAMPLES}.0;
-  float travel=min(length(vel)*uShutter*0.47,
-      ${oldStyle?'min((3.6+1.8*aParam.z)*R,24.0*dist/focal)':'min((2.0+1.3*aParam.z)*R,15.0*dist/focal)'});
+  // Spread the same integrated energy over a longer exposure when
+  // the camera moves back from the near-drop volume.
+  float retreat=smoothstep(.0,1.55,-uCam.z);
+  float travel=min(length(vel)*uShutter*(.47+.17*retreat),
+      ${oldStyle?'min((3.6+1.8*aParam.z)*R,24.0*dist/focal)':'min((2.0+1.3*aParam.z+1.7*retreat)*R,(15.0+6.*retreat)*dist/focal)'});
   // Midpoint weights average to one. The leading samples carry more light.
   vWeight=(1.65-1.30*phase)*smoothstep(.12,.36,dist)*mix(.14,1.,smoothstep(.36,1.25,dist))*smoothstep(.02,.18,head.z);
   ${dropShape==='off'?'float halfLen=R*(0.88+0.18*fract(aBase.w*9.37));':`
