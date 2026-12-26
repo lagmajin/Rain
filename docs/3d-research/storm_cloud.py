@@ -31,6 +31,7 @@ def atmosphere(h):
 class Cloud:
     def __init__(self,seed,storm=False):
         self.storm=storm
+        self.sculpt=False
         self.flash=cp.zeros(SHAPE,F)
         self.module=cp.RawModule(code=Path(__file__).with_name('storm_cloud.cu').read_text())
         self.v,self.q,self.V,self.Q=[cp.zeros(SHAPE+(4,),F) for _ in range(4)]
@@ -47,21 +48,30 @@ class Cloud:
         self.v,self.V=self.V,self.v
         self.q,self.Q=self.Q,self.q
         self.call('divergence',self.v,self.rhs)
-        for _ in range(20):
-            self.call('jacobi',self.p,self.tmp,self.rhs)
-            self.p,self.tmp=self.tmp,self.p
+        self.pressure()
         self.call('project',self.v,self.p)
         self.time+=1
+
+    def pressure(self):
+        self.correct(20)
+
+    def correct(self,count):
+        for _ in range(count):
+            self.call('jacobi',self.p,self.tmp,self.rhs)
+            self.p,self.tmp=self.tmp,self.p
 
     def illuminate(self,rho):
         self.call('shade',self.q,rho,self.sun)
 
     def render(self,w,h,angle,power=0):
         rho=self.density() if self.storm else cp.maximum(self.q[...,2]-.003,0)*(.88+.19*cp.tanh(self.q[...,3]))
+        if self.sculpt:
+            self.call('billows',rho,self.noise,self.sun,F(self.time))
+            rho,self.sun=self.sun,rho
         self.illuminate(rho)
         out=cp.empty((h,w,3),cp.uint8)
         if self.sky is None or len(self.sky)!=h:self.sky=atmosphere(h)
-        self.call('march',rho,self.sun,self.noise,self.sky,out,np.int32(w),np.int32(h),F(angle),F(self.time),self.flash,F(power),F(self.storm),n=w*h)
+        self.call('march',rho,self.sun,self.noise,self.sky,out,np.int32(w),np.int32(h),F(angle),F(self.time),self.flash,F(power),F(2 if self.sculpt else self.storm),n=w*h)
         return out.get()
 
 def run(out,frames,seed,latent,wind,stride,orbit):

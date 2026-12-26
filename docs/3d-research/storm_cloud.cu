@@ -95,16 +95,31 @@ extern "C" __global__ void march(float* rho,float* sun,float* noise,float* skyLu
     float fine=tri(noise,fabsf(fmodf(x*3.1f-tm*.16f+318,318)-159),
                    fabsf(fmodf(y*3.1f-tm*.52f+444,222)-111),
                    fabsf(fmodf(z*3.1f,190)-95));
+    if(storm>1){
+       // Fine erosion at the liquid-air interface, not a uniform grain.
+       den=fmaxf(0,den+.016f*fine*sat(den*14));
+       fine*=.4f;
+    }
     float alpha=-expm1f(-den*.78f*fmaxf(.08f,1+.45f*fine));
     float light=tri(sun,x,y,z)*fmaxf(.68f,1+.085f*fine);
     float m=tr*alpha,ambient=.04f+.22f*sat(y/90);
     if(storm>0){light*=.24f;ambient*=.44f;}
+    if(storm>1){
+       float top=sat((y-12)/48);
+       ambient=.041f+.14f*top;
+       light*=1.24f;
+    }
     dr+=m*(ambient*.65f+1.65f*light);
     dg+=m*(ambient*.87f+1.09f*light);
     db+=m*(ambient*1.45f+.72f*light);
     if(storm>0){
        float lightning=power>0?tri(flash,x,y,z)*power:0;
-       dr+=m*lightning;dg+=m*lightning*.91f;db+=m*lightning*.9f;
+       if(storm>1){
+       float top=sat((y-12)/48);
+       ambient=.041f+.14f*top;
+       light*=1.24f;
+    }
+    dr+=m*lightning;dg+=m*lightning*.91f;db+=m*lightning*.9f;
     }
     tr*=1-alpha;
  }
@@ -170,4 +185,52 @@ extern "C" __global__ void sparse(float* rho,float* sun,float* weights,int train
  float out=weights[0];
  for(int j=0;j<12;j++)out+=weights[j+1]*fmaxf(0,1-tau/exp2f(j*.75f-3));
  sun[i]=fminf(1.33f,fmaxf(0,out));
+}
+
+// Residual features for pressure prediction. Same walls as jacobi.
+#define AVG(g) ((g[l]+g[r]+g[b]+g[t]+g[f]+g[h])*(1.f/6))
+extern "C" __global__ void residual(float* p,float* rhs,float* res){
+ GRID NEIGH
+ res[i]=AVG(p)-p[i]-rhs[i]*(1.f/6);
+}
+extern "C" __global__ void features(float* a,float* prev,float* netx,float coeff,float multiplier){
+ GRID NEIGH
+ prev[i]=multiplier*AVG(a)-prev[i]+coeff*netx[i];
+}
+extern "C" __global__ void predict(float* a,float* prev,float* netx,float* p,float coeff,float* model){
+ GRID NEIGH
+ float neth=AVG(a)-prev[i]+coeff*netx[i];
+ float nety=neth;
+ if(model){
+   nety=model[0]*neth+model[1]*netx[i];
+   #pragma unroll
+   for(int j=0;j<4;j++){
+      float netz=neth+model[2+j]*netx[i],bias=model[6+j];
+      nety+=model[10+j]*(fmaxf(netz-bias,0)-fmaxf(-netz-bias,0));
+   }
+ }
+ p[i]+=nety;
+}
+extern "C" __global__ void smooth(float* p,float* next,float* rhs){
+ GRID NEIGH
+ next[i]=.5f*(p[i]+AVG(p)-rhs[i]/6);
+}
+
+// Display only: smooth the base and erode tenuous filaments.
+extern "C" __global__ void billows(float* rho,float* noise,float* out,float tm){
+ GRID
+ float k=tri(noise,x,y,z);
+ float n=tri(noise, fabsf(fmodf(x*1.8f-tm*.07f+318,318)-159),
+                    fabsf(fmodf(y*1.6f-tm*.15f+222,222)-111),z);
+ float edge=sat((y-11+.8f*k)/5);
+ float xx=x+1.26f*k,yy=y+.85f*n;
+ float m=tri(rho,xx,yy,z+1.3f*n);
+ float broad=0;
+ for(int j=-2;j<=2;j++)
+   broad+=tri(rho,x+j*3,y+3,z)*.2f;
+ float base=expf(-sq((y-17)/6));
+ m=fmaxf(m,base*broad*1.6f);
+ float cut=.009f+.006f*n;
+ edge*=sat((fminf(fminf(x,X-1-x),fminf(z,Z-1-z))-6)/20.f);
+ out[i]=edge*2.1f*fmaxf(0,m-cut)*sat(m*17);
 }

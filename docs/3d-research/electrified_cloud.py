@@ -76,11 +76,15 @@ class Storm(Cloud):
         return segments,amount
 
 
-def render(out,frames=360,seed=41,threshold=.034,neural=False):
+def render(out,frames=360,seed=41,threshold=.034,neural=False,pressure="j20",classic=False):
     import subprocess
     from scipy.io import wavfile
     from lightning_thunder import pressure_sources,thunder
     s=Storm(seed)
+    s.sculpt=not classic
+    if pressure!="j20":
+        from pressure_network import configure
+        configure(s,pressure)
     if neural:
         from cloud_network import attach
         attach(s)
@@ -135,4 +139,6 @@ if __name__=='__main__':
     ap.add_argument('--threshold',type=float,default=.034)
     ap.add_argument('--seed',type=int,default=41)
     ap.add_argument('--neural',action='store_true')
+    ap.add_argument('--pressure',choices=['j20','j10','n4','n2','c4'],default='j20')
+    ap.add_argument('--classic',action='store_true')
     render(**vars(ap.parse_args()))
