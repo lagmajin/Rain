@@ -32,6 +32,7 @@ class Cloud:
     def __init__(self,seed,storm=False):
         self.bins=self.next_bins=np.uint64(0)
         self.storm=storm
+        self.mesh=self.detail=None
         self.reserve=self.loading=np.uint64(0)
         self.sculpt=False
         self.flash=cp.zeros(SHAPE,F)
@@ -69,12 +70,16 @@ class Cloud:
     def render(self,w,h,angle,power=0):
         rho=self.optics() if self.storm else cp.maximum(self.q[...,2]-.003,0)*(.88+.19*cp.tanh(self.q[...,3]))
         if self.sculpt:
-            self.call('interface_density' if isinstance(self.bins,cp.ndarray) else 'billows',rho,self.noise,self.sun,F(self.time))
+            if isinstance(self.bins,cp.ndarray):
+                fields=(self.mesh[0],self.motion) if self.mesh else (np.uint64(0),)*2
+                self.call('interface_density',rho,self.noise,self.sun,F(self.time),*fields)
+            else:self.call('billows',rho,self.noise,self.sun,F(self.time))
             rho,self.sun=self.sun,rho
         self.illuminate(rho)
         out=cp.empty((h,w,3),cp.uint8)
         if self.sky is None or len(self.sky)!=h:self.sky=atmosphere(h)
-        self.call('march',rho,self.sun,self.noise,self.sky,out,np.int32(w),np.int32(h),F(angle),F(self.time),self.flash,F(power),F(2 if self.sculpt else self.storm),n=w*h)
+        mesh=self.detail if self.detail is not None else (np.uint64(0),)*2
+        self.call('march',rho,self.sun,self.noise,self.sky,out,np.int32(w),np.int32(h),F(angle),F(self.time),self.flash,F(power),F(2 if self.sculpt else self.storm),*mesh,n=w*h)
         return out.get()
 
 def run(out,frames,seed,latent,wind,stride,orbit):

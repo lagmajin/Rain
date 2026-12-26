@@ -117,7 +117,105 @@ extern "C" __global__ void shade(float4* q,float* rho,float* sun){
  }
  sun[i]=expf(-tau)+.33f*expf(-tau*.22f);
 }
-extern "C" __global__ void march(float* rho,float* sun,float* noise,float* skyLut,unsigned char* out,int W,int H,float angle,float tm,float* flash,float power,float storm){
+
+// Cell-centred two-level mesh. A slot stores eight children, x bit first.
+// Missing children use the previous coarse solution as boundary data.
+__device__ float4 child(int* slots,float4* a,float4* coarse,int x,int y,int z){
+ int i=x/2+X*(y/2)+S*(z/2),j=slots[i];
+ if(j<0 && !coarse)return make_float4(0,0,0,0);
+ if(j<0)return tri(coarse,.5f*x-.25f,.5f*y-.25f,.5f*z-.25f);
+ return a[8*j+(x&1)+2*(y&1)+4*(z&1)];
+}
+__device__ float4 sample_child(int* slots,float4* a,float4* coarse,float x,float y,float z){
+ x=fminf(2*X-1.001f,fmaxf(0,2*x+.5f));
+ y=fminf(2*Y-1.001f,fmaxf(0,2*y+.5f));
+ z=fminf(2*Z-1.001f,fmaxf(0,2*z+.5f));
+ int i=int(x),j=int(y),k=int(z);
+ x-=i;y-=j;z-=k;
+ #define C(dx,dy,dz) child(slots,a,coarse,i+dx,j+dy,k+dz)
+ #define ROW(dy,dz) mix(C(0,dy,dz),C(1,dy,dz),x)
+ float4 result=mix(mix(ROW(0,0),ROW(1,0),y),mix(ROW(0,1),ROW(1,1),y),z);
+ #undef ROW
+ #undef C
+ return result;
+}
+extern "C" __global__ void tag_edge(float4* q,float4* ice,float4* base,int* mask){
+ GRID NEIGH
+ float mass=q[i].z+ice[i].x;
+ base[i]=make_float4(q[i].z,ice[i].x,q[i].x,q[i].y);
+ float lo=mass,hi=mass;
+ int nb[6]={l,r,b,t,f,h};
+ for(int d=0;d<6;d++){
+    float m=q[nb[d]].z+ice[nb[d]].x;
+    lo=fminf(lo,m);hi=fmaxf(hi,m);
+ }
+ mask[i]=hi>.003f && lo<.105f && hi-lo>.003f;
+}
+extern "C" __global__ void refine(int* ids,int count,int* slots,float4* dst,
+ int* oldslots,float4* old,float4* base,float4* prev,float4* v,int first,float latent,float4* prior,float4* motion){
+ int tid=blockIdx.x*blockDim.x+threadIdx.x,j=tid/8,k=tid%8;
+ if(j>=count)return;
+ int i=ids[j];
+ if(!k)slots[i]=j;
+ float x=i%X+((k&1)?.25f:-.25f),y=i/X%Y+((k&2)?.25f:-.25f),z=i/S+((k&4)?.25f:-.25f);
+ float4 p=tri(base,x,y,z),u=tri(v,x,y,z);
+ // Subgrid vertical velocity relative to a horizontal neighborhood.
+ float4 history=first?make_float4(0,0,0,0):sample_child(oldslots,prior,nullptr,x-u.x,y-u.y,z-u.z);
+ float4 a=first?p:sample_child(oldslots,old,prev,x-u.x,y-u.y-history.x,z-u.z);
+ // Blend resolved sources back in, including phase changes.
+ a=mix(a,p,.12f);
+ float cap=.98f*expf(.23f*a.z-.022f*y);
+ float dm=fmaxf(-a.x,.38f*(a.w-cap));
+ a.x+=dm;a.w-=dm;a.z+=latent*dm;
+ float4 sum=a;
+ #pragma unroll
+ for(int d=1;d<8;d*=2){
+    sum.x+=__shfl_xor_sync(__activemask(),sum.x,d,8);
+    sum.y+=__shfl_xor_sync(__activemask(),sum.y,d,8);
+    sum.z+=__shfl_xor_sync(__activemask(),sum.z,d,8);
+    sum.w+=__shfl_xor_sync(__activemask(),sum.w,d,8);
+ }
+ float4 b=base[i];
+ a.x=b.x*(sum.x>1e-10f?8*a.x/sum.x:1);
+ a.y=b.y*(sum.y>1e-10f?8*a.y/sum.y:1);
+ a.z+=b.z-.125f*sum.z;
+ a.w=b.w*(sum.w>1e-10f?8*a.w/sum.w:1);
+ dst[tid]=a;
+ float4 env=mix(mix(tri(base,x-3,y,z),tri(base,x+3,y,z),.5f),
+                mix(tri(base,x,y,z-3),tri(base,x,y,z+3),.5f),.5f);
+ float buoyancy=.053f*(a.z-env.z)-.026f*(a.x+a.y-env.x-env.y);
+ float dw=.94f*history.x+buoyancy;
+ float lift=.93f*history.y+dw;
+ motion[tid]=make_float4(dw,lift,0,0);
+}
+
+
+// Optical residual relative to coarse interpolation. Neutral outside the mesh.
+extern "C" __global__ void detail(int* ids,int count,float4* fine,float4* base,float* ratios){
+ int tid=blockIdx.x*blockDim.x+threadIdx.x,j=tid/8,k=tid%8;
+ if(j>=count)return;
+ int i=ids[j];
+ float x=i%X+((k&1)?.25f:-.25f),y=i/X%Y+((k&2)?.25f:-.25f),z=i/S+((k&4)?.25f:-.25f);
+ float4 a=fine[tid],b=tri(base,x,y,z);
+ float r=(.003f+a.x+.84f*a.y)/(.003f+b.x+.84f*b.y);
+ ratios[tid]=fminf(3,r*sqrtf(r));
+}
+__device__ float ratio_at(int* slots,float* ratios,int x,int y,int z){
+ int j=slots[x/2+X*(y/2)+S*(z/2)];
+ return j<0?1.f:ratios[8*j+(x&1)+2*(y&1)+4*(z&1)];
+}
+__device__ float detail_at(int* slots,float* ratios,float x,float y,float z){
+ x=2*x+.5f;y=2*y+.5f;z=2*z+.5f;
+ int i=int(x),j=int(y),k=int(z);
+ x-=i;y-=j;z-=k;
+ #define R(dx,dy,dz) ratio_at(slots,ratios,i+dx,j+dy,k+dz)
+ #define LINE(dy,dz) mix(R(0,dy,dz),R(1,dy,dz),x)
+ float d=mix(mix(LINE(0,0),LINE(1,0),y),mix(LINE(0,1),LINE(1,1),y),z);
+ #undef LINE
+ #undef R
+ return d;
+}
+extern "C" __global__ void march(float* rho,float* sun,float* noise,float* skyLut,unsigned char* out,int W,int H,float angle,float tm,float* flash,float power,float storm,int* slots,float* ratios){
  int i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=W*H)return;
  int px=i%W,py=i/W;
  float u=(px-W*.5f)*126/H,v=(H*.5f-py)*126/H;
@@ -135,6 +233,15 @@ extern "C" __global__ void march(float* rho,float* sun,float* noise,float* skyLu
     if(x<=0||x>=X-1||y<=0||y>=Y-1||z<=0||z>=Z-1)continue;
     float den=tri(rho,x,y,z);
     if(den<.0001f)continue;
+    float localSun=1;
+    if(slots && den<1.6f){
+       float detail=detail_at(slots,ratios,x,y,z);
+       if(x>1 && y<Y-2 && z<Z-2){
+          float shadow=detail_at(slots,ratios,x-.43f,y+.245f,z+.12f);
+          localSun=expf(-.5f*fminf(den,.8f)*(shadow-1));
+       }
+       den*=mix(1.f,detail,sat((1.6f-den)*2));
+    }
     // Fold coordinates continuously to avoid jumps at volume seams.
     float fine=tri(noise,fabsf(fmodf(x*3.1f-tm*.16f+318,318)-159),
                    fabsf(fmodf(y*3.1f-tm*.52f+444,222)-111),
@@ -145,7 +252,7 @@ extern "C" __global__ void march(float* rho,float* sun,float* noise,float* skyLu
        fine*=.4f;
     }
     float alpha=-expm1f(-den*.78f*fmaxf(.08f,1+.45f*fine));
-    float light=tri(sun,x,y,z)*fmaxf(.68f,1+.085f*fine);
+    float light=localSun*tri(sun,x,y,z)*fmaxf(.68f,1+.085f*fine);
     float m=tr*alpha,ambient=.04f+.22f*sat(y/90);
     if(storm>0){light*=.24f;ambient*=.44f;}
     if(storm>1){
@@ -289,13 +396,19 @@ extern "C" __global__ void optical(float4* q,float4* bins,float4* ice,float* rho
  float solid=.84f*ice[i].x+.018f*ice[i].y;
  rho[i]=(liquid+solid)*2.7f;
 }
-extern "C" __global__ void interface_density(float* rho,float* noise,float* out,float tm){
+extern "C" __global__ void interface_density(float* rho,float* noise,float* out,float tm,int* slots,float4* motion){
  GRID
  float n=tri(noise,x,y,z);
  float m=tri(noise,fabsf(fmodf(2*x+318-tm*.08f,318)-159),
                fabsf(fmodf(2*y+444-tm*.28f,222)-111),z);
  float blur=(tri(rho,x-3,y,z)+tri(rho,x+3,y,z)+tri(rho,x,y,z-3)+tri(rho,x,y,z+3))*.25f;
- float core=tri(rho,x+.87f*n,y+.53f*m,z+.78f*m);
+ // Bounded optical displacement from the integrated velocity anomaly.
+ float lift=0;
+ if(slots){
+    float4 h=sample_child(slots,motion,nullptr,x,y,z);
+    lift=1.6f*tanhf(h.y);
+ }
+ float core=tri(rho,x+.87f*n,y+.53f*m-lift,z+.78f*m);
  float fade=sat((fminf(fminf(x,X-1-x),fminf(z,Z-1-z))-12)/20.f);
  float top=sat((y-57)/24);
  float coverage=sat((core+blur*.6f-.015f+.009f*m)*13);
