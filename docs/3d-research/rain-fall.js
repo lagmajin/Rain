@@ -537,7 +537,7 @@ void main(){
   float radius=clamp(hw*1.38*diffuse,1.55,5.2);
   float cap=radius*(3.2+1.4*aParam.z)*mix(1.,.82+.36*dropHash(seed+109u),${dropVariety.toFixed(3)});
   float path=cap*(1.0-exp(-len/cap));
-  energy*=clamp(hw/radius,0.48,1.)*sqrt((path+radius)/(len+radius));
+  energy*=clamp(hw/radius,0.48,1.)*mix(1.,sqrt((path+radius)/(len+radius)),.56);
   hw=radius;
   pt=ph-dir*(path+radius);
   ph+=dir*radius;`}
@@ -569,7 +569,7 @@ void main(){
   vAuxC=aux>1e-6?auxC/aux:vec3(1.0,0.70,0.42);
   // Projected dwell time matters most away from direct illumination.
   float fast=smoothstep(2.,11.,len/max(hw,.5));
-  vEnergy*=1.-.55*fast*(1.-smoothstep(.015,.32,vLamp+vAux));
+  vEnergy*=1.-.29*fast*(1.-smoothstep(.015,.32,vLamp+vAux));
   vY=y;
 }`;
 const rainFS=`#version 300 es
@@ -650,7 +650,7 @@ void main(){
   vec3 sight=normalize(head-uCam);
   float sweep=length(cross(vel,sight))*uShutter;
   // Midpoint weights average to one. The leading samples carry more light.
-  vWeight=mix(1.,.56,smoothstep(3.,15.,sweep/max(R,.0001)))*(1.65-1.30*phase)*smoothstep(.12,.36,dist)*mix(.14,1.,smoothstep(.36,1.25,dist))*smoothstep(.02,.18,head.z);
+  vWeight=mix(1.,.77,smoothstep(3.,15.,sweep/max(R,.0001)))*(1.65-1.30*phase)*smoothstep(.12,.36,dist)*mix(.14,1.,smoothstep(.36,1.25,dist))*smoothstep(.02,.18,head.z);
   ${dropShape==='off'?'float halfLen=R*(0.88+0.18*fract(aBase.w*9.37));':`
   R*=pow(solvedShape.w,-1./3.);
   float halfLen=R*solvedShape.w;`}
@@ -772,7 +772,7 @@ void main(){
   float w=vWeight*vFog*(1.0-smoothstep(2.0,${NEAR_D.toFixed(2)},distance(uEye,vCenter)))/${DROP_SAMPLES}.0;
   float incident=dot(texture(uScene,puv).rgb,vec3(.2126,.7152,.0722));
   float dark=1.-smoothstep(.014,.18,incident+.4*lampW);
-  w*=1.-.58*dark;
+  w*=1.-.34*dark;
   o=vec4(min(col,vec3(1.8))*w,w);
 }`;
 const dropCompFS=`#version 300 es

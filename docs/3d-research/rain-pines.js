@@ -87,7 +87,12 @@ void main(){
   int i=int(gl_FragCoord.x);
   vec4 old=texelFetch(previous,ivec2(i,0),0);
   vec3 air=windFluctuation(tips[i]);
-  vec2 target=.62*air.xz/(7.+length(air));
+  // Let exposed twigs respond to cross-flow even when their tip lies
+  // in the wake of the trunk. Keep the spring state shared with debris.
+  vec3 flank=vec3(.23,.27,.41);
+  air=.65*air+.35*windFluctuation(tips[i]+flank);
+  float compliance=mix(.83,1.17,fract(float(i)*.382));
+  vec2 target=1.02*compliance*air.xz/(5.8+length(air));
   float omega=mix(5.2,9.4,fract(float(i)*.618034));
   bool crown=i<${pineRoots.length};
   if(crown){
@@ -96,10 +101,10 @@ void main(){
     air=.5*(windFluctuation(p+side)+windFluctuation(p-side));
     p.y*=.69;
     air=.65*air+.175*(windFluctuation(p+side)+windFluctuation(p-side));
-    target=1.46*air.xz/(8.+length(air));
+    target=1.86*air.xz/(8.+length(air));
     omega=mix(2.75,4.1,fract(.33+float(i)*.618034));
   }
-  vec2 v=old.zw+(omega*omega*(target-old.xy)-(crown?.64:.42)*omega*old.zw)/30.;
+  vec2 v=old.zw+(omega*omega*(target-old.xy)-(crown?.52:.33)*omega*old.zw)/30.;
   state=vec4(old.xy+v/30.,v);
 }`);
   function copy(src,dst){

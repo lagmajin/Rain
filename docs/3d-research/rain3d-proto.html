@@ -475,16 +475,20 @@ void main(){
     // A travelling pair of short waves modulates existing slope highlights.
     // Filter small facets beyond the distance where they are resolved.
     float resolved=1.-smoothstep(6.,15.,dist);
-    vec2 adv=hit.xz+vec2(.49,-.10)*uT;
-    adv.x+=${STORM?'uDrift.x*.048':'0.'};
-    vec2 fetch=vec2(n(adv*vec2(2.3,1.7)),n(adv.yx*vec2(2.,4.)+3.1))-.5;
+    vec2 downwind=vec2(${WIND[0].toFixed(5)},${WIND[2].toFixed(5)});
+    downwind/=max(.01,length(downwind));
+    vec2 lateral=vec2(-downwind.y,downwind.x);
+    float windTravel=.29*uT+${STORM?'uDrift.x*.072':'0.'};
+    vec2 adv=hit.xz-downwind*windTravel;
+    vec2 fetchUV=vec2(dot(adv,downwind),dot(adv,lateral));
+    vec2 fetch=vec2(n(fetchUV*vec2(4.2,1.35)),n(adv.yx*vec2(2.,4.)+3.1))-.5;
     adv+=.056*fetch;
     float gust=${STORM?'surge(hit)':'0.'};
     // Short wind waves travel at distinct speeds. Keep their phases
     // continuous in world space and roll off unresolved frequencies.
-    vec2 shortWind=adv+vec2(.91,-.17)*uT;
+    vec2 shortWind=adv-downwind*.12*uT;
     vec2 cap=vec2(n(shortWind*vec2(16.,9.)+mslope*.28),n(shortWind.yx*vec2(9.,18.)+3.2))-.5;
-    vec2 crossWind=hit.xz+vec2(1.02,.46)*uT+.024*fetch;
+    vec2 crossWind=hit.xz-(.74*downwind+.31*lateral)*windTravel+.024*fetch;
     vec2 small=vec2(n(crossWind*vec2(23.,18.)),n(crossWind.yx*vec2(19.,24.)+2.4))-.5;
     float facetMask=(.24+.76*max(puddle,.94*film))*resolved;
     float windStrength=(.65+.36*gust)*(.95+.51*fetch.x)*${rainFacetGain(WIND).toFixed(6)};
@@ -507,10 +511,11 @@ void main(){
     // subpixel wavelengths can flicker, especially at grazing incidence.
     float footprint=max(length(dFdx(hit.xz)),length(dFdy(hit.xz)));
     float detail=facetMask*(1.-smoothstep(.008,.036,footprint));
-    vec2 phaseUV=hit.xz+.009*fetch+.004*waveSlope;
-    vec2 facets=vec2(n(phaseUV*vec2(38.,54.)+uT*vec2(7.1,-2.8)),
-                     n(phaseUV.yx*vec2(43.,32.)+uT*vec2(3.6,6.3)))-.5;
+    vec2 phaseUV=hit.xz-.39*downwind*windTravel+.009*fetch+.004*waveSlope;
+    vec2 facets=vec2(n(phaseUV*vec2(38.,54.)+uT*vec2(1.1,-.8)),
+                     n(phaseUV.yx*vec2(43.,32.)+uT*vec2(.6,1.3)))-.5;
     wob+=facets*detail*(.85*windStrength+.72*min(1.,length(waveSlope)));
+    wob+=downwind*facetMask*fetch.x*(.26+.44*gust);
     // far road: puddles blend into one wet sheen, so hard blotches do not pile up at the horizon
     puddle=mix(0.55,puddle,exp(-dist/55.0));
     float bare=clamp(1.0-puddle-film*0.75,0.0,1.0);
@@ -669,7 +674,20 @@ void main(){
       col*=1.-.74*shade;
       `:''}
       floorRGB*=mix(1.,reliefLight,shore);
-      col=mix(floorRGB*(.78+.38*grain),col,shore*(.06+.88*water));
+      // Trace the refracted ray through a shallow layer to the soil.
+      // Effective attenuation includes suspended sediment, in inverse metres.
+      vec3 ray=refract(d,wetN,1./1.333);
+      float pathLength=terrainDepth/max(.42,-ray.y);
+      vec2 bedPoint=hit.xz+ray.xz*pathLength;
+      float grit=fbm(bedPoint*63.+.23*mslope);
+      vec3 soilLight=mix(vec3(.024,.017,.012),vec3(.118,.093,.069),grit)*ambient*reliefLight;
+      vec3 transmission=exp(-vec3(83.,62.,49.)*pathLength);
+      vec3 submerged=mix(vec3(.005,.012,.015)*ambient,soilLight,transmission);
+      float deep=smoothstep(.003,.024,terrainDepth);
+      float reflectance=clamp(.21+.49*deep+.51*F,.2,.96);
+      col=mix(submerged,col,reflectance);
+      col*=1.-.24*(1.-deep)*smoothstep(.001,.004,terrainDepth);
+      col=mix(floorRGB*(.78+.38*grain),col,shore*(.06+.92*water));
       `:`
       float shore=smoothstep(2.1,6.4,dist+abs(hit.x)*.7+sin(hit.x*5.)*.21);
       col=mix(col*.68+floorRGB*.32,floorRGB,shore);
