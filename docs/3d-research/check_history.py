@@ -4,7 +4,7 @@ from pathlib import Path
 import argparse
 
 
-def branch(out):
+def branch(out,unified=False):
     s=simulation('full')
     data,info=profile(112)
     s.init_history(data)
@@ -26,15 +26,20 @@ def branch(out):
             inside=ids[59:64,118:123].ravel()==ids[61,120]
             print("initial footprint",inside.reshape(5,5),ids[61,120])
             s.forcing=s.supply=0.
+            if unified:
+                prior=float(s.q[...,1].sum(dtype=cp.float64))
+                s.integrate_water(preserve=True)
+                print("vapor handoff",prior,float(s.q[...,1].sum(dtype=cp.float64)))
             s.set_sounding(data,info)
             s.origin[:]=cp.clip((15-cp.arange(112)[None,:,None])/5,0,1)
         else:points=track(s,points)
         B=map_coordinates(s.parcels[...,2],points.T,order=1,mode='nearest')
         cloud=map_coordinates(s.q[...,2]+s.ice[...,0],points.T,order=1,mode='nearest')
-        for j,item in enumerate(cp.column_stack((points,B,cloud)).get()):
+        dm=map_coordinates(s.parcels[...,3],points.T,order=1,mode='nearest')
+        for j,item in enumerate(cp.column_stack((points,B,cloud,dm)).get()):
             audit.append([step,j,int(inside[j]),*item])
         rows.append([step,*points[:,1].get()])
-    np.savetxt(out.with_suffix('.tracks.csv'),audit,delimiter=',',header='step,id,inside,z,y,x,B,condensate')
+    np.savetxt(out.with_suffix('.tracks.csv'),audit,delimiter=',',header='step,id,inside,z,y,x,B,condensate,dm')
     np.savetxt(out,rows,delimiter=',',header='step,'+','.join('y%d'%i for i in range(25)))
     y=np.array(rows)[:,1:]
     print('branch',y.mean(1).max(),y.max(),y[-1].mean(),(y.max(0)>20).sum())
@@ -75,5 +80,7 @@ if __name__=='__main__':
     ap=argparse.ArgumentParser()
     ap.add_argument('--out',type=Path,required=True)
     ap.add_argument('--branch',action='store_true')
+    ap.add_argument('--unified',action='store_true')
     args=ap.parse_args()
-    (branch if args.branch else bench)(args.out)
+    if args.branch:branch(args.out,args.unified)
+    else:bench(args.out)

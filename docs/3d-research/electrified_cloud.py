@@ -3,13 +3,14 @@ from storm_cloud import Cloud,SHAPE,F,cp,np
 from scipy.fft import dstn,idstn
 
 class Storm(Cloud):
-    def __init__(self,seed=41,efficiency=1.,droplets=False,cs=0.,sublimation=False,convection=False,amr=False,two_way=False,composite=False,cold_pool=False,cape=False,lapse=6.6,surface_rh=.78,history=False,edge=0.):
+    def __init__(self,seed=41,efficiency=1.,droplets=False,cs=0.,sublimation=False,convection=False,amr=False,two_way=False,composite=False,cold_pool=False,cape=False,lapse=6.6,surface_rh=.78,history=False,edge=0.,unified=False):
         if cs<0 or not np.isfinite(cs) or (cs and not droplets):
             raise ValueError("cs requires a finite nonnegative coefficient and droplet bins")
         self.cs,self.sublimation=cs,sublimation
         super().__init__(seed,True)
         if not 0<=edge<=1:raise ValueError("edge must be in [0,1]")
         self.edge=edge
+        if unified:history=droplets=cold_pool=True
         if cape or history:
             from sounding import profile
             self.set_sounding(*profile(SHAPE[1],lapse,surface_rh))
@@ -37,6 +38,18 @@ class Storm(Cloud):
         self.q[...,1]=.43*cp.exp(-.024*cp.arange(112)[None,:,None])
         self.efficiency=efficiency
         self.rng=np.random.default_rng(seed)
+        if unified:self.integrate_water()
+
+    def integrate_water(self,preserve=False):
+        self.unified=True
+        self.scale=F(self.env[0,1].item())
+        if self.scale<=0:raise ValueError("surface mixing ratio must be positive")
+        if preserve:self.parcels[...,1]=self.q[...,1]*self.scale
+        else:self.q[...,1]=self.parcels[...,1]/self.scale
+
+    @property
+    def thermal(self):
+        return self.parcels if self.unified else np.uint64(0)
 
     def set_sounding(self,data,info):
         if data.shape!=(SHAPE[1],6) or not np.isfinite(data).all():raise ValueError("invalid grid profile")
@@ -65,8 +78,8 @@ class Storm(Cloud):
         if isinstance(self.reserve,cp.ndarray):self.loading=self.ice
         super().step(latent,wind)
         if self.sublimation:
-            self.call('sublimate',self.q,self.ice,F(latent),self.profile)
-        self.call('mixed',self.v,self.q,self.ice,self.tmpice,F(self.efficiency),self.bins,self.rain,self.profile)
+            self.call('sublimate',self.q,self.ice,F(latent),self.profile,self.thermal,self.env)
+        self.call('mixed',self.v,self.q,self.ice,self.tmpice,F(self.efficiency),self.bins,self.rain,self.profile,self.thermal,self.env)
         self.ice,self.tmpice=self.tmpice,self.ice
         for axis in range(3):
             self.call('transport',self.v,self.ice,self.tmpice,np.int32(axis))
@@ -74,6 +87,7 @@ class Storm(Cloud):
 
         if self.cold_pool:self.precipitation(latent)
         if self.amr:self.refine(latent)
+        if self.unified:self.call("mirror_vapor",self.q,self.parcels,self.scale)
 
     def precipitation(self,latent):
         for axis in range(3):
@@ -81,7 +95,7 @@ class Storm(Cloud):
                 self.call('rain_flux',self.v,self.rain,self.rain_tmp,np.int32(axis),self.runoff)
                 self.rain,self.rain_tmp=self.rain_tmp,self.rain
         self.call('rain_exchange',self.q,self.v,self.rain,self.cold,self.cold_tmp,
-                  F(latent),F(self.cooling),F(self.supply),self.source,self.origin,self.parcels,self.env)
+                  F(latent),F(self.cooling),F(self.supply),self.source,self.origin,self.parcels,self.env,np.int32(self.unified))
         self.cold,self.cold_tmp=self.cold_tmp,self.cold
 
     def refine(self,latent):
@@ -104,7 +118,7 @@ class Storm(Cloud):
         slots,old,prev=(mask,fine,base) if first else self.mesh
         if ids.size:
             self.call('refine',ids,np.int32(ids.size),mask,fine,slots,old,base,prev,
-                      self.v,np.int32(first),F(latent),motion if first else self.motion,motion,n=8*ids.size)
+                      self.v,np.int32(first),F(latent),motion if first else self.motion,motion,self.thermal,self.env,n=8*ids.size)
             if self.composite:self.solve_mesh(ids,mask,motion,base,fine)
             elif self.two_way:self.couple(ids,mask,motion)
             self.call('detail',ids,np.int32(ids.size),fine,base,ratios,n=8*ids.size)
@@ -167,7 +181,7 @@ class Storm(Cloud):
     def optics(self):
         if not isinstance(self.bins,cp.ndarray):return self.density()
         rho=cp.empty_like(self.p)
-        self.call('optical',self.q,self.bins,self.ice,rho)
+        self.call('optical',self.q,self.bins,self.ice,rho,self.thermal,self.env)
         return rho
 
     def field(self):
@@ -223,11 +237,12 @@ class Storm(Cloud):
         return segments,amount
 
 
-def render(out,frames=360,seed=41,threshold=.034,neural=False,pressure="j20",classic=False,droplets=False,cs=0.,sublimation=False,convection=False,amr=False,two_way=False,composite=False,cold_pool=False,cape=False,lapse=6.6,surface_rh=.78,history=False,edge=0.):
+def render(out,frames=360,seed=41,threshold=.034,neural=False,pressure="j20",classic=False,droplets=False,cs=0.,sublimation=False,convection=False,amr=False,two_way=False,composite=False,cold_pool=False,cape=False,lapse=6.6,surface_rh=.78,history=False,edge=0.,unified=False):
     import subprocess
     from scipy.io import wavfile
     from lightning_thunder import pressure_sources,thunder
-    s=Storm(seed,droplets=droplets,cs=cs,sublimation=sublimation,convection=convection,amr=amr,two_way=two_way,composite=composite,cold_pool=cold_pool,cape=cape,lapse=lapse,surface_rh=surface_rh,history=history,edge=edge)
+    s=Storm(seed,droplets=droplets,cs=cs,sublimation=sublimation,convection=convection,amr=amr,two_way=two_way,composite=composite,cold_pool=cold_pool,cape=cape,lapse=lapse,surface_rh=surface_rh,history=history,edge=edge,unified=unified)
+    if unified:history=droplets=True
     s.sculpt=not classic
     if pressure!="j20":
         from pressure_network import configure
@@ -311,4 +326,5 @@ if __name__=='__main__':
     ap.add_argument("--surface-rh",type=float,default=.78)
     ap.add_argument("--history",action="store_true",help="advect thermodynamic histories (implies --cape)")
     ap.add_argument("--edge",type=float,default=0.,help="thin filament suppression, 0 to 1")
+    ap.add_argument("--unified",action="store_true",help="shared saturation adjustment for history, cloud bins and rain")
     render(**vars(ap.parse_args()))

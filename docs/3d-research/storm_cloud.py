@@ -35,6 +35,8 @@ class Cloud:
         self.mesh=self.detail=None
         self.origin=self.next_origin=self.profile=np.uint64(0)
         self.parcels=self.updated=self.env=np.uint64(0)
+        self.unified=False
+        self.ledger=np.uint64(0)
         self.feedback=1.
         self.edge=0.
         self.forcing=1.
@@ -52,7 +54,7 @@ class Cloud:
         self.module.get_function(name)((int((n+255)//256),),(256,),args)
 
     def step(self,latent,wind):
-        self.call('evolve',self.v,self.q,self.V,self.Q,self.noise,F(self.time),F(latent),F(wind),F(self.storm),self.bins,self.next_bins,self.reserve,self.loading,self.profile,F(self.forcing),self.origin,self.next_origin,self.parcels,self.updated,self.env,F(self.feedback))
+        self.call('evolve',self.v,self.q,self.V,self.Q,self.noise,F(self.time),F(latent),F(wind),F(self.storm),self.bins,self.next_bins,self.reserve,self.loading,self.profile,F(self.forcing),self.origin,self.next_origin,self.parcels,self.updated,self.env,F(self.feedback),np.int32(self.unified),self.ledger)
         self.parcels,self.updated=self.updated,self.parcels
         self.origin,self.next_origin=self.next_origin,self.origin
         self.bins,self.next_bins=self.next_bins,self.bins
