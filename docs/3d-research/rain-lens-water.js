@@ -1,6 +1,6 @@
 // Deterministic, low-count screen-space droplets. Units are fractions of the
 // image height, not calibrated metres. Wind is a visual coupling to the scene.
-function createLensWater({aspect=16/9,impactAt=null,windAt=()=>0,seed=917,initial=null,initialFilm=[],births=true,maxDrops=40}={}){
+function createLensWater({aspect=16/9,contacts=null,impactAt=null,windAt=()=>0,seed=917,initial=null,initialFilm=[],births=true,maxDrops=40}={}){
   if(!Number.isFinite(aspect)||aspect<=0||!Number.isInteger(maxDrops)||maxDrops<1||maxDrops>40)
     throw new Error('Invalid lens water settings');
   const dt=1/60,maxTrails=4096,trailLifetime=14;
@@ -138,6 +138,11 @@ function createLensWater({aspect=16/9,impactAt=null,windAt=()=>0,seed=917,initia
     trails=remaining;
     if(trails.length>maxTrails){const removed=trails.splice(0,trails.length-maxTrails);
       discarded+=removed.reduce((sum,v)=>sum+v.volume,0);}
+    // Insert at the intersection after motion, so first visible position is exact.
+    if(contacts)for(const hit of contacts(stepIndex+1)){
+      if(drops.length<maxDrops)add(hit.x,hit.y,hit.r,hit.vx,hit.vy);
+      else {created+=hit.r**3;discarded+=hit.r**3;}
+    }
     stepIndex++;
   }
   function seek(time){
@@ -234,3 +239,64 @@ void main(){float w=(1.-smoothstep(.25,1.,abs(uv.y)))*strength;color=vec4(w,0.,0
     gl.bindVertexArray(null);gl.disable(gl.BLEND);
   }};
 }
+
+// Trace front-to-back contacts from the same fixed GPU steps as the mesh.
+// Keep only sparse hits across seeks. Batch transfers to avoid one fence per tick.
+function createLensTracker({camera,aspect,precipitation,weather,forcing,distance=.12}){
+  const {eye,fwd,right,up,tanH}=camera,{stepHz,diameters,param}=precipitation;
+  const height=2*distance*tanH,events=new Map(),n=weather.NEAR,stride=22*n;
+  const dot=(a,b)=>a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
+  function intersect(a,b){
+    const d=dot(a,fwd)-distance,e=dot(b,fwd)-distance;
+    if(!(d>0&&e<=0))return null;
+    const f=d/(d-e),p=a.map((v,k)=>v+f*(b[k]-v));
+    const x=aspect*.5+dot(p,right)/height,y=.5+dot(p,up)/height;
+    return x>=0&&x<=aspect&&y>=0&&y<=1?{x,y,f}:null;
+  }
+  function createBatch(gl,initial){
+    const buffer=gl.createBuffer(),data=new Float32Array(stride*12);
+    gl.bindBuffer(gl.COPY_WRITE_BUFFER,buffer);
+    gl.bufferData(gl.COPY_WRITE_BUFFER,data.byteLength,gl.STREAM_READ);
+    gl.bindBuffer(gl.COPY_WRITE_BUFFER,null);
+    let count=0,last=0;
+    const prior=initial.slice(0,stride);
+    function place(row,i,g){
+      let x=row[i],y=row[i+1],z=row[i+2];
+      if(g)for(let k=0;k<12;k+=4){
+        const w=Math.max(0,1-((row[i]-g[k])**2+.64*(z-g[k+1])**2)*g[k+2]);
+        x-=g[k+3]*w*w*(.38+.98*Math.exp(-y*.47));
+      }
+      return [x-eye[0],y-eye[1],z-eye[2]];
+    }
+    function scan(row,tick){
+      const g=t=>weather.STORM?forcing.gustPackets(t/stepHz):null;
+      const before=g(tick-1),after=g(tick);
+      for(let i=0;i<stride;i+=22){
+        if(row[i+3]!==prior[i+3]||row[i+7]!==prior[i+7])continue;
+        if(Math.abs(row[i+1]-eye[1])>height+distance+.3)continue;
+        const a=place(prior,i,before),b=place(row,i,after),hit=intersect(a,b);
+        if(!hit)continue;
+        const slot=Math.ceil(tick*60/stepHz),id=i/22;
+        const v=b.map((x,k)=>(x-a[k])*stepHz);
+        const r=Math.min(.035,diameters[param[id*3]]*.00085/height);
+        if(!events.has(slot))events.set(slot,[]);
+        events.get(slot).push({...hit,id,tick,r,vx:dot(v,right)*.012,vy:dot(v,up)*.012});
+      }
+      prior.set(row);last=tick;
+    }
+    return {record(src,tick,flush){
+      if(tick<=last)return;
+      gl.bindBuffer(gl.COPY_READ_BUFFER,src);
+      gl.bindBuffer(gl.COPY_WRITE_BUFFER,buffer);
+      gl.copyBufferSubData(gl.COPY_READ_BUFFER,gl.COPY_WRITE_BUFFER,0,count*stride*4,stride*4);
+      if(++count===12||flush){
+        gl.getBufferSubData(gl.COPY_WRITE_BUFFER,0,data,0,count*stride);
+        for(let j=0;j<count;j++)scan(data.subarray(j*stride,(j+1)*stride),tick-count+j+1);
+        count=0;
+      }
+      gl.bindBuffer(gl.COPY_READ_BUFFER,null);gl.bindBuffer(gl.COPY_WRITE_BUFFER,null);
+    }};
+  }
+  return {events,intersect,createBatch};
+}
+if(typeof module!=='undefined')module.exports.createLensTracker=createLensTracker;

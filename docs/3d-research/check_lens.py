@@ -4,7 +4,7 @@ import sys
 
 from playwright.sync_api import sync_playwright
 
-url = Path(__file__).with_name('rain3d-proto.html').resolve().as_uri() + '?mode=storm&lens=0'
+url = Path(__file__).with_name('rain3d-proto.html').resolve().as_uri() + '?mode=storm&lens=0&aimX=5&aimY=3&fov=86.77228'
 with sync_playwright() as p:
     flags = ['--ignore-gpu-blocklist']
     if sys.platform == 'win32':
@@ -23,8 +23,15 @@ with sync_playwright() as p:
     page.click('#lens-play')
     assert page.inner_text('#lens-play') == '再生'
     result = page.evaluate('''()=>{
+      renderAt(8);
+      const hits=[...rainLensHits.entries()].sort((a,b)=>a[0]-b[0]);
+      if(!hits.length)throw Error('No rain crossed glass');
+      const [slot,[first]]=hits[0],wet=updateLensWater(slot/60);
+      if(!wet.drops.some(d=>Math.hypot(d.x-first.x,d.y-first.y)<1e-7))
+        throw Error('Droplet not deposited at intersection');
+      if(updateLensWater((slot-1)/60).drops.length)throw Error('Droplet before contact');
       function frame(enabled,drops,fog){
-        Object.assign(rainLens,{enabled,drops,fog});renderAt(3);
+        Object.assign(rainLens,{enabled,drops,fog});renderAt(5);
         const pixels=new Uint8Array(W*H*4);
         gl.readPixels(0,0,W,H,gl.RGBA,gl.UNSIGNED_BYTE,pixels);
         return pixels;
@@ -47,8 +54,8 @@ with sync_playwright() as p:
         gl.uniform1f(loc(compP,'uLensBlurPx'),blur);gl.uniform1f(loc(compP,'uLensThickness'),thickness);
         gl.uniform1f(loc(compP,'uLensDrops'),amount);drawFullscreen();
         const pixels=new Uint8Array(W*H*4);gl.readPixels(0,0,W,H,gl.RGBA,gl.UNSIGNED_BYTE,pixels);return pixels;}
-      const t0=composite(3,1),base0=composite(3,0),t1=composite(8,1),base1=composite(8,0);
-      const sharp=composite(3,1,0,.62),soft=composite(3,1,3,.62),thin=composite(3,1,0,.02);
+      const t0=composite(5,1),base0=composite(5,0),t1=composite(8,1),base1=composite(8,0);
+      const sharp=composite(5,1,0,.62),soft=composite(5,1,3,.62),thin=composite(5,1,0,.02);
       let moving=0;for(let i=0;i<t0.length;i+=4)for(let c=0;c<3;c++)
         if(Math.abs((t1[i+c]-base1[i+c])-(t0[i+c]-base0[i+c]))>2)moving++;
       const surface=updateLensWater(8),track=new Float32Array(lensTrailRT.w*lensTrailRT.h*4);

@@ -20,9 +20,9 @@ function rainOptics(options) {
 // Each sweep evaluates J(n) = K[direct + J(n-1)] with a six-direction
 // quadrature. J contains only indirect incident light, never the direct term.
 function createRainScattering({gl,program,fsVS,makeRT,bindTarget,drawFullscreen,
-    bindGusts,curtainGLSL,walls,settings,lightPosition,occupancy,skyIrradiance=null}){
+    bindGusts,curtainGLSL,walls,settings,lightPosition,occupancy,skyIrradiance=null,skyRays,vertical=false}){
   const vao=gl.createVertexArray();
-  const direct=makeRT(32,512),ping=makeRT(32,512),pong=makeRT(32,512);
+  const lighting=makeRT(32,512),direct=makeRT(32,512),ping=makeRT(32,512),pong=makeRT(32,512);
   const grid=`
 const vec3 cell=vec3(.625,.75,.875);
 ivec3 xyz(){ivec2 v=ivec2(gl_FragCoord.xy);return ivec3(v.x,v.y%16,v.y/16);}
@@ -47,39 +47,54 @@ void main(){
   vec3 l=source-p;
   float down=smoothstep(.42,.82,l.y/max(.001,length(l)));
   vec3 j=vec3(.096,.115,.144)+vec3(.68,.46,.24)*down/(1.+.85*dot(l,l));
-  ${skyIrradiance?`
-  float above=0.;
-  for(int k=0;k<4;k++){
-    vec3 q=p+vec3(0.,.75+1.5*float(k),0.);
-    if(q.y>=7.)break;
-    above+=1.5*sheetDensity(q,time,surge(q))*(1.-smoothstep(5.,7.,q.y));
-  }
-  j+=.32*(sky*exp(-above*${settings.extinction.toFixed(6)})-vec3(.096,.115,.144));`:''}
   o=vec4(j,sigma);
 }`);
   const sweep=program(fsVS,`#version 300 es
 precision highp float;
 ${grid}
 uniform highp sampler2D base,previous;
-uniform bool first,lastPass;uniform vec3 source;
+uniform vec4 rays[16];
+uniform vec3 sky;
+uniform bool first,lastPass,prepare;uniform highp sampler2D lit;
 out vec4 o;
 void main(){
   ivec3 i=xyz();
   vec4 here=texelFetch(base,address(i),0);
-  // Only the final alpha is consumed. Empty cells can still have rain overhead.
+  // Cache incoming light even for clear cells below a rain curtain.
   float skyT=1.;
-  if(lastPass){
+  if(prepare){
+    ${vertical?`
     float tau=.5*max(0.,here.a);
     for(int y=i.y+1;y<16;y++)
       tau+=max(0.,texelFetch(base,address(ivec3(i.x,y,i.z)),0).a);
-    skyT=exp(-cell.y*tau);
+    skyT=exp(-cell.y*tau);`:`
+    float sumT=0.,weight=0.;
+    for(int k=0;k<16;k++){
+      vec3 ray=rays[k].xyz/cell;
+      vec3 origin=vec3(i)+.5;
+      vec3 farFace=(mix(vec3(0.),vec3(32.,16.,32.),greaterThan(ray,vec3(0.)))-origin)/ray;
+      float ds=min(farFace.x,min(farFace.y,farFace.z))/10.;
+      float tau=0.;
+      for(int j=0;j<10;j++){
+        ivec3 q=ivec3(origin+ray*(float(j)+.5)*ds);
+        if(q.y>=10)break;
+        tau+=max(0.,texelFetch(base,address(q),0).a);
+      }
+      sumT+=rays[k].w*exp(-ds*tau);
+      weight+=rays[k].w;
+    }
+    skyT=sumT/max(weight,.000001);`}
+    o=vec4(here.rgb${skyIrradiance?'+.32*(sky*skyT-vec3(.096,.115,.144))':''},skyT);
+    return;
   }
+  vec4 illumination=texelFetch(lit,address(i),0);
+  skyT=illumination.a;
   if(here.a<=0.){o=vec4(0.,0.,0.,skyT);return;}
   vec3 incident=vec3(0.);
   for(int axis=0;axis<3;axis++){
     float ds=cell[axis];
     float halfT=exp(-.5*here.a*ds);
-    vec3 local=here.rgb;
+    vec3 local=illumination.rgb;
     if(!first)local+=texelFetch(previous,address(i),0).rgb;
     incident+=2.*(1.-halfT)*local;
     for(int signIndex=-1;signIndex<=1;signIndex+=2){
@@ -91,7 +106,7 @@ void main(){
         vec4 sampleCell=texelFetch(base,address(j),0);
         if(sampleCell.a<0.)break;
         float trans=exp(-ds*sampleCell.a);
-        vec3 src=sampleCell.rgb;
+        vec3 src=texelFetch(lit,address(j),0).rgb;
         if(!first)src+=texelFetch(previous,address(j),0).rgb;
         incident+=T*(1.-trans)*src;
         T*=trans;
@@ -100,9 +115,7 @@ void main(){
   }
   ${skyIrradiance?`
   if(lastPass){
-    vec3 p=vec3(-10.,0.,1.)+(vec3(i)+.5)*cell,l=source-p;
-    vec3 old=vec3(.096,.115,.144)+vec3(.68,.46,.24)*smoothstep(.42,.82,l.y/max(.001,length(l)))/(1.+.85*dot(l,l));
-    o=vec4(incident*(${settings.albedo.toFixed(6)}/6.)+here.rgb-old,skyT);return;
+    o=vec4(incident*(${settings.albedo.toFixed(6)}/6.)+illumination.rgb-here.rgb,skyT);return;
   }`:''}
   o=vec4(incident*(${settings.albedo.toFixed(6)}/6.),skyT);
 }`);
@@ -113,16 +126,19 @@ void main(){
   }
   function solve(time){
     gl.bindVertexArray(vao);bindTarget(direct);gl.useProgram(seed);
-    if(skyIrradiance)gl.uniform3fv(gl.getUniformLocation(seed,'sky'),skyIrradiance);
+
     bindGusts(seed,time);occupancy?.bindOccupancy(seed);
     gl.uniform1f(gl.getUniformLocation(seed,'time'),time);
     gl.uniform3fv(gl.getUniformLocation(seed,'source'),lightPosition);
     drawFullscreen();
     gl.useProgram(sweep);texture(sweep,'base',0,direct);
+    gl.uniform4fv(gl.getUniformLocation(sweep,'rays[0]'),skyRays||rainSkyRays());
+    if(skyIrradiance)gl.uniform3fv(gl.getUniformLocation(sweep,'sky'),skyIrradiance);
+    texture(sweep,'lit',2,direct);texture(sweep,'previous',1,direct);
+    const prepare=gl.getUniformLocation(sweep,'prepare');
+    bindTarget(lighting);gl.uniform1i(prepare,1);drawFullscreen();
+    gl.uniform1i(prepare,0);texture(sweep,'lit',2,lighting);
     for(let order=2;order<=settings.orders;order++){
-      if(skyIrradiance){
-        gl.uniform3fv(gl.getUniformLocation(sweep,'source'),lightPosition);
-      }
       gl.uniform1i(gl.getUniformLocation(sweep,'lastPass'),order===settings.orders);
       field=order%2===0?ping:pong;
       bindTarget(field);texture(sweep,'previous',1,field===ping?pong:ping);
@@ -134,4 +150,14 @@ void main(){
   return {solve,get field(){return field;},bind(p){
     texture(p,'indirectField',9,field);gl.activeTexture(gl.TEXTURE0);
   }};
+}
+
+// Equal projected solid angle strata. Keep the quadrature fixed in world space.
+function rainSkyRays(){
+  const rays=new Float32Array(64);
+  for(let k=0;k<16;k++){
+    const a=2*Math.PI*(k*.61803398875+.125),r=Math.sqrt((k+.5)/16);
+    rays.set([r*Math.cos(a),Math.sqrt(1-r*r),r*Math.sin(a),1],4*k);
+  }
+  return rays;
 }

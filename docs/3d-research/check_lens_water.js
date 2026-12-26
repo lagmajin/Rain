@@ -60,3 +60,12 @@ assert(fresh.drops.some(d=>d.y>.05&&d.y<.95));
 assert(Math.abs(balance(fresh))<1e-12);
 directHits.seek(0);
 assert.deepEqual(directHits.seek(.45),fresh);
+
+const {createLensTracker}=require('./rain-lens-water.js');
+const tracker=createLensTracker({aspect:2,distance:.1,weather:{NEAR:1},
+  camera:{eye:[0,0,0],fwd:[0,0,1],right:[-1,0,0],up:[0,1,0],tanH:1},
+  precipitation:{stepHz:120,diameters:[2],param:[0]}});
+const hit=tracker.intersect([0,0,.2],[.1,.1,0]);
+assert.deepEqual(hit,{x:.75,y:.75,f:.5});
+assert.equal(tracker.intersect([0,0,0],[0,0,.2]),null);
+assert.equal(tracker.intersect([1,0,.2],[1,0,0]),null);

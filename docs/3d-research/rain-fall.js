@@ -30,7 +30,7 @@ const base=new Float32Array(COUNT*4), param=new Float32Array(COUNT*3);
  // big near drops that pass close to the lens (inside NEAR_D; drawn as 3D water meshes)
  // Uniform phase keeps the near population steady as the wind changes.
  for(let i=0;i<NEAR;i++){
-   base[i*4]= -2.8+r()*5.6; base[i*4+2]= 0.25+r()*2.6; base[i*4+3]= r();
+   base[i*4]= -2.8+r()*5.6; base[i*4+2]= -.30+r()*2.6; base[i*4+3]= r();
    param[i*3]= meshStart+Math.floor((drizzle?3:diameters.length-meshStart)*r()); param[i*3+1]= (0.5+diameters[param[i*3]]*0.5)*(0.92+0.16*r()); param[i*3+2]= 0.5+r()*0.5;
  }}
   return {diameters,meshStart,focusBin,terminal,stepHz,base,param};
@@ -39,7 +39,7 @@ const base=new Float32Array(COUNT*4), param=new Float32Array(COUNT*3);
 // The fixed-step coordinator owns the coupled snapshot and restore order.
 function createRainfall({
   gpu,weather,precipitation,windModel,forcing,waterModel,physicsOptions,
-  H_TOP,baseBuf,paramBuf,sprayCount,spatial,eddyScale,airScale,
+  lensTracker=null,H_TOP,baseBuf,paramBuf,sprayCount,spatial,eddyScale,airScale,
   attitude,deformation,coupling,nonlinear,dropShape,inertia,pollution
 }){
   const {gl,compile,loc}=gpu;
@@ -153,6 +153,9 @@ void main(){
   float V=vt[int(attr.x)];
   vec3 p=prevPos.xyz,v=prevVel.xyz;
   vec3 air=windAt(p+0.5*h*v);
+  // Crosswind eddies below the first fluid cell, continuous at the grid edge.
+  if(mesh)air.z+=(1.-smoothstep(.15,1.,p.z))*${eddyScale.toFixed(3)}*
+    (1.25+2.2*drive.w)*sin(2.7*clock+1.3*p.x+.48*p.y);
   float d=mm[int(attr.x)],q0=equilibrium(d);
   nextSpin=vec4(0.);
   nextShape=${dropShape==='dynamic'?'deform(air-v,V,d,q0)':'vec4(0.,1.,0.,q0)'};
@@ -165,7 +168,7 @@ void main(){
   vec3 u=air-vec3(0.,V,0.);`}
   p+=0.5*h*(v+u);
   vec3 span=mesh?vec3(5.6,${H_TOP.toFixed(1)},2.6):vec3(20.,${H_TOP.toFixed(1)},28.);
-  vec3 origin=vec3(-span.x*0.5,0.,mesh?0.25:1.);
+  vec3 origin=vec3(-span.x*0.5,0.,mesh?-.30:1.);
   // Persist the last ground intersection through ping-pong and seek snapshots.
   // Use the unwrapped segment before recycling, never a wall/roof respawn.
   nextHit=priorHit;nextApproach=priorApproach;
@@ -379,6 +382,7 @@ void main(){
     gl.bindVertexArray(vao);gl.useProgram(program);
     fluid.bind(program);
   }
+  const batch=lensTracker?.createBatch(gl,initial);
   function seek(t){
     if(last===t)return;
     if(!Number.isFinite(t)||t<0||t>3600)throw RangeError('time outside 0–3600 s');
@@ -400,6 +404,7 @@ void main(){
     if(fluid)fluid.bind(program);
     while(tick<goal){
       advance(1-index,1/stepHz);index=1-index;tick++;
+      batch?.record(buffers[index],tick,tick===goal);
       if(fluid && tick%(stepHz/fluid.hz)===0)advanceWind();
       if(pool&&tick%2===0){
         pool.step(tick/stepHz,buffers[index],spray[index],(tick-2)/stepHz);
@@ -615,7 +620,7 @@ void main(){
   float travel=min(length(vel)*uShutter*0.47,
       ${oldStyle?'min((3.6+1.8*aParam.z)*R,24.0*dist/focal)':'min((2.0+1.3*aParam.z)*R,15.0*dist/focal)'});
   // Midpoint weights average to one. The leading samples carry more light.
-  vWeight=(1.65-1.30*phase)*smoothstep(0.55,1.25,dist)*smoothstep(0.25,0.60,head.z);
+  vWeight=(1.65-1.30*phase)*smoothstep(.12,.36,dist)*mix(.14,1.,smoothstep(.36,1.25,dist))*smoothstep(.02,.18,head.z);
   ${dropShape==='off'?'float halfLen=R*(0.88+0.18*fract(aBase.w*9.37));':`
   R*=pow(solvedShape.w,-1./3.);
   float halfLen=R*solvedShape.w;`}

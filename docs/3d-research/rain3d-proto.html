@@ -799,17 +799,22 @@ void main(){
   float z=texture(uDepth,vUv).r;
   // Modest blur on the near side of focus keeps partial arcs legible while the
   // distant scene stays sharp while the foreground road softens slightly.
-  float coc=uLens*clamp(abs(1.0/z-1.0/uFocus)*uDofStrength*(z<uFocus?.84:1.0),0.0,7.0);
+  float signedRadius=uLens*(1./uFocus-1./max(z,.001))*uDofStrength;
+  float coc=min(abs(signedRadius),9.);
   if(coc>0.4){
     vec3 acc=c*.5;
     float weights=.5;
     for(int i=0;i<24;i++){
       float fi=float(i);
       float area=(fi+.5)/24.;
-      float rad2=sqrt(area)*coc;
+
       float ang=fi*2.39996+0.7;
       float w=1.-.58*smoothstep(.65,1.,area);
-      vec3 sampleColor=texture(uScene,vUv+vec2(cos(ang),sin(ang))*rad2/uRes).rgb;
+      vec2 pupil=vec2(cos(ang),sin(ang))*sqrt(area);
+      float sector=6.2831853/${setting('blades',7,3,16).toFixed(0)}.0;
+      if(cos(mod(ang,sector)-.5*sector)*sqrt(area)>cos(.5*sector))continue;
+      if(length(pupil+.62*(2.*vUv-1.))>1.12)continue;
+      vec3 sampleColor=texture(uScene,vUv+sign(signedRadius)*pupil*coc/uRes).rgb;
       // Gentle highlight priority before tone mapping, only on near defocus.
       w*=1.+.32*smoothstep(1.,3.,coc)*smoothstep(.35,1.6,max(sampleColor.r,sampleColor.b));
       acc+=sampleColor*w;
@@ -817,61 +822,9 @@ void main(){
     }
     c=mix(c,acc/weights,smoothstep(0.4,1.6,coc));
   }
-  // lens water drops: a sparse set of beads on the front element (static, deterministic).
-  // Each bead bends the picture into a small inverted, slightly blurred image and adds a faint highlight.
   if(uLensDrops>0.){
     vec2 asp=vec2(uRes.x/uRes.y,1.0);
     vec2 sp=vUv*asp;
-    for(int L=0;L<2;L++){
-      float cs=L==0?0.046:0.165;
-      float prob=L==0?0.24:0.20;
-      vec2 ci=floor(sp/cs);
-      for(int j=0;j<2;j++)for(int i=0;i<2;i++){
-        vec2 cid=ci+vec2(float(i),float(j));
-        float p1=lensHash(cid*1.31+vec2(7.2+float(L)*11.3,3.4));
-        if(p1>prob) continue;
-        float p2=lensHash(cid*2.17+vec2(1.9,8.6));
-        float p3=lensHash(cid*0.77+vec2(4.4,2.8));
-        vec2 ctr=(cid+vec2(0.18)+0.64*vec2(p2,p3))*cs;
-        // A few beads creep down once at different times; the others stick.
-        float starts=2.0+8.0*p2;
-        ctr.y-=cs*.025*step(.72,p3)*smoothstep(starts,starts+2.5,uT);
-        float rad=(L==0?0.0026:0.0065)+(L==0?0.0028:0.0085)*p1/prob;
-        vec2 dv=sp-ctr;
-        // gravity: the bead is a little taller than wide and fuller at the bottom
-        vec2 dq=vec2(dv.x,dv.y/1.16);
-        float ang=atan(dq.y,dq.x);
-        float rw=rad*(1.0+0.10*sin(ang*3.0+p2*6.2832)+0.06*sin(ang*5.0+p3*6.2832));
-        float tw=1.0+0.16*smoothstep(0.1,-0.9,dv.y/rw);
-        float dd=length(vec2(dq.x/tw,dq.y))/rw;
-        float edgeWidth=uLensBlurPx/(uRes.y*rw);
-        if(dd<1.+edgeWidth){
-          float edge=1.-smoothstep(max(.5,.94-edgeWidth),1.+edgeWidth,dd);
-          vec2 axes=vec2(rw*tw,rw*1.16),p=dv/axes;
-          p*=min(1.,.995/max(length(p),.0001));
-          float capH=max(.02,uLensThickness)*rw*mix(.62,1.35,p3);
-          float capZ=capH*sqrt(max(.0001,1.-dot(p,p)));
-          vec3 normal=normalize(vec3(p/axes,capZ/(capH*capH)));
-          vec3 inside=refract(vec3(0.,0.,-1.),normal,1./1.333);
-          vec3 outgoing=refract(inside,vec3(0.,0.,1.),1.333/1.5);
-          vec2 off=(inside.xy*(capZ/max(.05,-inside.z))+
-                    outgoing.xy*(rw*.65/max(.05,-outgoing.z)))/asp;
-          vec2 op=vec2(dv.y,-dv.x)/asp;
-          float br=L==0?0.0016:0.0042;
-          vec3 s=texture(uScene,vUv+off).rgb*0.36;
-          s+=texture(uScene,vUv+off+op*br).rgb*0.16;
-          s+=texture(uScene,vUv+off-op*br).rgb*0.16;
-          s+=texture(uScene,vUv+off+vec2(op.y,-op.x)*br).rgb*0.16;
-          s+=texture(uScene,vUv+off-vec2(op.y,-op.x)*br).rgb*0.16;
-          s=(texture(uScene,vUv).rgb*0.32+s*0.68)*1.02;  // soft, mostly clear water: bends and blurs rather than hiding the scene
-          s*=1.0-0.14*smoothstep(0.5,0.95,dd)*smoothstep(0.35,-0.8,dv.y/rw); // soft darker meniscus at the bottom of the bead
-          // broad soft glint on the lamp side (no crisp ring)
-          vec2 hq=(dv/rw-vec2(-0.28,-0.36))/vec2(0.36,0.30);
-          s+=vec3(1.0,.88,.72)*exp(-dot(hq,hq))*0.05;
-          c=mix(c,s,edge*(L==0?0.38:0.48)*uLensDrops);
-        }
-      }
-    }
     // Moving beads are simulated together, so collisions produce one larger
     // bead instead of two unrelated screen-space patterns.
     for(int k=0;k<48;k++){
@@ -1110,6 +1063,7 @@ function decodeHDR(s){
   }
   return {w,h,data:out};
 }
+const skyRays=rainSkyRays();
 let skyIrradiance=null;
 let bgTex=gl.createTexture(), bgReady=false;
 gl.bindTexture(gl.TEXTURE_2D,bgTex);
@@ -1124,15 +1078,24 @@ if(BGNAME){
     const img=decodeHDR(x.responseText);
     if(physicsOptions.get('rainSky')!=='0'){
       const sum=[0,0,0];let weight=0;
+      const flux=new Float64Array(16);
       for(let y=0;y<32;y++)for(let x=0;x<64;x++){
         const theta=(y+.5)*Math.PI/64,w=Math.cos(theta)*Math.sin(theta);
+        const az=2*Math.PI*((x+.5)/64-BG_ROT);
+        let best=-2,idx=0;
+        for(let i=0;i<64;i+=4){
+          const score=Math.sin(theta)*(Math.cos(az)*skyRays[i]+Math.sin(az)*skyRays[i+2])+Math.cos(theta)*skyRays[i+1];
+          if(score>best){best=score;idx=i/4;}
+        }
         const offset=4*(Math.floor((y+.5)*img.h/64)*img.w+Math.floor((x+.5)*img.w/64));
         for(let k=0;k<3;k++){
           const radiance=img.data[offset+k]*BG_GAIN;
+          flux[idx]+=w*[.2126,.7152,.0722][k]*radiance/(1+1.25*radiance);
           sum[k]+=w*radiance/(1+1.25*radiance);
         }
         weight+=w;
       }
+      if(flux.some(x=>x>0))flux.forEach((x,i)=>skyRays[4*i+3]=x);
       skyIrradiance=sum.map((v,k)=>v/weight*[.69,.88,1][k]);
     }
     gl.bindTexture(gl.TEXTURE_2D,bgTex);
@@ -1206,7 +1169,10 @@ const {fluidProfile,flowSeed,boundary,fluid,flowGLSL,rainVolume}=windModel;
 const pineMesh=pineScene&&fluid?rainPines():null;
 if(pineMesh)windModel.branches=pineSprings(gpu,fluid,pineMesh.tips);
 const stones=pineMesh&&naturalSoil?pineStones(groundHeightSamples):null;
-const particleSolver=createRainfall({
+const lensTracker=createLensTracker({camera,aspect:W/H,precipitation,weather,forcing,
+  distance:setting('glassDistance',.12,.04,.25)});
+window.rainLensHits=lensTracker.events;
+const particleSolver=createRainfall({lensTracker,
   gpu,weather,precipitation,windModel,forcing,waterModel,physicsOptions,
   H_TOP,baseBuf,paramBuf,sprayCount,spatial,eddyScale,airScale,
   attitude,deformation,coupling,nonlinear,dropShape,inertia,pollution
@@ -1389,7 +1355,7 @@ function blur(src,dst,dx,dy){
 function scatteringFor(settings){
   return rainVolume&&settings.orders>1?createRainScattering({
   gl,program,fsVS,makeRT,bindTarget,drawFullscreen,bindGusts,curtainGLSL,
-  walls:fluid.blocks,settings,lightPosition:lamp,occupancy:fluid,skyIrradiance
+  walls:fluid.blocks,settings,lightPosition:lamp,occupancy:fluid,skyIrradiance,skyRays,vertical:physicsOptions.get("skyMode")==="vertical"
   }):null;
 }
 const scattering=scatteringFor(optics);
@@ -1399,11 +1365,8 @@ const sceneView=physicsOptions.get('showmesh')==='1'
       surfaceGLSL,treeFlow:trees?flowGLSL:'',bindTree:trees?p=>{fluid.bind(p);windModel.branches.bind(p);}:null,
       micro:setting('micro',1,0,2),curtainGLSL:rainVolume?curtainGLSL:'',
       bindDensity:rainVolume?bindGusts:null}) : null;
-const lensWater=createLensWater({aspect:W/H,impactAt:t=>{
-  const gust=STORM?squall(t).speed:0;
-  const incoming=Math.max(0,-(WIND[0]-gust)*fwd[0]-WIND[2]*fwd[2]+7*fwd[1]);
-  return (STORM?1:weather.name==='rain'?.55:.18)*(.85+.13*incoming+.08*gust);
-},windAt:t=>{
+const lensWater=createLensWater({aspect:W/H,initial:[],births:false,
+  contacts:slot=>lensTracker.events.get(slot)||[],windAt:t=>{
   const gust=STORM?squall(t).speed:0;
   return (WIND[0]-gust)*right[0]+WIND[2]*right[2];
 }});
@@ -1508,7 +1471,11 @@ function renderAt(t,scatterPass=scattering){
   gl.uniform2f(loc(compP,'uRes'),W,H);
   gl.uniform3f(loc(compP,'uFlare'),lampUV[0],lampUV[1],GHOST);
   gl.uniform1f(loc(compP,'uFocus'),optics.focus);
-  gl.uniform1f(loc(compP,'uDofStrength'),forest?4.2:18.0);
+  // LUMA thin lens, metres. Horizontal sensor size and vertical field of view.
+  const pitch=setting('sensorMM',36,8,70)*.001/W;
+  const focal=pitch*H/(2*tanH);
+  const N=setting('fstop',1.4,.7,22);
+  gl.uniform1f(loc(compP,'uDofStrength'),optics.aperture*focal*focal*optics.focus/(2*N*(optics.focus-focal)*pitch));
   drawFullscreen();
   gl.finish();
   return {t,drops:COUNT,splashSlots:sprayCount};
