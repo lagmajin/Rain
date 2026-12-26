@@ -3,13 +3,16 @@ from storm_cloud import Cloud,SHAPE,F,cp,np
 from scipy.fft import dstn,idstn
 
 class Storm(Cloud):
-    def __init__(self,seed=41,efficiency=1.,droplets=False,cs=0.,sublimation=False,convection=False,amr=False):
+    def __init__(self,seed=41,efficiency=1.,droplets=False,cs=0.,sublimation=False,convection=False,amr=False,two_way=False):
         if cs<0 or not np.isfinite(cs) or (cs and not droplets):
             raise ValueError("cs requires a finite nonnegative coefficient and droplet bins")
         self.cs,self.sublimation=cs,sublimation
         super().__init__(seed,True)
         if droplets:self.bins,self.next_bins=cp.zeros_like(self.q),cp.zeros_like(self.q)
-        self.amr=amr
+        self.amr=amr or two_way
+        self.two_way=two_way
+        self.poisson=None
+        self.fine_iterations=24
         self.buffers=[None,None]
         self.ice=cp.zeros_like(self.q)
         if convection:
@@ -61,11 +64,28 @@ class Storm(Cloud):
         if ids.size:
             self.call('refine',ids,np.int32(ids.size),mask,fine,slots,old,base,prev,
                       self.v,np.int32(first),F(latent),motion if first else self.motion,motion,n=8*ids.size)
+            if self.two_way:self.couple(ids,mask,motion)
             self.call('detail',ids,np.int32(ids.size),fine,base,ratios,n=8*ids.size)
         self.motion=motion
         self.detail=mask,ratios
         self.mesh=mask,fine,base
         self.active=ids.size
+
+    def couple(self,ids,mask,motion):
+        n=8*ids.size
+        if self.poisson is None or self.poisson.shape[1]<n:
+            self.poisson=cp.empty((3,((n+524287)//524288)*524288),F)
+        rhs,p,tmp=self.poisson[:,:n]
+        args=(ids,np.int32(ids.size),mask)
+        self.call('fine_rhs',*args,motion,rhs,n=n)
+        p.fill(0)
+        for _ in range(self.fine_iterations):
+            self.call('fine_pressure',*args,rhs,p,tmp,n=n)
+            p,tmp=tmp,p
+        # V is idle until the next evolve pass.
+        self.V.fill(0)
+        self.call('fine_project',*args,p,motion,self.V,n=n)
+        self.call('synchronize_faces',*args[:2],self.V,motion,self.v,n=n)
 
     def density(self):
         m=self.q[...,2]+.76*self.ice[...,0]+.025*self.ice[...,1]
@@ -130,11 +150,11 @@ class Storm(Cloud):
         return segments,amount
 
 
-def render(out,frames=360,seed=41,threshold=.034,neural=False,pressure="j20",classic=False,droplets=False,cs=0.,sublimation=False,convection=False,amr=False):
+def render(out,frames=360,seed=41,threshold=.034,neural=False,pressure="j20",classic=False,droplets=False,cs=0.,sublimation=False,convection=False,amr=False,two_way=False):
     import subprocess
     from scipy.io import wavfile
     from lightning_thunder import pressure_sources,thunder
-    s=Storm(seed,droplets=droplets,cs=cs,sublimation=sublimation,convection=convection,amr=amr)
+    s=Storm(seed,droplets=droplets,cs=cs,sublimation=sublimation,convection=convection,amr=amr,two_way=two_way)
     s.sculpt=not classic
     if pressure!="j20":
         from pressure_network import configure
@@ -207,4 +227,5 @@ if __name__=='__main__':
     ap.add_argument("--sublimation",action="store_true")
     ap.add_argument("--convection",action="store_true")
     ap.add_argument("--amr",action="store_true")
+    ap.add_argument("--two-way",action="store_true",help="enable AMR with projected velocity feedback")
     render(**vars(ap.parse_args()))

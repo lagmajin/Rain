@@ -161,7 +161,7 @@ extern "C" __global__ void refine(int* ids,int count,int* slots,float4* dst,
  float4 p=tri(base,x,y,z),u=tri(v,x,y,z);
  // Subgrid vertical velocity relative to a horizontal neighborhood.
  float4 history=first?make_float4(0,0,0,0):sample_child(oldslots,prior,nullptr,x-u.x,y-u.y,z-u.z);
- float4 a=first?p:sample_child(oldslots,old,prev,x-u.x,y-u.y-history.x,z-u.z);
+ float4 a=first?p:sample_child(oldslots,old,prev,x-u.x-history.z,y-u.y-history.x,z-u.z-history.w);
  // Blend resolved sources back in, including phase changes.
  a=mix(a,p,.12f);
  float cap=.98f*expf(.23f*a.z-.022f*y);
@@ -186,7 +186,7 @@ extern "C" __global__ void refine(int* ids,int count,int* slots,float4* dst,
  float buoyancy=.053f*(a.z-env.z)-.026f*(a.x+a.y-env.x-env.y);
  float dw=.94f*history.x+buoyancy;
  float lift=.93f*history.y+dw;
- motion[tid]=make_float4(dw,lift,0,0);
+ motion[tid]=make_float4(dw,lift,.94f*history.z,.94f*history.w);
 }
 
 
@@ -467,4 +467,71 @@ extern "C" __global__ void recharge(float* reserve,float4* v){
  int i=j%X+X*11+S*(j/X);
  float R=reserve[j];
  reserve[j]=sat(R+.014f*(1-R)-.055f*fmaxf(0,v[i].y)*R);
+}
+
+
+// MAC projection of the fine velocity increment. Child bits are xyz.
+// Missing neighbors close the increment only; parent flow can cross the patch.
+__device__ int adjacent(int* slots,int i,int j,int k,int bit,int stride,bool plus){
+ int d=j;
+ if(bool(k&bit)==plus){
+    int a=bit==1?i%X:(bit==2?i/X%Y:i/S);
+    int size=bit==1?X:(bit==2?Y:Z);
+    if(plus?a==size-1:a==0)return -1;
+    d=slots[i+(plus?stride:-stride)];
+ }
+ return d<0?-1:8*d+(k^bit);
+}
+#define FINE_INDEX int t=blockIdx.x*blockDim.x+threadIdx.x,j=t/8,k=t%8; if(j>=count)return; int i=ids[j];
+#define NB(bit,stride,plus) adjacent(slots,i,j,k,bit,stride,plus)
+extern "C" __global__ void fine_rhs(int* ids,int count,int* slots,float4* m,float* rhs){
+ FINE_INDEX
+ int l=NB(1,1,false),b=NB(2,X,false),f=NB(4,S,false);
+ float4 a=m[t];
+ float dx=(NB(1,1,true)<0?0:a.z)-(l<0?0:m[l].z);
+ float dy=(NB(2,X,true)<0?0:a.x)-(b<0?0:m[b].x);
+ float dz=(NB(4,S,true)<0?0:a.w)-(f<0?0:m[f].w);
+ rhs[t]=2*(dx+dy+dz);
+}
+extern "C" __global__ void fine_pressure(int* ids,int count,int* slots,float* rhs,float* p,float* out){
+ FINE_INDEX
+ // h=1/2. Homogeneous Neumann ghost pressure, weighted Jacobi.
+ float c=p[t],sum=0;
+ #define ACC(bit,stride) {int l=NB(bit,stride,false),r=NB(bit,stride,true);sum+=(l<0?c:p[l])+(r<0?c:p[r]);}
+ ACC(1,1) ACC(2,X) ACC(4,S)
+ #undef ACC
+ out[t]=mix(c,(sum-.25f*rhs[t])/6,.8f);
+}
+extern "C" __global__ void fine_project(int* ids,int count,int* slots,float* p,float4* m,float4* delta){
+ FINE_INDEX
+ int r=NB(1,1,true),u=NB(2,X,true),h=NB(4,S,true);
+ float4 a=m[t];
+ a.z=r<0?0:a.z-2*(p[r]-p[t]);
+ float predicted=a.x;
+ a.x=u<0?0:a.x-2*(p[u]-p[t]);
+ a.w=h<0?0:a.w-2*(p[h]-p[t]);
+ a.y+=a.x-predicted;
+ m[t]=a;
+ float x=(k&1)?a.z:0,y=(k&2)?a.x:0,z=(k&4)?a.w:0;
+ unsigned lanes=__activemask();
+ for(int d=1;d<8;d*=2){
+    x+=__shfl_xor_sync(lanes,x,d,8);
+    y+=__shfl_xor_sync(lanes,y,d,8);
+    z+=__shfl_xor_sync(lanes,z,d,8);
+ }
+ if(!k)delta[i]=make_float4(.25f*x,.25f*y,.25f*z,0);
+}
+extern "C" __global__ void synchronize_faces(int* ids,int count,float4* delta,float4* m,float4* v){
+ FINE_INDEX
+ float4 a=m[t],d=delta[i];
+ if(!k){
+    v[i].x+=d.x;v[i].y+=d.y;v[i].z+=d.z;
+ }
+ // Linear interpolation in the face-normal direction inside each parent.
+ a.z-=(k&1)?d.x:.5f*(d.x+(i%X?delta[i-1].x:0));
+ a.w-=(k&4)?d.z:.5f*(d.z+(i>=S?delta[i-S].z:0));
+ float dy=(k&2)?d.y:.5f*(d.y+(i/X%Y?delta[i-X].y:0));
+ a.y-=dy; // remove the resolved part of the lift
+ a.x-=dy;
+ m[t]=a;
 }
