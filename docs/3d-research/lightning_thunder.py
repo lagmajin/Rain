@@ -5,6 +5,18 @@ import numpy as np
 from scipy.signal import butter,sosfilt,fftconvolve
 from scipy.io import wavfile
 
+def amplitude_groups(pressures,stroke_ids,energy,resolution):
+    """Group source pressure before Burgers, retain the exact linear gain."""
+    if resolution<=0: raise ValueError("positive bins per octave required")
+    logamp=np.log2(np.maximum(np.sqrt(energy/2500),1e-12))
+    keys=np.column_stack([stroke_ids,np.rint(logamp*resolution).astype(int)])
+    groups,indices=np.unique(keys,axis=0,return_inverse=True)
+    indices=indices.ravel()
+    levels=np.exp2(groups[:,1]/resolution)
+    scaled=[(pressures[j][0]*a,pressures[j][1]) for (j,_),a in zip(groups,levels)]
+    return scaled,indices,energy/levels[indices]**2
+
+
 def thunder(segments, times, energy, listener=(0,1.6,0), fs=48000, c=343.,
             ground=.52, seed=31, step=.18, scatter=0., pressures=None, stroke_ids=None, decay=.55, atmosphere=None):
     """Return unnormalised relative pressures. times in s, energy in J/m."""
@@ -25,6 +37,11 @@ def thunder(segments, times, energy, listener=(0,1.6,0), fs=48000, c=343.,
         stroke_ids=np.asarray(stroke_ids,dtype=int)
         if stroke_ids.shape!=times.shape or np.any((stroke_ids<0)|(stroke_ids>=len(pressures))):
             raise ValueError("one valid pressure index per segment required")
+    if pressures is not None and atmosphere is not None:
+        atmosphere=dict(atmosphere)
+        resolution=atmosphere.pop("amplitude_bins",0)
+        if resolution:
+            pressures,stroke_ids,energy=amplitude_groups(pressures,stroke_ids,energy,resolution)
     rng=np.random.default_rng(seed)
     delta=seg[:,1]-seg[:,0]
     length=np.linalg.norm(delta,axis=1)
@@ -108,7 +125,7 @@ def pressure_kernel(pa, rate, fs, distance, stretch=None):
     return pulse/np.sqrt(stretch)
 
 
-def pressure_sources():
+def pressure_sources(balance=False):
     from lightning_radial import radial
     sources=[]
     for peak,r in [(30000,.01),(15000,.009)]:
@@ -116,6 +133,10 @@ def pressure_sources():
         # Align onset to geometric arrival; taper only the truncated tail.
         p=p[np.flatnonzero(p>100)[0]:].copy()
         p[-800:]*=np.hanning(1600)[800:]
+        if balance:
+            # Optional far-field zero-impulse approximation for a finite record.
+            window=np.hanning(len(p))
+            p-=window*(p.sum()/window.sum())
         sources.append((p,1e7))
     return sources
 

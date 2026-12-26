@@ -20,3 +20,10 @@ y=thunder(**kw,pressures=sources)
 assert np.max(abs(y))>0 and np.max(abs(y[:47999]))==0
 assert not thunder(**kw,pressures=[(np.zeros(1000),1e7)]).any()
 print('pressure polarity, width, arrival and zero-input OK')
+
+from lightning_thunder import amplitude_groups
+for p,_ in pressure_sources(balance=True):
+    assert abs(p.sum()) < 1e-12*abs(p).sum()
+scaled,ids,residual=amplitude_groups(sources,np.array([0,1]),np.array([50.,2500.]),4)
+for i,e in enumerate([50.,2500.]):
+    np.testing.assert_allclose(scaled[ids[i]][0]*np.sqrt(residual[i]),sources[i][0]*np.sqrt(e))
