@@ -1,0 +1,138 @@
+"""Mixed phase, nondimensional space charge, field-driven intracloud channels."""
+from storm_cloud import Cloud,SHAPE,F,cp,np
+from scipy.fft import dstn,idstn
+
+class Storm(Cloud):
+    def __init__(self,seed=41,efficiency=1.):
+        super().__init__(seed,True)
+        self.ice=cp.zeros_like(self.q)
+        self.tmpice=cp.zeros_like(self.ice)
+        self.q[...,1]=.43*cp.exp(-.024*cp.arange(112)[None,:,None])
+        self.efficiency=efficiency
+        self.rng=np.random.default_rng(seed)
+
+    def step(self,latent=1.2,wind=.34):
+        super().step(latent,wind)
+        self.call('mixed',self.v,self.q,self.ice,self.tmpice,F(self.efficiency))
+        self.ice,self.tmpice=self.tmpice,self.ice
+        for axis in range(3):
+            self.call('transport',self.v,self.ice,self.tmpice,np.int32(axis))
+            self.ice,self.tmpice=self.tmpice,self.ice
+
+    def density(self):
+        m=self.q[...,2]+.76*self.ice[...,0]+.025*self.ice[...,1]
+        return cp.maximum(m-.009,0)*1.85*(1+.24*cp.tanh(self.q[...,3]))
+
+    def field(self):
+        charge=self.ice[...,2]+self.ice[...,3]
+        a=charge.reshape(24,4,28,4,40,4).mean(axis=(1,3,5)).get()
+        lam=sum((2-2*np.cos(np.pi*np.arange(1,n+1)/(n+1))).reshape([-1 if j==i else 1 for j in range(3)]) for i,n in enumerate(a.shape))
+        phi=idstn(dstn(a,type=1)*16/lam,type=1)
+        E=np.linalg.norm(np.gradient(phi,4),axis=0)
+        return phi,E
+
+    def discharge(self,threshold=.034):
+        phi,E=self.field()
+        cloudy=self.density().reshape(24,4,28,4,40,4).mean(axis=(1,3,5)).get()>.018
+        E[~cloudy]=0
+        if E.max()<threshold:return None
+        origin=np.array(np.unravel_index(E.argmax(),E.shape))
+        offsets=np.array(list(np.ndindex(3,3,3)))-1
+        offsets=offsets[np.any(offsets,axis=1)]
+        edges=[]
+        for sign in [-1,1]:
+            tips=[origin]
+            while tips and len(edges)<90:
+                p=tips.pop()
+                v=p+offsets
+                v=v[np.all((v>=0)&(v<phi.shape),1)]
+                slope=sign*(phi[tuple(v.T)]-phi[tuple(p)])/np.linalg.norm(v-p,axis=1)
+                ok=(slope>.025*threshold)&cloudy[tuple(v.T)]
+                if not ok.any(): continue
+                weights=slope[ok]**3
+                k=1+int(ok.sum()>1 and self.rng.random()<.25)
+                for j in self.rng.choice(len(weights),k,replace=False,p=weights/weights.sum()):
+                    end=v[ok][j]
+                    if any(np.array_equal(end,b) for a,b in edges):continue
+                    edges.append((p,end))
+                    tips.append(end)
+        if not edges:return None
+        segments=np.array(edges)*4+1.5
+        # Balanced local depletion: remove equal amounts of opposite charge.
+        from scipy.ndimage import distance_transform_edt
+        mask=np.ones(phi.shape,bool)
+        mask[tuple(np.array(edges).reshape(-1,3).T)]=False
+        dist=cp.asarray(distance_transform_edt(mask)*4,dtype=F)
+        dist=dist.repeat(4,0).repeat(4,1).repeat(4,2)
+        weight=cp.exp(-.5*(dist/17)**2)
+        totals=(self.ice[...,2:]*weight[...,None]).sum((0,1,2),dtype=cp.float64)
+        amount=.9*min(abs(float(totals[0])),abs(float(totals[1])))
+        if amount<=1e-6:return None
+        self.ice[...,2:] *= 1-weight[...,None]*(amount/cp.abs(totals))
+        from scipy.ndimage import gaussian_filter
+        near=gaussian_filter(dist.get(),1.6)
+        self.flash[:]=cp.asarray(4*np.exp(-near/7)+.32*np.exp(-near/21))
+        print('flash',self.time,len(edges),E.max(),amount,origin,flush=True)
+        return segments,amount
+
+
+def render(out,frames=360,seed=41,threshold=.034,neural=False):
+    import subprocess
+    from scipy.io import wavfile
+    from lightning_thunder import pressure_sources,thunder
+    s=Storm(seed)
+    if neural:
+        from cloud_network import attach
+        attach(s)
+    out.parent.mkdir(exist_ok=True,parents=True)
+    video=out.with_suffix('.silent.mp4')
+    ff=subprocess.Popen(['ffmpeg','-loglevel','error','-y','-f','rawvideo','-pix_fmt','rgb24',
+        '-s','1280x720','-r','30','-i','-','-c:v','libx264','-crf','16','-pix_fmt','yuv420p',str(video)],stdin=subprocess.PIPE)
+    events=[]
+    history=[]
+    age=100
+    for i in range(frames):
+        s.step()
+        if i%4==3:
+            event=s.discharge(threshold)
+            if event is not None:
+                age=0
+                events.append((i,*event))
+            history.append([s.time,s.field()[1].max(),float(s.q[...,2].sum()),*s.ice.sum((0,1,2),dtype=cp.float64).get()])
+        power=[1.,.16,.035][age] if age<3 else 0.
+        ff.stdin.write(s.render(1280,720,-.22+i*.0008,power).tobytes())
+        age+=1
+    # Keep moving the camera during the acoustic tail, holding the last state.
+    for j in range(210):
+        power=[1.,.16,.035][age] if age<3 else 0.
+        ff.stdin.write(s.render(1280,720,-.22+(frames+j)*.0008,power).tobytes())
+        age+=1
+    ff.stdin.close()
+    if ff.wait():raise RuntimeError('video')
+    np.savetxt(out.with_suffix('.csv'),history,delimiter=',',header='step,E_after,liquid,ice,graupel,positive,negative')
+    segments=[];times=[];energy=[]
+    for i,edges,amount in events:
+        segments.extend((edges[...,::-1]-[80,0,48])*18)
+        times.extend([i/30]*len(edges))
+        energy.extend([1700*amount/len(edges)]*len(edges))
+    audio=np.zeros(((frames+210)*1600,2))
+    if segments:
+        y=thunder(segments,times,energy,listener=(0,2,-900),scatter=1.5,decay=3.,
+                  pressures=pressure_sources(True)[:1],atmosphere=dict(transition=100.,rh=70.,temp=20.))
+        n=min(len(y),len(audio))
+        audio[:n]=y[:n]*.8/max(abs(y).max(),1e-10)
+        audio[-24000:]*=np.linspace(1,0,24000)[:,None]
+    wavfile.write(out.with_suffix('.wav'),48000,np.int16(32767*audio))
+    subprocess.run(['ffmpeg','-loglevel','error','-y','-i',str(video),'-i',str(out.with_suffix('.wav')),
+        '-c:v','copy','-c:a','aac','-b:a','192k','-movflags','+faststart',str(out)],check=True)
+
+if __name__=='__main__':
+    import argparse
+    from pathlib import Path
+    ap=argparse.ArgumentParser()
+    ap.add_argument('--out',type=Path,default=Path('preview/storm.mp4'))
+    ap.add_argument('--frames',type=int,default=360)
+    ap.add_argument('--threshold',type=float,default=.034)
+    ap.add_argument('--seed',type=int,default=41)
+    ap.add_argument('--neural',action='store_true')
+    render(**vars(ap.parse_args()))

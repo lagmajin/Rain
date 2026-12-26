@@ -29,7 +29,9 @@ def atmosphere(h):
                       (-np.expm1(-haze))*[.76,.45,.29]+[.012,.025,.065],dtype=F)
 
 class Cloud:
-    def __init__(self,seed):
+    def __init__(self,seed,storm=False):
+        self.storm=storm
+        self.flash=cp.zeros(SHAPE,F)
         self.module=cp.RawModule(code=Path(__file__).with_name('storm_cloud.cu').read_text())
         self.v,self.q,self.V,self.Q=[cp.zeros(SHAPE+(4,),F) for _ in range(4)]
         self.p,self.tmp,self.rhs,self.sun=[cp.zeros(SHAPE,F) for _ in range(4)]
@@ -41,7 +43,7 @@ class Cloud:
         self.module.get_function(name)((int((n+255)//256),),(256,),args)
 
     def step(self,latent,wind):
-        self.call('evolve',self.v,self.q,self.V,self.Q,self.noise,F(self.time),F(latent),F(wind))
+        self.call('evolve',self.v,self.q,self.V,self.Q,self.noise,F(self.time),F(latent),F(wind),F(self.storm))
         self.v,self.V=self.V,self.v
         self.q,self.Q=self.Q,self.q
         self.call('divergence',self.v,self.rhs)
@@ -51,12 +53,15 @@ class Cloud:
         self.call('project',self.v,self.p)
         self.time+=1
 
-    def render(self,w,h,angle):
-        rho=cp.maximum(self.q[...,2]-.003,0)*(.88+.19*cp.tanh(self.q[...,3]))
+    def illuminate(self,rho):
         self.call('shade',self.q,rho,self.sun)
+
+    def render(self,w,h,angle,power=0):
+        rho=self.density() if self.storm else cp.maximum(self.q[...,2]-.003,0)*(.88+.19*cp.tanh(self.q[...,3]))
+        self.illuminate(rho)
         out=cp.empty((h,w,3),cp.uint8)
         if self.sky is None or len(self.sky)!=h:self.sky=atmosphere(h)
-        self.call('march',rho,self.sun,self.noise,self.sky,out,np.int32(w),np.int32(h),F(angle),F(self.time),n=w*h)
+        self.call('march',rho,self.sun,self.noise,self.sky,out,np.int32(w),np.int32(h),F(angle),F(self.time),self.flash,F(power),F(self.storm),n=w*h)
         return out.get()
 
 def run(out,frames,seed,latent,wind,stride,orbit):
