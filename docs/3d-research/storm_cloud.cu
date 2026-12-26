@@ -18,7 +18,33 @@ template<class T> __device__ T tri(const T* a,float x,float y,float z){
  return mix(PL(i),PL(i+S),z);
 }
 __device__ float sq(float x){return x*x;}
-extern "C" __global__ void evolve(float4* v,float4* q,float4* V,float4* Q,float* noise,float time,float latent,float wind,float storm){
+
+// Each component stores liquid mass at a radius node (micrometres).
+__device__ float4 grow(float4 m,float excess,float cap,float* exchange){
+ const float R[4]={3,7,13,22};
+ float old[4]={m.x,m.y,m.z,m.w},target[4]={};
+ float dr2=180*excess/fmaxf(cap,.12f);
+ for(int j=0;j<4;j++){
+    if(old[j]<=0)continue;
+    float r2=fminf(484,fmaxf(0,R[j]*R[j]+dr2));
+    float v=r2*sqrtf(r2),count=old[j]/(R[j]*R[j]*R[j]);
+    if(v<=27){target[0]+=count*v;continue;}
+    int k=v<343?0:(v<2197?1:2);
+    float a=R[k]*R[k]*R[k],b=R[k+1]*R[k+1]*R[k+1];
+    float f=sat((v-a)/(b-a));
+    target[k]+=count*a*(1-f);
+    target[k+1]+=count*b*f;
+ }
+ // Activate nuclei only above saturation; bound total water uptake.
+ target[0]+=fmaxf(0,excess)*.24f;
+ float total=target[0]+target[1]+target[2]+target[3];
+ float before=m.x+m.y+m.z+m.w;
+ float lambda=fminf(1,.72f*fabsf(excess)/fmaxf(1.e-12f,fabsf(total-before)));
+ float4 result=mix(m,make_float4(target[0],target[1],target[2],target[3]),lambda);
+ *exchange=result.x+result.y+result.z+result.w-before;
+ return result;
+}
+extern "C" __global__ void evolve(float4* v,float4* q,float4* V,float4* Q,float* noise,float time,float latent,float wind,float storm,float4* bins,float4* result){
  GRID
  float4 u=v[i];
  float a=x-u.x,d=y-u.y,e=z-u.z;
@@ -40,9 +66,15 @@ extern "C" __global__ void evolve(float4* v,float4* q,float4* V,float4* Q,float*
  m.w=mix(m.w,n,feed);
  float cap=.98f*expf(.23f*m.x-.022f*y);
  float change=fmaxf(-m.z,.38f*(m.y-cap));
- m.y-=change;m.z+=change;
+ float4 mass;
+ if(bins){
+    mass=grow(tri(bins,a,d,e),m.y-cap,cap,&change);
+    m.z=mass.x+mass.y+mass.z+mass.w;
+ }else m.z+=change;
+ m.y-=change;
  m.x=m.x*.994f+latent*change-w.y*(.004f+.075f*sat((y-64)/13.f));
  float fade=sat(fminf(fminf(x,X-1-x),fminf(z,Z-1-z))*.12f)*sat((Y-1-y)*.12f);
+ if(bins)result[i]=make_float4(mass.x*fade,mass.y*fade,mass.z*fade,mass.w*fade);
  m.x*=fade;m.y*=fade;m.z*=fade;
  w.x=mix(w.x,wind*(.2f+y*.012f),.028f)+.014f*noise[i];
  w.y=w.y*.984f+.053f*m.x-.026f*m.z;
@@ -114,11 +146,6 @@ extern "C" __global__ void march(float* rho,float* sun,float* noise,float* skyLu
     db+=m*(ambient*1.45f+.72f*light);
     if(storm>0){
        float lightning=power>0?tri(flash,x,y,z)*power:0;
-       if(storm>1){
-       float top=sat((y-12)/48);
-       ambient=.041f+.14f*top;
-       light*=1.24f;
-    }
     dr+=m*lightning;dg+=m*lightning*.91f;db+=m*lightning*.9f;
     }
     tr*=1-alpha;
@@ -128,7 +155,7 @@ extern "C" __global__ void march(float* rho,float* sun,float* noise,float* skyLu
 }
 
 // x,y = ice and graupel mass, z,w = signed charge carried by each.
-extern "C" __global__ void mixed(float4* v,float4* q,float4* ice,float4* next,float efficiency){
+extern "C" __global__ void mixed(float4* v,float4* q,float4* ice,float4* next,float efficiency,float4* bins){
  GRID
  float4 u=v[i];
  float4 a=ice[i];
@@ -144,6 +171,10 @@ extern "C" __global__ void mixed(float4* v,float4* q,float4* ice,float4* next,fl
  float gm=g.y+rime+convert;
  float im=iceMass-convert;
  q[i].z=drop-freeze-rime;
+ if(bins && drop>0){
+    float4 m=bins[i];float keep=q[i].z/drop;
+    bins[i]=make_float4(m.x*keep,m.y*keep,m.z*keep,m.w*keep);
+ }
  q[i].y+=melt*(gm+im);
  q[i].x+=.13f*(freeze+rime-melt*(gm+im));
  // One non-inductive polarity regime. No charge source without liquid.
@@ -233,4 +264,29 @@ extern "C" __global__ void billows(float* rho,float* noise,float* out,float tm){
  float cut=.009f+.006f*n;
  edge*=sat((fminf(fminf(x,X-1-x),fminf(z,Z-1-z))-6)/20.f);
  out[i]=edge*2.1f*fmaxf(0,m-cut)*sat(m*17);
+}
+
+// Surface-area extinction. Suppress interpolation haze in subsaturated air.
+extern "C" __global__ void optical(float4* q,float4* bins,float4* ice,float* rho){
+ GRID
+ float4 m=bins[i];
+ float area=10*(m.x/3+m.y/7+m.z/13+m.w/22);
+ float satvap=.98f*expf(.23f*q[i].x-.022f*y);
+ float wet=sat((q[i].y/satvap-.77f)/.23f);
+ float liquid=area*(.12f+.88f*wet*wet);
+ float solid=.84f*ice[i].x+.018f*ice[i].y;
+ rho[i]=(liquid+solid)*2.7f;
+}
+extern "C" __global__ void interface_density(float* rho,float* noise,float* out,float tm){
+ GRID
+ float n=tri(noise,x,y,z);
+ float m=tri(noise,fabsf(fmodf(2*x+318-tm*.08f,318)-159),
+               fabsf(fmodf(2*y+444-tm*.28f,222)-111),z);
+ float blur=(tri(rho,x-3,y,z)+tri(rho,x+3,y,z)+tri(rho,x,y,z-3)+tri(rho,x,y,z+3))*.25f;
+ float core=tri(rho,x+.87f*n,y+.53f*m,z+.78f*m);
+ float fade=sat((fminf(fminf(x,X-1-x),fminf(z,Z-1-z))-12)/20.f);
+ float top=sat((y-57)/24);
+ float coverage=sat((core+blur*.6f-.015f+.009f*m)*13);
+ float d=core*mix(coverage*coverage,coverage,top);
+ out[i]=fade*d*1.75f;
 }

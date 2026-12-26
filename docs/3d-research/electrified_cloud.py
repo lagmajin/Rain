@@ -3,8 +3,9 @@ from storm_cloud import Cloud,SHAPE,F,cp,np
 from scipy.fft import dstn,idstn
 
 class Storm(Cloud):
-    def __init__(self,seed=41,efficiency=1.):
+    def __init__(self,seed=41,efficiency=1.,droplets=False):
         super().__init__(seed,True)
+        if droplets:self.bins,self.next_bins=cp.zeros_like(self.q),cp.zeros_like(self.q)
         self.ice=cp.zeros_like(self.q)
         self.tmpice=cp.zeros_like(self.ice)
         self.q[...,1]=.43*cp.exp(-.024*cp.arange(112)[None,:,None])
@@ -13,7 +14,7 @@ class Storm(Cloud):
 
     def step(self,latent=1.2,wind=.34):
         super().step(latent,wind)
-        self.call('mixed',self.v,self.q,self.ice,self.tmpice,F(self.efficiency))
+        self.call('mixed',self.v,self.q,self.ice,self.tmpice,F(self.efficiency),self.bins)
         self.ice,self.tmpice=self.tmpice,self.ice
         for axis in range(3):
             self.call('transport',self.v,self.ice,self.tmpice,np.int32(axis))
@@ -22,6 +23,12 @@ class Storm(Cloud):
     def density(self):
         m=self.q[...,2]+.76*self.ice[...,0]+.025*self.ice[...,1]
         return cp.maximum(m-.009,0)*1.85*(1+.24*cp.tanh(self.q[...,3]))
+
+    def optics(self):
+        if not isinstance(self.bins,cp.ndarray):return self.density()
+        rho=cp.empty_like(self.p)
+        self.call('optical',self.q,self.bins,self.ice,rho)
+        return rho
 
     def field(self):
         charge=self.ice[...,2]+self.ice[...,3]
@@ -76,11 +83,11 @@ class Storm(Cloud):
         return segments,amount
 
 
-def render(out,frames=360,seed=41,threshold=.034,neural=False,pressure="j20",classic=False):
+def render(out,frames=360,seed=41,threshold=.034,neural=False,pressure="j20",classic=False,droplets=False):
     import subprocess
     from scipy.io import wavfile
     from lightning_thunder import pressure_sources,thunder
-    s=Storm(seed)
+    s=Storm(seed,droplets=droplets)
     s.sculpt=not classic
     if pressure!="j20":
         from pressure_network import configure
@@ -94,6 +101,7 @@ def render(out,frames=360,seed=41,threshold=.034,neural=False,pressure="j20",cla
         '-s','1280x720','-r','30','-i','-','-c:v','libx264','-crf','16','-pix_fmt','yuv420p',str(video)],stdin=subprocess.PIPE)
     events=[]
     history=[]
+    size_log=[]
     age=100
     for i in range(frames):
         s.step()
@@ -102,6 +110,10 @@ def render(out,frames=360,seed=41,threshold=.034,neural=False,pressure="j20",cla
             if event is not None:
                 age=0
                 events.append((i,*event))
+            if droplets:
+                sizes=s.bins.sum((0,1,2),dtype=cp.float64).get()
+                area=sizes@(1/np.array([3.,7.,13.,22.]))
+                size_log.append([s.time,*sizes,sizes.sum()/max(area,1e-20)])
             history.append([s.time,s.field()[1].max(),float(s.q[...,2].sum()),*s.ice.sum((0,1,2),dtype=cp.float64).get()])
         power=[1.,.16,.035][age] if age<3 else 0.
         ff.stdin.write(s.render(1280,720,-.22+i*.0008,power).tobytes())
@@ -114,6 +126,8 @@ def render(out,frames=360,seed=41,threshold=.034,neural=False,pressure="j20",cla
     ff.stdin.close()
     if ff.wait():raise RuntimeError('video')
     np.savetxt(out.with_suffix('.csv'),history,delimiter=',',header='step,E_after,liquid,ice,graupel,positive,negative')
+    if droplets:
+        np.savetxt(out.with_suffix('.sizes.csv'),size_log,delimiter=',',header='step,r3,r7,r13,r22,effective_radius_um')
     segments=[];times=[];energy=[]
     for i,edges,amount in events:
         segments.extend((edges[...,::-1]-[80,0,48])*18)
@@ -141,4 +155,5 @@ if __name__=='__main__':
     ap.add_argument('--neural',action='store_true')
     ap.add_argument('--pressure',choices=['j20','j10','n4','n2','c4'],default='j20')
     ap.add_argument('--classic',action='store_true')
+    ap.add_argument("--droplets",action="store_true")
     render(**vars(ap.parse_args()))
