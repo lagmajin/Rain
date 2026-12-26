@@ -1,31 +1,118 @@
 <!doctype html>
 <meta charset="utf-8">
-<title>3D rain prototype v42 (research, mesh drops, MSAA silhouette)</title>
-<style>html,body{margin:0;background:#000}canvas{display:block}</style>
+<title>3D rain v68 — weather and camera study</title>
+<style>
+html,body{margin:0;background:#000}canvas{display:block}
+#lens-controls{position:fixed;top:12px;right:12px;padding:10px 12px;background:#101820dd;
+  color:#eef4f7;font:13px system-ui,sans-serif;border:1px solid #65717a;border-radius:7px;z-index:5}
+#lens-controls label{display:block;margin:4px 0}#lens-controls input[type=range]{width:110px;vertical-align:middle}
+</style>
 <canvas id="gl" width="1280" height="720"></canvas>
+<div id="lens-controls" aria-label="レンズ効果">
+  <label><input id="lens-enabled" type="checkbox"> レンズ効果</label>
+  <label>水滴 <input id="lens-drops" type="range" min="0" max="1" step="0.05"></label>
+  <label>水煙・くもり <input id="lens-fog" type="range" min="0" max="1" step="0.05"></label>
+  <label>雨・路面の汚れ <input id="weather-grime" type="range" min="0" max="1" step="0.05"></label>
+  <label>遠景の雨 <input id="weather-far-rain" type="range" min="0" max="2" step="0.05"></label>
+  <label><input id="sound-enabled" type="checkbox"> 雨と風の音</label>
+  <label><input id="sound-echo" type="checkbox" checked> 屋外の反響</label>
+  <label><input id="sound-detail" type="checkbox" checked> 多重反射・回折</label>
+  <label><input id="sound-wave" type="checkbox" checked> 3・4次反射と低音の波動計算</label>
+  <label><input id="sound-3d" type="checkbox" checked> 3D回折（オフで2D）</label>
+  <button id="lens-play" type="button">再生</button>
+</div>
+<script src="rain-lens-psf.js"></script>
+<script src="rain-scene.js"></script>
+<script src="rain-scene-view.js"></script>
+<script src="rain-lens-water.js"></script>
+<script src="rain-outdoor.js"></script>
+<script src="rain-sound.js"></script>
+<script src="rain-litter.js"></script>
+<script src="rain-pines.js"></script>
+<script src="rain-fluid.js"></script>
+<script src="rain-optics.js"></script>
+<script src="rain-camera.js"></script>
+<script src="rain-wind.js"></script>
+<script src="rain-fall.js"></script>
+<script src="rain-pollution.js"></script>
+<script src="rain-water.js"></script>
 <script>
-// Research prototype v5: professional-look 3D night rain.
+// Scene assembly and rendering. The coupled state advances in rain-fall.js.
 // Pass 1: planar reflection (mirrored camera, half res, HDR).
 // Pass 2: main HDR scene + depth (MRT): sky, wet road sampling the reflection pass,
 //         rain ripple rings, lamp halo, volumetric rain mist with extinction and a
-//         lampshade light cone, splash crown droplets (3 shutter sub-samples),
+//         lampshade light cone, 3D spray with velocity-based exposure,
 //         instanced rain streaks (analytic DoF + shutter blur, cone lighting).
 // Pass 3: bloom (bright pass + separable gaussian at 1/4 res) + wide bloom at 1/8 res.
 // Pass 4: composite: DoF gather, 2-stage bloom add, filmic tonemap, grade,
 //         chromatic aberration, vignette, grain.
-// Deterministic in t. App code is not used.
+// Fixed-step simulation and seek snapshots. GPU precision may vary across runs.
 const canvas=document.getElementById('gl');
 const gl=canvas.getContext('webgl2');
 if(!gl)throw new Error('WebGL2 unavailable');
 if(!gl.getExtension('EXT_color_buffer_float'))throw new Error('EXT_color_buffer_float unavailable');
 const W=canvas.width,H=canvas.height;
+// Optional world-space triangle soup for a street height field.
+// Mesh input is interpreted in world metres. Existing box input remains
+// supported for scenes that already provide collision proxies.
+const classifiedScene=window.rainSceneMeshes && new URLSearchParams(location.search).get('autoground')==='1'
+  ? rainClassifyGround(window.rainSceneMeshes) : null;
+const sceneMeshes=classifiedScene ? classifiedScene.obstacles : window.rainSceneMeshes;
+const pineParams=new URLSearchParams(location.search);
+const pineScene=pineParams.get('bg')==='misty_pines'&&pineParams.get('trees')!=='0'&&pineParams.get('showmesh')==='1';
+const sceneGeometry=window.rainSceneGeometry || (pineScene&&!sceneMeshes?.length&&pineParams.get('wake')!=='0'?pineBlocks():null) || (sceneMeshes ? (()=>{
+  const method=new URLSearchParams(location.search).get('mesh');
+  if(method!=='voxel'&&method!=='solid')return rainSceneBoxes(sceneMeshes);
+  const origin=[-10,0,1],spacing=[.625,.75,.875],dims=[32,16,32];
+  if(method==='solid')return rainCellsToBoxes(rainSolidCenters(sceneMeshes,origin,spacing,dims),origin,spacing,dims);
+  const surface=rainSurfaceCells(sceneMeshes,origin,spacing,dims);
+  return rainCellsToBoxes(rainFillSolid(surface,dims),origin,spacing,dims);
+})() : null);
+const groundInput=window.rainGroundGeometry || classifiedScene?.ground;
+// Unknown cells in an automatically inferred partial surface retain the
+// procedural wet-road fallback; explicitly supplied ground keeps its old mask.
+const groundFallback=!!classifiedScene?.ground && !window.rainGroundGeometry;
+let groundDepthTexture=null;
+let groundHeightSamples=null;
+let groundCoverage=null;
+const naturalSoil=!groundInput&&pineParams.get('bg')==='misty_pines'&&pineParams.get('soil')!=='0';
+if(groundInput||naturalSoil){
+  const heights=naturalSoil?pineSoil():rainGroundHeights(groundInput.positions,128,96,[-8,1,8,13]);
+  groundHeightSamples=heights;
+  const depths=rainGroundDepressions(heights,128,96);
+  groundCoverage=Array.from(heights).filter(Number.isFinite).length/heights.length;
+  if(groundFallback)for(let i=0;i<depths.length;i++)if(!Number.isFinite(heights[i]))depths[i]=-1;
+  groundDepthTexture=gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D,groundDepthTexture);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
+  if(naturalSoil){
+    const bed=new Float32Array(2*depths.length);
+    for(let i=0;i<depths.length;i++){bed[2*i]=depths[i];bed[2*i+1]=heights[i];}
+    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
+    gl.texImage2D(gl.TEXTURE_2D,0,gl.RG16F,128,96,0,gl.RG,gl.FLOAT,bed);
+  }else gl.texImage2D(gl.TEXTURE_2D,0,gl.R32F,128,96,0,gl.RED,gl.FLOAT,depths);
+}
 // preset: ?mode=storm gives heavy rain (more, faster, wind-driven drops; fuller mist; flooded road)
-const STORM=new URLSearchParams(location.search).get('mode')==='storm';
+const physicsOptions=new URLSearchParams(location.search);
+function setting(key,fallback,min,max){
+  const raw=physicsOptions.get(key);
+  return raw?.trim() && Number.isFinite(+raw)?Math.min(max,Math.max(min,+raw)):fallback;
+}
+const weather=rainWeather(physicsOptions.get('mode'));
+const lensState={enabled:physicsOptions.get('lens')!=='0',
+  drops:setting('lensDrops',.65,0,1),fog:setting('lensFog',.12,0,1),
+  diffraction:setting('lensDiffraction',1,0,1)};
+window.rainLens=lensState;
+const surfaceState={grime:setting('grime',0,0,1),farRain:setting('farRain',1.25,0,2)};window.rainSurface=surfaceState;
+const {STORM,COUNT,NEAR,WIND,SHUTTER}=weather;
+
 const PUD_LO=STORM?0.510:0.505, PUD_HI=STORM?0.612:0.605;   // puddle mask edges
-const RIPPLE_T=STORM?2.15:1.55;                           // ripple ring speed
-const RIP_CS=STORM?0.30:0.38;                             // impact grid (m): one ripple ring and one splash crown per cell per cycle
 const MISTK=STORM?1.7:1.0;                                // rain mist density gain
-const RAIN_AMB=STORM?0.085:0.055, RAIN_FOG=STORM?22.0:18.0;
+const RAIN_AMB=STORM?0.115:0.090, RAIN_FOG=STORM?22.0:18.0;
 const RAIN_MIST=0.045, RAIN_MIST_H=3.0;                    // low mist hides far rain: extinction per metre at ground, height falloff (m)
 const RAIN_SOFT=4.6, RAIN_SOFT_W=2.6;                      // near drops drift out of focus: analytic defocus reaches 0 at RAIN_SOFT m
 const VEIL_D=11.0, RAIN_VEIL=STORM?0.26:0.16;              // distant rain curtain: distance (m), scatter gain
@@ -35,40 +122,31 @@ const AIR_FWD=1.20;                                        // forward scattering
 const AIR_GUST=0.74;                                       // slow gusty variation of the mist density
 // optional real HDRI background: ?bg=vignaioli_night loads bg/<name>.hdr (CC0, Poly Haven)
 const BGNAME=new URLSearchParams(location.search).get('bg');
-const BG_ROT=0.3004, BG_GAIN=0.06;
+const forest=BGNAME==='misty_pines';
+const BG_ROT=forest ? .26:.3004, BG_GAIN=forest ? .095:.06;
 // horizon mist band in front of the HDRI buildings: storm uses a taller, denser, slightly darker mist
 const BG_MIST=STORM?0.52:0.46, BG_MISTW=STORM?0.070:0.050, BG_MISTG=STORM?0.78:1.00;
 
-// ---- math ----
-function perspective(fovy,asp,n,f){const t=1/Math.tan(fovy/2);return new Float32Array([t/asp,0,0,0, 0,t,0,0, 0,0,(f+n)/(n-f),-1, 0,0,2*f*n/(n-f),0])}
-function lookAt(e,c,u){
-  const z=[e[0]-c[0],e[1]-c[1],e[2]-c[2]],zl=Math.hypot(...z);z[0]/=zl;z[1]/=zl;z[2]/=zl;
-  const x=[u[1]*z[2]-u[2]*z[1],u[2]*z[0]-u[0]*z[2],u[0]*z[1]-u[1]*z[0]],xl=Math.hypot(...x);x[0]/=xl;x[1]/=xl;x[2]/=xl;
-  const y=[z[1]*x[2]-z[2]*x[1],z[2]*x[0]-z[0]*x[2],z[0]*x[1]-z[1]*x[0]];
-  return new Float32Array([x[0],y[0],z[0],0, x[1],y[1],z[1],0, x[2],y[2],z[2],0, -(x[0]*e[0]+x[1]*e[1]+x[2]*e[2]),-(y[0]*e[0]+y[1]*e[1]+y[2]*e[2]),-(z[0]*e[0]+z[1]*e[1]+z[2]*e[2]),1]);
-}
-function mul(a,b){const o=new Float32Array(16);for(let c=0;c<4;c++)for(let r=0;r<4;r++){let s=0;for(let k=0;k<4;k++)s+=a[k*4+r]*b[c*4+k];o[c*4+r]=s}return o}
+
 function norm(v){const l=Math.hypot(...v);return v.map(x=>x/l)}
 function cross(a,b){return[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]]}
 
-const eye=[0,1.65,0], fov=44*Math.PI/180;
-const camTarget=[0.5,-0.35,12]; // pitched down so the wet road and lamp reflection fill the frame
-const view=lookAt(eye,camTarget,[0,1,0]);
-const proj=perspective(fov,W/H,0.08,250);
-const vp=mul(proj,view);
-const fwd=norm([camTarget[0]-eye[0],camTarget[1]-eye[1],camTarget[2]-eye[2]]);
-const right=norm(cross(fwd,[0,1,0])), up=cross(right,fwd), tanH=Math.tan(fov/2);
+
 // with the HDRI background the lamp is raised so its bulb lines up with a real lamp in the panorama
 const LAMP_Y=BGNAME?3.695:3.25;
-const lamp=[2.8,LAMP_Y,9.8];
+const lamp=forest?[3,24,12]:[2.8,LAMP_Y,9.8];
 const pole=[3.7,9.8]; // x,z of the lamp pole
+const camera=createRainCamera({W,H,lamp,norm,cross,
+  cameraHeight:setting('cameraHeight',1.65,.5,4),fovDegrees:setting('fov',44,25,110),
+  aimX:setting('aimX',.5,-6,6),aimY:setting('aimY',-.35,-10,10)});
+const {eye,fov,vp,fwd,right,up,tanH,lampUV,vpM,eyeM,fwdM,rightM,upM}=camera;
 // HDRI street lamps measured in the 4K bg/vignaioli_night.hdr (4096x2048): [u, v, weight, r, g, b, up, down]
 //   u, v = luminance centroid of the lamp core (horizontal / vertical fraction of the panorama)
 //   weight = light flux integrated in a 3 deg window around the lamp, relative to the main lamp (u=0.506)
 //   r, g, b = halo light colour (pixels at 10-40% of the peak, normalised to max = 1)
 //   up, down = angular extent of the glow above / below the core at 10% of the peak (deg; 1 px = 0.088 deg).
 // The lamp at u=0.506 is the one aligned with the procedural lamp, so it is left out and stays on the procedural light.
-const BG_AUXL=BGNAME?[[0.2531,0.4400,1.35,0.97,1.00,0.84,0.09,0.09],[0.5587,0.4390,1.10,1.00,0.91,0.83,0.35,0.26],
+const BG_AUXL=BGNAME&&!forest?[[0.2531,0.4400,1.35,0.97,1.00,0.84,0.09,0.09],[0.5587,0.4390,1.10,1.00,0.91,0.83,0.35,0.26],
   [0.1105,0.4259,1.11,0.99,0.97,1.00,0.44,0.35],[0.4151,0.4510,0.81,1.00,0.87,0.86,0.26,0.26],
   [0.7524,0.4218,0.82,0.99,1.00,0.59,0.09,0.79],[0.1788,0.4500,0.57,1.00,0.95,0.86,0.26,0.35],
   [0.9197,0.4334,0.42,0.97,0.94,1.00,0.26,0.26],[0.8638,0.4553,0.39,1.00,0.96,0.92,0.26,0.26]]:[];
@@ -87,55 +165,58 @@ for(let i=0;i<BG_AUXL.length;i++){
 }
 const ARM_Y=LAMP_Y+0.04, POLE_TOP=LAMP_Y+0.15;
 const GHOST=BGNAME?0.40:0.90;           // lens-ghost strength of the main lamp (softer over the HDRI)
-const lampClip=[vp[0]*lamp[0]+vp[4]*lamp[1]+vp[8]*lamp[2]+vp[12], vp[1]*lamp[0]+vp[5]*lamp[1]+vp[9]*lamp[2]+vp[13], vp[3]*lamp[0]+vp[7]*lamp[1]+vp[11]*lamp[2]+vp[15]];
-const lampUV=[lampClip[0]/lampClip[2]*0.5+0.5, lampClip[1]/lampClip[2]*0.5+0.5];
-// mirrored camera (planar reflection about y=0)
-const M=new Float32Array([1,0,0,0, 0,-1,0,0, 0,0,1,0, 0,0,0,1]);
-const viewM=mul(view,M), vpM=mul(proj,viewM);
-const eyeM=[eye[0],-eye[1],eye[2]], fwdM=[fwd[0],-fwd[1],fwd[2]], rightM=[right[0],-right[1],right[2]], upM=[up[0],-up[1],up[2]];
+const lensLights=new Float32Array(32);
+function lensLight(index,xyz,weight){
+  const [x,y,z]=xyz;
+  const a=vp[0]*x+vp[4]*y+vp[8]*z+vp[12];
+  const b=vp[1]*x+vp[5]*y+vp[9]*z+vp[13];
+  const w=vp[3]*x+vp[7]*y+vp[11]*z+vp[15];
+  if(w>.08){lensLights[index*4]=.5+.5*a/w;lensLights[index*4+1]=.5+.5*b/w;lensLights[index*4+2]=weight;}
+}
+lensLight(0,lamp,forest?0:1);
+for(let i=0;i<7;i++)if(auxPos[i*4+3]>0)lensLight(i+1,auxPos.subarray(i*4,i*4+3),auxPos[i*4+3]);
+
 
 // ---- rain drops ----
-const COUNT=STORM?30000:14000, H_TOP=12.0, VFALL=STORM?11.0:9.2, WIND=STORM?[-2.6,0,0.70]:[-1.15,0,0.30], SHUTTER=STORM?1/60:1/75;
-const NEAR=STORM?520:360, NEAR_D=2.8;
-// near drops are real 3D meshes: teardrop of revolution with physically based water optics
+const H_TOP=12.0,VFALL=6.55,NEAR_D=2.8;
+// near drops are real 3D meshes: ellipsoid of revolution with physically based water optics
 const DROP_RAD=0.0040, DROP_BOOST=1.20, DROP_MAX_PX=15.0;
 function mulberry(seed){let a=seed>>>0;return()=>{a=(a+0x6D2B79F5)>>>0;let t=Math.imul(a^(a>>>15),1|a);t=(t+Math.imul(t^(t>>>7),61|t))^t;return((t^(t>>>14))>>>0)/4294967296}}
-const base=new Float32Array(COUNT*4), param=new Float32Array(COUNT*3);
-{const r=mulberry(31337);
- for(let i=0;i<COUNT;i++){
-   base[i*4]= -10+r()*20;
-   base[i*4+1]= r()*H_TOP;
-   base[i*4+2]= 1.0+28.0*Math.pow(r(),1.7); // more drops far away
-   base[i*4+3]= r();
-   param[i*3]= 0.70+r()*0.60;    // fall speed
-   param[i*3+1]= 0.55+r()*0.90;  // drop size
-   param[i*3+2]= 0.55+r()*0.80;  // streak length (shutter)
- }
- // big near drops that pass close to the lens (inside NEAR_D; drawn as 3D water meshes)
- // x is shifted right to compensate the leftward wind drift during the fall, so the drops stay in view
- for(let i=0;i<NEAR;i++){
-   base[i*4]= 0.15+r()*3.0; base[i*4+2]= 0.35+r()*2.35; base[i*4+3]= r();
-   param[i*3]= 0.80+r()*0.40; param[i*3+1]= 1.35+r()*1.45; param[i*3+2]= 0.5+r()*0.5;
- }}
+const precipitation=createPrecipitation({COUNT,H_TOP,NEAR,mulberry,drizzle:weather.name==="drizzle"});
+const {diameters,meshStart,focusBin,terminal,stepHz,base,param}=precipitation;
 
-// ---- 3D raindrop mesh: closed surface of revolution (rounded head at -Y, tapering tail at +Y) ----
-// Profile r(s) = sqrt(s)*(1-s)^0.92 (s=0 bottom head, s=1 tail tip), normalised to radius 1.
-const DROP_LAT=20, DROP_LON=20;
-let DROP_RMAX=0;
-for(let i=0;i<=256;i++){const s=i/256;DROP_RMAX=Math.max(DROP_RMAX,Math.sqrt(s)*Math.pow(1-s,0.92));}
-const dropProfile=s=>Math.sqrt(Math.max(0,s))*Math.pow(Math.max(0,1-s),0.92)/DROP_RMAX;
+const optics=rainOptics(physicsOptions);
+const dropShape=['off','fixed'].includes(physicsOptions.get('shape'))?physicsOptions.get('shape'):'dynamic';
+function responseMode(name){
+  if(dropShape!=='dynamic')return 'fixed';
+  const v=physicsOptions.get(name);
+  if(name==='attitude' && !['fixed','instant','lag'].includes(v))return 'torque';
+  return ['fixed','instant'].includes(v)?v:'lag';
+}
+const deformation=responseMode('deformation'),attitude=responseMode('attitude');
+const poolWaves=!['legacy','packet'].includes(physicsOptions.get('waves'));
+const interference=physicsOptions.get('waves')!=='legacy';
+const liftGain=3.4;
+const coupling=['full','axial'].includes(physicsOptions.get('coupling'))?physicsOptions.get('coupling'):'size';
+const nonlinear=physicsOptions.get('nonlinear')!=='0';
+const spatial=physicsOptions.get('spatial')!=='0';
+const oldStyle=physicsOptions.get('style')==='streak';
+const airScale=physicsOptions.get('vertical')==='0'?0:1;
+const eddyScale=physicsOptions.get('turbulence')==='0'?0:1;
+const inertia=physicsOptions.get('drag')!=='0';
+// Small-slip reference for the diagnostics, not a fixed time constant for nonlinear drag.
+const horizontalTau=terminal.map(v=>v/9.80665);
+
+
+// Unit sphere, scaled in the vertex shader to match the exit ellipsoid.
+const DROP_LAT=10, DROP_LON=14, DROP_SAMPLES=10;
 const dropMeshPos=[], dropMeshNor=[], dropMeshIdx=[];
 for(let i=0;i<=DROP_LAT;i++){
-  const s=i/DROP_LAT, r=dropProfile(s), y=2*s-1;
-  const s0=Math.max(0,s-1/DROP_LAT), s1=Math.min(1,s+1/DROP_LAT);
-  const dr=(dropProfile(s1)-dropProfile(s0))/Math.max(s1-s0,1e-5);
+  const theta=Math.PI*i/DROP_LAT, r=Math.sin(theta), y=-Math.cos(theta);
   for(let j=0;j<=DROP_LON;j++){
     const ph=j/DROP_LON*2*Math.PI, c=Math.cos(ph), sn=Math.sin(ph);
     dropMeshPos.push(r*c,y,r*sn);
-    let nx=2*c, ny=-dr, nz=2*sn;
-    if(i===0){nx=0;ny=-1;nz=0;} else if(i===DROP_LAT){nx=0;ny=1;nz=0;}
-    const nl=Math.hypot(nx,ny,nz)||1;
-    dropMeshNor.push(nx/nl,ny/nl,nz/nl);
+    dropMeshNor.push(r*c,y,r*sn);
   }
 }
 for(let i=0;i<DROP_LAT;i++) for(let j=0;j<DROP_LON;j++){
@@ -143,396 +224,60 @@ for(let i=0;i<DROP_LAT;i++) for(let j=0;j<DROP_LON;j++){
   dropMeshIdx.push(a,b,c,a,c,d);
 }
 
-// ---- splash cells (rain hitting the road): the same grid as the ripple field in bgFS ----
-// Each cell holds one impact per ripple cycle. splVS and ripples() use the same hashes, so the
-// crown and the ripple ring come from the same impact point and the same time.
-const splCellXY=[];
-for(let iz=Math.floor(1.2/RIP_CS); iz*RIP_CS<13.5; iz++) for(let ix=Math.floor(-3.5/RIP_CS); ix*RIP_CS<7.5; ix++) splCellXY.push(ix,iz);
-const NSPL=splCellXY.length/2;
-const splSeed=new Float32Array(NSPL*4), splExtra=new Float32Array(NSPL*2);
-for(let i=0;i<NSPL;i++){ splSeed[i*4]=splCellXY[i*2]; splSeed[i*4+1]=splCellXY[i*2+1]; }
-
 // ---- rain streak shader (shared by main and reflection pass) ----
 // Only drops farther than NEAR_D are drawn here. The nearest hero drops are real 3D meshes (dropVS/dropFS).
-const rainVS=`#version 300 es
-precision highp float;
-layout(location=0) in vec2 aCorner;
-layout(location=1) in vec4 aBase;
-layout(location=2) in vec3 aParam;
-uniform mat4 uVP;
-uniform float uT,H_TOP,VFALL,SHUTTER;
-uniform vec3 uWind,uLamp;
-uniform vec2 uRes;
-uniform int uNearCount; // first uNearCount drops are mesh drops, never streak sprites
-uniform vec4 uAuxP[8]; // extra HDRI street lamps: position xyz + weight
-uniform vec4 uAuxC[8]; // extra HDRI street lamps: light colour rgb + downward shade bias
-uniform int uMode;   // 0 = reflection additive, 1 = main rain streaks
-out vec2 vUv; out float vEnergy,vFog,vLamp,vAux,vY,vSoft; out vec3 vAuxC;
-const float PI=3.14159265359;
-void main(){
-  if(gl_InstanceID<uNearCount){gl_Position=vec4(2.,2.,2.,1.);return;}
-  float v=VFALL*aParam.x;
-  float s=fract(aBase.y/H_TOP - v*uT/H_TOP);
-  float y=s*H_TOP;
-  float age=(H_TOP-y)/v;
-  vec3 head=vec3(aBase.x+uWind.x*age, y, aBase.z+uWind.z*age);
-  // small per-drop drift so streaks do not all point the same way
-  vec3 jit=vec3((fract(aBase.w*7.31)-0.5)*1.5, 0.0, (fract(aBase.w*3.17)-0.5)*1.1);
-  vec3 vel=vec3(uWind.x,-v,uWind.z)+jit;
-  vec4 ch=uVP*vec4(head,1.0);
-  // near drops pass the lens quickly: shorten their streak so they read as round drops, not bars
-  float trail=SHUTTER*aParam.z*(0.20+0.80*smoothstep(0.3,2.6,ch.w));
-  vec3 tail=head-vel*trail;
-  vec4 ct=uVP*vec4(tail,1.0);
-  if(ch.w<=0.06||ct.w<=0.06){gl_Position=vec4(2.,2.,2.,1.);return;}
-  vec2 nh=ch.xy/ch.w, nt=ct.xy/ct.w;
-  vec2 ph=(nh*0.5+0.5)*uRes, pt=(nt*0.5+0.5)*uRes;
-  vec2 dir=ph-pt; float len=length(dir);
-  dir = len>1e-4 ? dir/len : vec2(0.,1.);
-  vec2 perp=vec2(-dir.y,dir.x);
-  float dist=ch.w;
-  float focal=uRes.y*0.5/tan(44.0*PI/360.0);
-  float geod=0.0052*focal/dist*aParam.y;       // geometric streak diameter in px (near drops read as larger, fat drops)
-  float soft=clamp((${RAIN_SOFT.toFixed(1)}-dist)/${RAIN_SOFT_W.toFixed(1)},0.0,1.0); // analytic defocus for near drops
-  float farSoft=smoothstep(9.0,26.0,dist);     // far drops drift out of focus too (wider, fainter)
-  float widen=1.0+4.5*soft;
-  float hw=max(0.85*(1.0+0.9*farSoft),geod*0.5*widen); // min full width 1.7 px near, up to ~1.6 px far
-  float energy=pow(min(1.0,(geod*0.5)/hw),1.2);
-  // drops inside NEAR_D are drawn as 3D water meshes in the drop pass
-  float nearMix=smoothstep(${NEAR_D.toFixed(2)},2.0,dist);
-  if(nearMix>=0.999){gl_Position=vec4(2.,2.,2.,1.);return;}
-  vec2 baseP=mix(pt,ph,aCorner.x);
-  vec2 p=baseP+perp*aCorner.y*hw;
-  gl_Position=vec4((p/uRes)*2.0-1.0,0.,1.);
-  vUv=aCorner;
-  vEnergy=energy; vSoft=soft;
-  vFog=exp(-dist/${RAIN_FOG.toFixed(1)}-dist*${RAIN_MIST.toFixed(3)}*${MISTK.toFixed(2)}*exp(-y/${RAIN_MIST_H.toFixed(1)}));
-  float dl=distance(head,uLamp);
-  float cosD=(uLamp.y-head.y)/max(dl,1e-3);
-  vLamp=(1.0/(1.0+(dl/2.0)*(dl/2.0)))*(0.22+0.78*smoothstep(0.30,0.75,cosD));
-  // light from the other HDRI street lamps (distant lamps, so a soft downward cone)
-  float aux=0.0; vec3 auxC=vec3(0.0);
-  for(int i=0;i<8;i++){
-    vec4 L=uAuxP[i];
-    if(L.w<=0.0) continue;
-    vec3 toL=L.xyz-head; float dL=length(toL);
-    float sh=uAuxC[i].w;
-    float aL=L.w*(1.0/(1.0+(dL/2.0)*(dL/2.0)))*smoothstep(-0.10-0.15*sh,0.45-0.10*sh,toL.y/max(dL,1e-3));
-    aux+=aL; auxC+=aL*uAuxC[i].rgb;
-  }
-  vAux=${AUX_RAIN.toFixed(2)}*aux;
-  vAuxC=aux>1e-6?auxC/aux:vec3(1.0,0.70,0.42);
-  vY=y;
-}`;
-const rainFS=`#version 300 es
-precision highp float;
-in vec2 vUv; in float vEnergy,vFog,vLamp,vAux,vY,vSoft; in vec3 vAuxC;
-out vec4 o;
-void main(){
-  float y=clamp(abs(vUv.y),0.,1.);
-  float sx=clamp(vUv.x,0.0,1.0);
-  float bodyW=mix(0.58,1.0,smoothstep(0.0,0.72,sx));       // thinner tail, fuller head
-  float across=1.0-smoothstep(0.40*bodyW,1.0*bodyW,y);
-  float along=smoothstep(0.,0.14,sx)*(1.0-smoothstep(0.87,1.0,sx))*mix(0.48,1.10,sx);
-  float headGlow=0.82+0.38*exp(-pow((sx-0.90)/0.09,2.0));
-  float core=0.68+0.55*exp(-pow(y/0.52,2.0));             // rounded cross-section, brighter centre line
-  // rain is lit by the street lamps, not self-luminous: outside their light it almost disappears
-  float la=vLamp+vAux;
-  float a=across*along*headGlow*(${RAIN_AMB.toFixed(3)}+0.50*la)*vEnergy*vFog/(1.0+0.6*vSoft);
-  a*=smoothstep(0.02,0.30,vY);
-  float lv=vLamp+0.75*vAux;
-  vec3 hw=mix(vec3(1.0,0.80,0.52),vAuxC*1.105,clamp(vAux*2.0/(lv+1e-3),0.,1.)); // hue shifts to the measured lamp colour where another lamp dominates
-  vec3 col=mix(vec3(0.42,0.55,0.88),hw,clamp(lv*1.8,0.,1.));
-  col*=core*(0.40+4.0*lv);
-  o=vec4(col*a,1.0);
-}`;
-
-// ---- 3D mesh raindrop shaders (real teardrop geometry, water optics, physically based glints) ----
-// Each hero drop is a closed surface-of-revolution mesh. The fragment shader treats it as water:
-// double refraction (entry + ellipsoid exit) with per-channel IOR dispersion, Fresnel reflection,
-// GGX microfacet specular from the street lamps, weak absorption and an inner backlit glow.
-// Refraction samples the already rendered scene copy with a depth-aware exit ray, so the drop
-// carries an inverted, minified and slightly rainbow-fringed image of the real background.
-const dropVS=`#version 300 es
-precision highp float;
-layout(location=0) in vec3 aPos;
-layout(location=1) in vec3 aNor;
-layout(location=2) in vec4 aBase;
-layout(location=3) in vec3 aParam;
-uniform mat4 uVP;
-uniform float uT,H_TOP,VFALL,uShutter;
-uniform vec3 uWind,uCam,uFwd;
-uniform vec2 uRes;
-out vec3 vWorldPos,vWorldN,vCenter,vBx,vAxis,vBz;
-out float vRad,vHalfLen,vFlat,vFog,vAlong;
-const float PI=3.14159265359;
-void main(){
-  float v=VFALL*aParam.x;
-  float s=fract(aBase.y/H_TOP - v*uT/H_TOP);
-  float y=s*H_TOP;
-  float age=(H_TOP-y)/v;
-  vec3 head=vec3(aBase.x+uWind.x*age, y, aBase.z+uWind.z*age);
-  vec3 jit=vec3((fract(aBase.w*7.31)-0.5)*1.5, 0.0, (fract(aBase.w*3.17)-0.5)*1.1);
-  vec3 vel=vec3(uWind.x,-v,uWind.z)+jit;
-  vec3 axis=normalize(-vel);                 // local +Y points up the trailing tail
-  vec3 ref=abs(axis.y)<0.95?vec3(0.,1.,0.):vec3(1.,0.,0.);
-  vec3 bx=normalize(cross(ref,axis));
-  vec3 bz=cross(bx,axis);
-  float focal=uRes.y*0.5/tan(44.0*PI/360.0);
-  float dist=distance(head,uCam);
-  float R=${DROP_RAD.toFixed(4)}*aParam.y*${DROP_BOOST.toFixed(2)};
-  R=min(R,${DROP_MAX_PX.toFixed(1)}*dist/focal);   // cap giant lens-proximate drops
-  float spd=length(vel);
-  float halfLen=(R*1.45+min(spd*uShutter*0.55,R*3.5))*(0.86+0.28*fract(aBase.w*9.37)); // teardrop + exposure motion blur
-  float obl=0.84+0.12*fract(aBase.w*5.77);         // slight aerodynamic flattening
-  float bulge=0.90+0.18*fract(aBase.w*4.13);       // vary the head fullness per drop
-  float taper=1.0-0.22*fract(aBase.w*6.71)*smoothstep(0.0,0.9,aPos.y); // vary the tail slimness
-  vec3 center=head+axis*halfLen;                   // rounded head leads at 'head', tail trails behind
-  vec3 lp=vec3(aPos.x*R*bulge*taper, aPos.y*halfLen, aPos.z*R*obl*bulge*taper);
-  vec3 wp=center+bx*lp.x+axis*lp.y+bz*lp.z;
-  gl_Position=uVP*vec4(wp,1.0);
-  vec3 ln=normalize(vec3(aNor.x/R,aNor.y/halfLen,aNor.z/(R*obl)));
-  vWorldN=normalize(bx*ln.x+axis*ln.y+bz*ln.z);
-  vWorldPos=wp; vCenter=center; vBx=bx; vAxis=axis; vBz=bz; vRad=R; vHalfLen=halfLen; vFlat=obl; vAlong=aPos.y;
-  vFog=exp(-dist/${RAIN_FOG.toFixed(1)}-dist*${RAIN_MIST.toFixed(3)}*${MISTK.toFixed(2)}*exp(-y/${RAIN_MIST_H.toFixed(1)}));
-}`;
-const dropFS=`#version 300 es
-precision highp float;
-in vec3 vWorldPos,vWorldN,vCenter,vBx,vAxis,vBz;
-in float vRad,vHalfLen,vFlat,vFog,vAlong;
-uniform sampler2D uScene,uDepth;
-uniform mat4 uVP;
-uniform vec2 uRes;
-uniform vec3 uEye,uFwd,uRight,uUp,uLamp;
-uniform float uTanH,uAspect;
-uniform vec4 uAuxP[8];
-uniform vec4 uAuxC[8];
-out vec4 o;
-const float PI=3.14159265359;
-float camZ(vec3 p){return dot(p-uEye,uFwd);}
-vec2 projUV(vec3 p){vec4 c=uVP*vec4(p,1.0);return c.xy/max(c.w,1e-4)*0.5+0.5;}
-vec3 envCol(vec3 d){
-  vec3 sky=mix(vec3(.008,.012,.024),vec3(.026,.034,.052),smoothstep(-0.15,0.65,d.y));
-  sky+=vec3(.050,.032,.016)*exp(-abs(d.y)*5.0);
-  return sky;
-}
-float fresnel(float NoV){return 0.02+0.98*pow(1.0-NoV,5.0);}
-float ggxSpec(vec3 N,vec3 V,vec3 L,float NoV){
-  float NoL=max(dot(N,L),0.0); if(NoL<=0.0) return 0.0;
-  vec3 H=normalize(V+L);
-  float NoH=max(dot(N,H),0.0), VoH=max(dot(V,H),0.0);
-  const float a1=0.075, a2=0.30;
-  float d1=a1*a1/(PI*pow(NoH*NoH*(a1*a1-1.0)+1.0,2.0));
-  float d2=a2*a2/(PI*pow(NoH*NoH*(a2*a2-1.0)+1.0,2.0));
-  float D=d1+0.045*d2;
-  float F=0.02+0.98*pow(1.0-VoH,5.0);
-  float k=0.08;
-  float Gv=NoV/(NoV*(1.0-k)+k), Gl=NoL/(NoL*(1.0-k)+k);
-  return D*F*Gv*Gl/(4.0*NoL*NoV+1e-4)*NoL;
-}
-vec3 refrAt(float ior,vec3 N,vec3 I,float zBg,vec2 puv){
-  vec3 T1=refract(I,N,1.0/ior);
-  vec3 p0=vWorldPos-vCenter;
-  vec3 q0=vec3(dot(p0,vBx)/vRad,dot(p0,vAxis)/vHalfLen,dot(p0,vBz)/(vRad*vFlat));
-  vec3 m=vec3(dot(T1,vBx)/vRad,dot(T1,vAxis)/vHalfLen,dot(T1,vBz)/(vRad*vFlat));
-  float a=dot(m,m), b=dot(q0,m), cq=dot(q0,q0)-1.0;
-  float tExit=(-b+sqrt(max(b*b-a*cq,0.0)))/max(a,1e-6);
-  tExit=max(tExit,0.0);
-  vec3 Q=vWorldPos+T1*tExit;
-  vec3 q2=q0+m*tExit;
-  vec3 N2=normalize(vBx*(q2.x/vRad)+vAxis*(q2.y/vHalfLen)+vBz*(q2.z/(vRad*vFlat)));
-  vec3 T2=refract(T1,-N2,ior);
-  if(dot(T2,T2)<1e-4) T2=reflect(T1,-N2);
-  float den=dot(T2,uFwd);
-  float s=den>0.03?(zBg-camZ(Q))/den:1.0;
-  s=clamp(s,0.08,3.0);              // short virtual distance keeps the lens image local and readable
-  vec2 uv=projUV(Q+T2*s);
-  vec3 c;
-  if(uv.x>0.0&&uv.x<1.0&&uv.y>0.0&&uv.y<1.0) c=texture(uScene,uv).rgb;
-  else c=texture(uScene,puv).rgb*0.86; // out of frame: keep the water clear instead of turning it black
-  return c*exp(-tExit*vec3(0.18,0.05,0.03));
-}
-void main(){
-  vec3 N=normalize(vWorldN);
-  vec3 V=normalize(uEye-vWorldPos);
-  float NoV=dot(N,V);
-  if(NoV<0.02){N=-N;NoV=-NoV;}
-  NoV=clamp(NoV,0.02,1.0);
-  vec3 I=-V;
-  vec2 puv=gl_FragCoord.xy/uRes;
-  float depthVal=texture(uDepth,puv).r;
-  vec3 rdPix=normalize(uFwd+uRight*((puv.x*2.0-1.0)*uAspect*uTanH)+uUp*((puv.y*2.0-1.0)*uTanH));
-  float zBg=camZ(uEye+rdPix*depthVal);
-  zBg=min(max(zBg,camZ(vWorldPos)+0.02),120.0);
-  float F=fresnel(NoV);
-  vec3 rr=refrAt(1.329,N,I,zBg,puv), rg=refrAt(1.333,N,I,zBg,puv), rb=refrAt(1.338,N,I,zBg,puv);
-  vec3 refr=vec3(rr.r,rg.g,rb.b);
-  vec3 Rdir=reflect(I,N);
-  float rden=dot(Rdir,uFwd);
-  vec3 refl;
-  if(rden>0.02){
-    float sR=clamp((zBg-camZ(vWorldPos))/rden,0.15,14.0);
-    vec2 uvR=projUV(vWorldPos+Rdir*sR);
-    refl=(uvR.x>0.0&&uvR.x<1.0&&uvR.y>0.0&&uvR.y<1.0)?texture(uScene,uvR).rgb:envCol(Rdir);
-  }else refl=envCol(Rdir);
-  vec3 col=refr*(1.0-F)+refl*F;
-  vec3 spec=vec3(0.0);
-  vec3 toL=uLamp-vWorldPos; float dl=length(toL); vec3 L=toL/max(dl,1e-4);
-  float lampW=(1.0/(1.0+(dl/2.0)*(dl/2.0)))*(0.22+0.78*smoothstep(0.30,0.75,L.y));
-  float lv=2.6*lampW;
-  spec+=vec3(1.0,0.70,0.42)*(0.55+80.0*lv)*ggxSpec(N,V,L,NoV);
-  for(int i=0;i<8;i++){
-    vec4 A=uAuxP[i]; if(A.w<=0.0) continue;
-    vec3 toA=A.xyz-vWorldPos; float dA=length(toA); vec3 La=toA/max(dA,1e-4);
-    float sh=uAuxC[i].w;
-    float aL=A.w*(1.0/(1.0+(dA/2.0)*(dA/2.0)))*smoothstep(-0.10-0.15*sh,0.45-0.10*sh,La.y);
-    float lvA=0.72*${AUX_RAIN.toFixed(2)}*aL;
-    spec+=uAuxC[i].rgb*(0.55+70.0*lvA)*ggxSpec(N,V,La,NoV);
-  }
-  // transmitted lamp light glowing on the far inner wall of the drop
-  float back=pow(clamp(dot(-N,L),0.0,1.0),3.0);
-  col+=vec3(1.0,0.72,0.45)*back*(0.02+0.30*lv)*0.18;
-  // faint volumetric scatter in the water body: keeps the curved volume readable against the dark sky
-  float rim=pow(1.0-NoV,2.6);
-  col+=mix(vec3(.035,.048,.072),vec3(1.0,.72,.45),clamp(lv*1.6,0.,1.))*(0.004+0.055*lv)*rim;
-  col+=spec;
-  // the exposure tail dissolves into the backdrop: a glassy head with a fading motion streak
-  float tail=smoothstep(0.05,0.95,vAlong);
-  col=mix(col,texture(uScene,puv).rgb,0.80*tail*tail);
-  col*=vFog;
-  o=vec4(col,1.0);
-}`;
-const dropCompFS=`#version 300 es
-precision highp float;
-in vec2 vUv;out vec4 o;
-uniform sampler2D uDrop,uScene;
-void main(){vec4 d=texture(uDrop,vUv);vec3 s=texture(uScene,vUv).rgb;o=vec4(d.rgb+s*(1.0-d.a),1.0);}`;
-
-// ---- splash shader (crown droplets, instanced, additive) ----
-const splVS=`#version 300 es
-precision highp float;
-layout(location=0) in vec2 aCorner;   // x in [-1,1], y in [0,1]
-layout(location=1) in vec4 aSeed;     // x, z = impact cell id (shared with the ripple field in bgFS)
-layout(location=2) in vec2 aExtra;    // unused (kept for the vertex layout)
-uniform mat4 uVP; uniform float uT,uWeight; uniform vec3 uCam,uRight,uUp,uLamp;
-uniform vec4 uAuxP[8]; // extra HDRI street lamps: position xyz + weight
-uniform vec4 uAuxC[8]; // extra HDRI street lamps: light colour rgb + downward shade bias
-out vec2 vLocal; out float vA,vLight,vSeed,vAuxL,vFade,vPx,vWater,vJet; out vec3 vAuxC;
-float h(vec2 p){return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453);}
-float nz(vec2 p){vec2 i=floor(p),f=fract(p);f=f*f*(3.-2.*f);
-  return mix(mix(h(i),h(i+vec2(1,0)),f.x),mix(h(i+vec2(0,1)),h(i+vec2(1,1)),f.x),f.y);}
-float fbm(vec2 p){float s=0.,a=.5;for(int i=0;i<5;i++){s+=a*nz(p);p=p*2.02+vec2(3.7,1.9);a*=.5;}return s;}
-const float CS=${RIP_CS.toFixed(2)}, RT=${RIPPLE_T.toFixed(2)};
-void main(){
-  vec2 id=aSeed.xy;
-  float r1=h(id*1.37+vec2(3.1,7.7)), r2=h(id*2.11+vec2(9.2,1.3)), r3=h(id*0.73+vec2(5.5,2.2));
-  vec2 ctr=(id+0.25+0.5*vec2(r1,r2))*CS;
-  float period=1.0/RT;
-  float age=fract(uT*RT+r3*7.3);
-  float a=age*period/0.24;           // crown life 0.24 s at the start of the ripple cycle
-  if(a>1.0){gl_Position=vec4(2.,2.,2.,1.);return;}
-  vec3 pos=vec3(ctr.x,0.004,ctr.y);
-  // crowns stand on exposed stone and thin film only; in standing water the impact is just a ripple ring
-  vec2 pw=ctr+vec2(fbm(ctr*.09+vec2(5.2,1.7)),fbm(ctr*.09+vec2(9.4,4.1)))*2.6;
-  float pn=fbm(pw*.32+vec2(1.3,8.1))+(fbm(pw*1.9+vec2(7.2,1.3))-0.48)*0.28;
-  float water=smoothstep(${(PUD_LO-0.020).toFixed(3)},${(PUD_LO+0.050).toFixed(3)},pn);
-  vWater=1.0-0.92*water;
-  float sc=0.45+0.95*r2;             // per-impact size
-  float bri=0.35+0.65*r1;            // per-impact brightness
-  vJet=0.35+0.85*h(id*0.91+vec2(4.7,8.2)); // not every impact throws a central jet
-  float halfW=0.055*sc*(0.55+0.6*a);
-  float height=0.085*sc*(0.35+0.85*sqrt(a))*mix(1.0,vJet,0.35);
-  vec3 wp=pos+uRight*(aCorner.x*halfW)+uUp*(aCorner.y*height);
-  gl_Position=uVP*vec4(wp,1.0);
-  vLocal=vec2(aCorner.x*halfW,aCorner.y*height);
-  vA=a; vSeed=r3*7.3+r1;
-  float dist=distance(pos,uCam);
-  vFade=bri/(1.0+pow(dist/16.0,2.0));   // far crowns get fainter (otherwise they read as noise)
-  vPx=dist/891.0;                       // world size of one pixel at this distance (720p, 44 deg fov)
-  float dl=distance(pos,uLamp);
-  vLight=(1.0/(1.0+(dl/2.0)*(dl/2.0)))*(0.25+0.75*smoothstep(0.30,0.75,(uLamp.y-pos.y)/max(dl,1e-3)));
-  float aux=0.0; vec3 auxC=vec3(0.0);
-  for(int i=0;i<8;i++){
-    vec4 L=uAuxP[i];
-    if(L.w<=0.0) continue;
-    vec3 toL=L.xyz-pos; float dL=length(toL);
-    float sh=uAuxC[i].w;
-    float aL=L.w*(1.0/(1.0+(dL/2.0)*(dL/2.0)))*smoothstep(-0.10-0.15*sh,0.45-0.10*sh,toL.y/max(dL,1e-3));
-    aux+=aL; auxC+=aL*uAuxC[i].rgb;
-  }
-  vAuxL=${AUX_SPL.toFixed(2)}*aux;
-  vAuxC=aux>1e-6?auxC/aux:vec3(1.0,0.70,0.42);
-  vLight+=vAuxL;
-}`;
-const splFS=`#version 300 es
-precision highp float;
-in vec2 vLocal; in float vA,vLight,vSeed,vAuxL,vFade,vPx,vWater,vJet; in vec3 vAuxC;
-uniform float uWeight;
-out vec4 o;
-float h1(float n){return fract(sin(n*127.1)*43758.5453);}
-void main(){
-  float a=vA;
-  float px=max(vPx,0.0005);
-  float sum=0.;
-  for(int i=0;i<10;i++){
-    float fi=float(i);
-    float r1=h1(vSeed*13.7+fi*3.17), r2=h1(vSeed*7.3+fi*5.71);
-    float ang=mix(-1.15,1.15,r1);
-    float sp=mix(0.70,1.20,r2);
-    float ay=cos(ang)*sp*2.1*a-2.75*a*a;
-    if(ay<0.0) continue;
-    // droplets fly up and fall back: stretch them vertically so they read as flecks, not snow dots
-    vec2 dv=(vLocal-vec2(sin(ang)*sp*a*0.085, ay*0.085+0.004))*vec2(1.0,0.45);
-    float rad0=0.0020+0.0012*r2;
-    float rad=max(rad0,0.80*px);      // keep flecks at least ~1.6 px wide; wider = dimmer (same light)
-    sum+=exp(-dot(dv,dv)/(rad*rad))*(0.7+0.6*r1)*(rad0/rad);
-  }
-  // central rebound jet with a bead on top (only some impacts throw a tall one)
-  float jw0=0.0017*(1.0-0.45*a);
-  float jw=max(jw0,0.80*px);
-  float jh=0.135*a*(1.0-0.42*a)*mix(1.0,vJet,0.35);
-  float jx=exp(-pow(vLocal.x/jw,2.0))*(jw0/jw);
-  float jy=smoothstep(-0.002,0.004,vLocal.y)*smoothstep(jh,jh-0.012,vLocal.y);
-  float jet=jx*jy*vJet;
-  float brad=max(0.0024,0.80*px);
-  float bead=exp(-dot(vLocal-vec2(0.,jh),vLocal-vec2(0.,jh))/(brad*brad))*step(0.02,jh)*(0.0024/brad)*vJet;
-  // small spray ring at the impact point
-  float rr=length(vLocal*vec2(1.0,2.2));
-  float rw=max(0.006,0.80*px);
-  float ring=exp(-pow((rr-0.050*a)/rw,2.))*(0.006/rw)*smoothstep(0.0,0.22,a);
-  // ground glint at impact
-  float glint=exp(-dot(vLocal,vLocal)/(0.018*0.018))*smoothstep(0.0,0.08,a)*smoothstep(0.55,0.12,a);
-  float b=(sum*1.8+jet*0.60+bead*1.3+ring*0.10+glint*0.40)*(1.0-smoothstep(0.70,1.0,a))*vWater*vFade;
-  vec3 hw=mix(vec3(1.0,0.80,0.52),vAuxC*1.105,clamp(vAuxL*3.0/(vLight+1e-3),0.,1.));
-  vec3 col=mix(vec3(0.55,0.66,0.90),hw,clamp(vLight*4.5,0.,1.))*(0.035+1.35*vLight);
-  o=vec4(col*b*0.34*uWeight,1.0);
-}`;
-
+const forcing=createWindForcing({gl,STORM,mulberry,getVolume:()=>rainVolume});
+const {gustPackets,squall,bindGusts,curtainGLSL}=forcing;
+const {motionGLSL,rainVS,rainFS,dropVS,dropFS,dropCompFS}=rainShaders({
+  STORM,curtainGLSL,fov,oldStyle,dropShape,NEAR_D,DROP_SAMPLES,dropVariety:setting('dropVariety',1,0,1),
+  RAIN_SOFT,RAIN_SOFT_W,RAIN_FOG,RAIN_MIST,MISTK,RAIN_MIST_H,RAIN_AMB:forest?0.36:RAIN_AMB,AUX_RAIN,
+  DROP_RAD,DROP_BOOST,DROP_MAX_PX
+});
+const {impactGLSL,rippleVS,rippleFS,sprayCount,secondaryWaves,splVS,splFS,roadNoise,roadSurface}=
+  waterShaders({diameters,interference,COUNT,physicsOptions,H,tanH,sceneGeometry,PUD_LO,groundDepth:!!groundDepthTexture,groundFallback});
 // ---- fullscreen background / road / reflection / mist shader ----
 const fsVS=`#version 300 es
 precision highp float;
 in vec2 pos;out vec2 uv;out vec2 vUv;void main(){uv=pos;vUv=pos*0.5+0.5;gl_Position=vec4(pos,0.,1.);}`;
+const localWater=forest&&physicsOptions.get('finePool')!=='0';
+const useSurfaceLight=physicsOptions.get('surfaceLight')!=='0';
+const surfaceGLSL=`
+uniform highp sampler2D indirectField;
+uniform bool surfaceLight;
+float rainLight(vec3 p){
+  if(!surfaceLight)return 1.;
+  vec3 q=(p-vec3(-10.,0.,1.))/vec3(.625,.75,.875);
+  vec2 edge=min(q.xz,32.-q.xz);
+  float fade=smoothstep(0.,2.,min(edge.x,edge.y));
+  q=clamp(q,vec3(.5),vec3(31.5,15.5,31.5));
+  float z=q.z-.5;
+  vec2 uv=vec2(q.x,q.y+16.*floor(z))/vec2(32.,512.);
+  float T=mix(textureLod(indirectField,uv,0.).a,
+              textureLod(indirectField,uv+vec2(0.,1./32.),0.).a,fract(z));
+  // Approximate diffuse fill from directions outside the vertical column.
+  return 1.-.65*fade*(1.-T);
+}
+`;
 const bgFS=`#version 300 es
 precision highp float;
+${curtainGLSL}
 in vec2 uv;layout(location=0) out vec4 o;layout(location=1) out vec4 oD;
 uniform vec3 eye,fwd,right,up,lamp,pole;
-uniform float tanH,aspect,uT,uReflect,POLE_TOP,ARM_Y;
+uniform float tanH,aspect,uT,uReflect,POLE_TOP,ARM_Y,uGrime,uFarRain;
 uniform mat4 uVPM;
-uniform sampler2D uReflTex;
+uniform sampler2D uReflTex,uPollution,uRoadColor,uRoadNormal,uRoadHeight;
+uniform float uRoadMaterial;
 uniform sampler2D uBgTex;
 uniform float uHasBg,uBgRot,uBgGain;
 uniform vec4 uAuxP[8]; // extra HDRI street lamps: position xyz + weight
 uniform vec4 uAuxC[8]; // extra HDRI street lamps: light colour rgb + downward shade bias
-float h(vec2 p){return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453);}
-float h1(float n){return fract(sin(n*127.1)*43758.5453);}
-float n(vec2 p){vec2 i=floor(p),f=fract(p);f=f*f*(3.-2.*f);
-  return mix(mix(h(i),h(i+vec2(1,0)),f.x),mix(h(i+vec2(0,1)),h(i+vec2(1,1)),f.x),f.y);}
-float fbm(vec2 p){float s=0.,a=.5;for(int i=0;i<5;i++){s+=a*n(p);p=p*2.02+vec2(3.7,1.9);a*=.5;}return s;}
+${roadNoise}
 float fbm3(vec2 p){float s=0.,a=.5;for(int i=0;i<3;i++){s+=a*n(p);p=p*2.03+vec2(3.7,1.9);a*=.5;}return s;}
 vec3 skyCol(vec3 d){
   if(uHasBg>0.5){
     vec2 tuv=vec2(atan(d.z,d.x)*0.15915494+uBgRot,acos(clamp(d.y,-1.,1.))*0.31830989);
     vec3 c=textureLod(uBgTex,tuv,0.0).rgb*uBgGain;
+    if(${forest}) return c*vec3(.69,.88,1.)/(1.+c*1.25);
     // lit windows breathe slightly: slow per-cell flicker on the warm bright patches of the panorama (lamp cores stay steady)
     float lumc=dot(c,vec3(.2126,.7152,.0722));
     float wmask=smoothstep(0.10,0.28,c.r)*smoothstep(0.02,0.09,c.r-c.b)*(1.0-smoothstep(0.8,2.2,lumc));
@@ -580,24 +325,56 @@ vec3 skyCol(vec3 d){
   base+=vec3(.009,.006,.004)*exp(-max(d.y,0.)*16.0);
   return base;
 }
-// rain ripple field: 4 nearest cells. xy = slope-like displacement, z = ring strength
-vec3 ripples(vec2 xz,float t){
-  const float cs=${RIP_CS.toFixed(2)};
-  vec2 cell=floor(xz/cs-0.5);
-  vec3 acc=vec3(0.);
-  for(int i=0;i<2;i++)for(int j=0;j<2;j++){
-    vec2 id=cell+vec2(float(i),float(j));
-    float r1=h(id*1.37+vec2(3.1,7.7)), r2=h(id*2.11+vec2(9.2,1.3)), r3=h(id*0.73+vec2(5.5,2.2));
-    vec2 ctr=(id+0.25+0.5*vec2(r1,r2))*cs;
-    float age=fract(t*${RIPPLE_T.toFixed(2)}+r3*7.3);
-    float radius=age*0.27;
-    vec2 dv=xz-ctr;float r=length(dv)+1e-4;
-    float fade=(1.-age)*(1.-age)*step(age,0.92);
-    float ring=exp(-pow((r-radius)/0.020,2.))*fade;
-    acc.xy+=ring*(dv/r);
-    acc.z+=ring*smoothstep(0.06,0.30,radius)*(1.0-smoothstep(0.10,0.24,abs(r-radius)))*smoothstep(0.35,0.60,r3);
-  }
-  return acc;
+uniform highp sampler2D uImpacts,uPool,uNearPool;
+${surfaceGLSL}
+uniform bool multiScatter;
+vec3 indirectAt(vec3 p){
+  vec3 q=(p-vec3(-10.,0.,1.))/vec3(.625,.75,.875);
+  vec3 edge=min(q,vec3(32.,16.,32.)-q);
+  float mask=smoothstep(0.,1.,min(edge.x,min(edge.y,edge.z)));
+  q=clamp(q,vec3(.5),vec3(31.5,15.5,31.5));
+  float z=q.z-.5;
+  vec2 uv=vec2(q.x,q.y+16.*floor(z))/vec2(32.,512.);
+  return mask*mix(textureLod(indirectField,uv,0.).rgb,
+                  textureLod(indirectField,uv+vec2(0.,1./32.),0.).rgb,fract(z));
+}
+vec3 poolLighting(highp sampler2D surfaceMap,vec2 st,float resolution){
+  vec2 e=1./vec2(textureSize(surfaceMap,0));
+  vec2 slope=vec2(texture(surfaceMap,st-vec2(e.x,0)).r-texture(surfaceMap,st+vec2(e.x,0)).r,
+                  texture(surfaceMap,st-vec2(0,e.y)).r-texture(surfaceMap,st+vec2(0,e.y)).r);
+  vec2 state=texture(surfaceMap,st).rg;
+
+  slope*=resolution;
+  float light=abs(state.g)*(resolution>1.?2.:1.)+.27*length(slope);
+  return vec3(slope*.82,min(light*.55,1.55));
+}
+vec3 ripples(vec2 xz,float depth){
+  vec2 uv=xz/vec2(24.,30.)+vec2(.5,0.);
+  if(any(lessThan(uv,vec2(0.)))||any(greaterThan(uv,vec2(1.))))return vec3(0.);
+  vec4 wave=texture(uImpacts,uv);
+  ${interference?`
+  // Lighting is nonlinear, so apply it only after superposition.
+  float gain=mix(.60,1.,depth);
+  float glint=.37*abs(wave.z)+.19*wave.z*wave.z+.35*max(0.,wave.w-abs(wave.z));
+  vec3 packet=gain*vec3(wave.xy,min(glint,1.65));
+  ${poolWaves?`
+  vec2 st=(xz-vec2(-8.,1.))/vec2(16.,12.);
+  vec2 border=min(st,1.-st);
+  float coverage=smoothstep(0.,.055,min(border.x,border.y));
+  if(coverage>0.){
+    // Resolved gravity wave and a finer crest from the same impact.
+    // Only add short-scale slope; do not inject the impact twice.
+    vec3 surface=poolLighting(uPool,st,1.);
+    ${localWater?`
+    vec2 local=(xz-vec2(-5.,1.))/vec2(10.,5.);
+    float weight=1.-smoothstep(3.25,4.75,max(abs(xz.x),xz.y-1.));
+    if(weight>0.)surface=mix(surface,poolLighting(uNearPool,local,1.5),weight);
+    `:''}
+    surface.xy+=packet.xy*mix(.24,.42,depth);
+    surface.z+=packet.z*.55;
+    return mix(packet,surface,coverage);
+  }`:''}
+  return packet;`:'return vec3(wave.xy,wave.z+depth*wave.w);'}
 }
 void main(){
   vec3 d=normalize(fwd+right*uv.x*aspect*tanH+up*uv.y*tanH);
@@ -627,42 +404,37 @@ void main(){
   }
   vec3 lin;
   float depthV=400.;
-  float ringGl=0.;
+
   if(d.y>0.){
     lin=skyCol(d);
   }else{
     vec3 hit=eye+d*groundT;
+    ${naturalSoil?`
+    if(groundT<12.){
+      for(int j=0;j<2;j++){
+        vec2 bed=texture(uGroundDepth,(hit.xz-vec2(-8.,1.))/vec2(16.,12.)).rg;
+        groundT=(bed.x+bed.y-eye.y)/d.y;
+        hit=eye+d*groundT;
+      }
+    }`:''}
     float dist=groundT;
     depthV=groundT;
-    // warp the puddle noise with a slow second noise: breaks the regular bands the
-    // perspective squeezes together near the horizon
-    vec2 pw=hit.xz+vec2(fbm(hit.xz*.09+vec2(5.2,1.7)),fbm(hit.xz*.09+vec2(9.4,4.1)))*2.6;
-    float pnC=fbm(pw*.32+vec2(1.3,8.1));                      // large puddle mask
-    // road micro detail: fine aggregate grain and tiny noise slopes (irregular, no visible tiling)
-    float grain=fbm(hit.xz*57.0+vec2(2.1,7.4));
-    vec2 mslope=vec2(fbm(hit.xz*15.0+vec2(3.7,1.1)),fbm(hit.xz*17.0+vec2(8.3,5.9)))-0.5;
-    // stone pavers: staggered rows of rounded setts. Joints between stones, a small random tilt
-    // and a wetness per stone. The stone tone is warm grey-brown to match the HDRI street stones.
-    float pLod=exp(-dist/26.0);
-    const vec2 PS=vec2(0.140,0.112);
-    float prow=floor(hit.z/PS.y);
-    float poff=0.5*mod(prow,2.0)+(h(vec2(prow,7.3))-0.5)*0.40;
-    vec2 pc=vec2(hit.x/PS.x+poff,hit.z/PS.y);
-    vec2 pid=floor(pc);
-    vec2 pq=fract(pc)-0.5+(vec2(h(pid+vec2(1.3,2.7)),h(pid+vec2(5.1,3.9)))-0.5)*0.10;
-    vec2 pa=abs(pq);
-    float psd=length(max(pa-vec2(0.365,0.350),0.0))-0.090;   // rounded sett, negative inside the stone
-    float pjoint=(1.0-smoothstep(-0.070,0.070,psd))*pLod;    // 1 in the joint, 0 far away
-    float pin=(1.0-smoothstep(0.070,-0.070,psd))*pLod;        // 1 on the stone top
-    float sWet=h(pid+vec2(9.1,4.2));                          // per-stone wetness
-    float sTone=h(pid+vec2(3.3,8.8));                         // per-stone tone
-    vec2 sTilt=vec2(h(pid+vec2(6.7,2.1)),h(pid+vec2(4.9,7.5)))-0.5;
-    float stoneWet=mix(0.28+0.72*sWet,1.0,pjoint);            // joints hold water
-    // puddle shape: large mask + medium-scale breakup + fine smooth unevenness (noise at stone scale,
-    // so the edge breaks along the paving instead of one smooth amoeba). Joints keep a little more water.
-    float pnF=fbm(pw*1.9+vec2(7.2,1.3));
-    float pnS=n(hit.xz*vec2(5.2,7.1)+vec2(3.3,8.8));
-    float pn=pnC+(pnF-0.48)*0.28+(pnS-0.5)*0.045+(pjoint-0.30)*0.030*pLod;
+    ${roadSurface}
+    ${naturalSoil?`
+    vec2 soilSlope=vec2(dFdx(hit.y),dFdy(hit.y));
+    grain=clamp(grain-12.*length(soilSlope),0.,1.);
+    float rainMM=texelFetch(uPollution,clamp(ivec2((hit.xz+vec2(12.,0.))*8.)+1,ivec2(0),ivec2(193,241)),0).g/15625.;
+    pn+=.04*smoothstep(.0,.018,rainMM);`:''}
+    vec2 roadUV=hit.xz/2.1;
+    vec2 roadSlope=vec2(0.);
+    if(uRoadMaterial>.5){
+      vec3 tn=texture(uRoadNormal,roadUV).xyz*2.-1.;
+      vec2 texel=1./vec2(textureSize(uRoadHeight,0));
+      vec2 bump=vec2(texture(uRoadHeight,roadUV-vec2(texel.x,0)).r-texture(uRoadHeight,roadUV+vec2(texel.x,0)).r,
+                     texture(uRoadHeight,roadUV-vec2(0,texel.y)).r-texture(uRoadHeight,roadUV+vec2(0,texel.y)).r);
+      roadSlope=(tn.xy/max(.30,tn.z)*.65+bump*2.2)*exp(-dist/18.);
+      mslope+=roadSlope*.35;
+    }
     float puddle=smoothstep(${PUD_LO.toFixed(3)},${PUD_HI.toFixed(3)},pn);
     // thin water film just outside each puddle edge: wetter, slightly sharper and brighter than bare asphalt
     float film=smoothstep(${(PUD_LO-0.045).toFixed(3)},${PUD_LO.toFixed(3)},pn)*(1.0-smoothstep(${PUD_LO.toFixed(3)},${PUD_HI.toFixed(3)},pn))*exp(-dist/40.0);
@@ -670,17 +442,46 @@ void main(){
     float men=smoothstep(${(PUD_LO-0.040).toFixed(3)},${(PUD_LO+0.015).toFixed(3)},pn)*(1.0-smoothstep(${(PUD_LO+0.035).toFixed(3)},${(PUD_LO+0.095).toFixed(3)},pn))*exp(-dist/30.0);
     // depth: deeper water darkens the stone below and keeps the mirror sharp
     float pdep=smoothstep(${(PUD_LO+0.020).toFixed(3)},${(PUD_HI+0.110).toFixed(3)},pn);
-    // ripple rings live on water (puddles and the wet film), not on bare stone. The same cell hashes
-    // place the splash crowns in splVS, and the same cycle timing drives both.
-    vec3 rip=ripples(hit.xz,uT)*smoothstep(${(PUD_LO-0.045).toFixed(3)},${(PUD_LO+0.030).toFixed(3)},pn);
-    vec2 wob=rip.xy;
+    // Water masks the combined response of the actual impacts.
+    vec3 rip=ripples(hit.xz,pdep)*smoothstep(${(PUD_LO-0.045).toFixed(3)},${(PUD_LO+0.030).toFixed(3)},pn);
+    // A travelling pair of short waves modulates existing slope highlights.
+    // Filter small facets beyond the distance where they are resolved.
+    float resolved=1.-smoothstep(6.,15.,dist);
+    vec2 adv=hit.xz+vec2(.49,-.10)*uT;
+    adv.x+=${STORM?'uDrift.x*.048':'0.'};
+    vec2 fetch=vec2(n(adv*vec2(2.3,1.7)),n(adv.yx*vec2(2.,4.)+3.1))-.5;
+    adv+=.056*fetch;
+    float gust=${STORM?'surge(hit)':'0.'};
+    // Short wind waves travel at distinct speeds. Keep their phases
+    // continuous in world space and roll off unresolved frequencies.
+    vec2 shortWind=adv+vec2(.91,-.17)*uT;
+    vec2 cap=vec2(n(shortWind*vec2(16.,9.)+mslope*.28),n(shortWind.yx*vec2(9.,18.)+3.2))-.5;
+    vec2 crossWind=hit.xz+vec2(1.02,.46)*uT+.024*fetch;
+    vec2 small=vec2(n(crossWind*vec2(23.,18.)),n(crossWind.yx*vec2(19.,24.)+2.4))-.5;
+    float facetMask=(.24+.76*max(puddle,.94*film))*resolved;
+    float windStrength=(.65+.36*gust)*(.95+.51*fetch.x)*${rainFacetGain(WIND).toFixed(6)};
+    vec2 baseSlope=((cap+1.08*small)*windStrength+mslope*.092+fetch*.082)*facetMask;
+    vec2 waveSlope=rip.xy*(.87+.62*pdep+.99*cap.x+.56*fetch.y);
+    vec2 wob=waveSlope*inversesqrt(1.+1.08*dot(waveSlope,waveSlope))+baseSlope;
     // far road: puddles blend into one wet sheen, so hard blotches do not pile up at the horizon
     puddle=mix(0.55,puddle,exp(-dist/55.0));
     float bare=clamp(1.0-puddle-film*0.75,0.0,1.0);
     vec3 stoneA=mix(vec3(.036,.031,.026),vec3(.064,.055,.044),sTone)*mix(1.10,0.82,stoneWet)*0.78;
-    stoneA*=mix(1.0,0.50,pjoint);                             // dark joints
+    stoneA*=mix(1.0,0.50,pjoint*(1.-.75*puddle));                             // dark joints
     vec3 asphalt=vec3(.013,.016,.022)*(0.85+.3*fbm(hit.xz*7.0));
+    if(${forest})asphalt=stoneA=mix(vec3(.014,.012,.008),vec3(.053,.046,.025),sTone)*(.72+.35*grain);
     vec3 col=mix(asphalt,stoneA,pLod)*(0.86+.28*grain)*mix(1.0,0.80,pdep*puddle);
+    if(uRoadMaterial>.5){
+      vec3 materialColor=pow(texture(uRoadColor,roadUV).rgb,vec3(2.2));
+      col=mix(col,materialColor*.32*mix(.72,.46,puddle),.82);
+      vec3 roadN=normalize(vec3(roadSlope.x,1.,roadSlope.y));
+      vec3 roadLight=normalize(lamp-hit);
+      col*=clamp(1.+1.8*(dot(roadN,roadLight)-roadLight.y),.65,1.35);
+    }
+    ivec2 grimeCell=clamp(ivec2(floor((hit.xz+vec2(12.,0.))*8.))+1,ivec2(0),ivec2(193,241));
+    float depositedGrime=texelFetch(uPollution,grimeCell,0).r*uGrime;
+    float grimePatch=(1.-exp(-depositedGrime*400.))*mix(.65,1.,fbm(hit.xz*1.3+vec2(7.3,2.1)));
+    col=mix(col,col*vec3(.68,.57,.44)+vec3(.012,.008,.004),grimePatch*.7);
     // lamp diffuse pool on wet road
     float lx=hit.x-lamp.x, lz=hit.z-lamp.z;
     float pool=1.0/(1.0+(lx*lx+lz*lz)/2.2);
@@ -711,35 +512,78 @@ void main(){
     float rough=clamp(1.0-puddle*(0.70+0.30*pdep)-film*0.70,0.0,1.0)*mix(1.0,mix(1.30,0.52,stoneWet),bare*pLod);
     // rough wet asphalt stretches the mirror image vertically; puddles stay sharp, grain varies the blur
     float sy=0.0014+0.045*rough*(0.58+0.84*grain)+0.006*men;
-    // 9-tap gaussian along the vertical: rough asphalt smears the mirror image smoothly
-    vec3 refl=vec3(0.);
-    float wsum=0.;
-    for(int k=-4;k<=4;k++){
-      float fk=float(k)/4.0;
-      float w=exp(-fk*fk*2.2);
-      refl+=texture(uReflTex,ruv+vec2(0.,fk*sy)).rgb*w;
-      wsum+=w;
+    // Normalized elliptical footprint in reflection texture space. A wet
+    // film keeps a narrow core while rough regions spread the lamp laterally.
+    float aperture=${optics.aperture.toFixed(5)};
+    float blur=${forest?".45":"1."}*aperture*(.0032+.0031*(1.-pdep));
+    vec2 extent=vec2(.5625*(blur+.26*sy),blur+sy);
+    vec3 refl=texture(uReflTex,ruv).rgb*.62;
+    float wsum=.62;
+    for(int k=0;k<18;k++){
+      float a=2.39996323*float(k);
+      float t=(float(k)+.5)/18.;
+      vec2 dxy=vec2(cos(a),sin(a))*sqrt(t);
+      dxy.x+=.3*wob.x*dxy.y;
+      float weight=exp(-1.65*t)*(1.-.46*smoothstep(.74,1.,t));
+      refl+=texture(uReflTex,ruv+dxy*extent).rgb*weight;
+      wsum+=weight;
     }
     refl/=wsum;
-    float cosT=clamp(-d.y,0.,1.);
+    vec3 wetN=normalize(vec3(wob.x*.12+roadSlope.x*.22*(1.-.75*puddle),1.,wob.y*.12+roadSlope.y*.22*(1.-.75*puddle)));
+    float cosT=clamp(-dot(d,wetN),0.,1.);
     float F=0.02+0.98*pow(1.-cosT,5.0);
     float wetEdge=max(puddle,film*0.60);
     vec3 reflMul=vec3(1.0,0.94+0.06*puddle,0.88+0.12*puddle)*(0.35+0.65*wetEdge)*(0.55+0.45*F)*1.55;
-    col+=refl*reflMul*(0.88+0.24*grain*bare)*mix(1.0,mix(0.72,1.32,stoneWet),bare*pLod);
+    float ambient=rainLight(hit);
+    col*=ambient;
+    col+=refl*reflMul*(0.88+0.24*grain*bare)*mix(1.0,mix(0.72,1.32,stoneWet),bare*pLod)*mix(1.,.72,grimePatch);
     // sky/haze sheen in puddles, and a faint film sheen on the wet ring around them
-    col+=vec3(.02,.026,.04)*puddle*(0.5+0.5*smoothstep(-1.,14.,-lz))*(0.72+0.28*pdep);
+    col+=rainLight(hit+reflect(d,wetN)*1.4)*vec3(.02,.026,.04)*puddle*(0.5+0.5*smoothstep(-1.,14.,-lz))*(0.72+0.28*pdep);
     // meniscus rim: the curved water edge catches a thin line of lamp and sky light
     col+=(vec3(.035,.042,.058)+vec3(.50,.33,.16)*(0.10*pool+0.05*poolA))*men*0.22;
     col+=vec3(.018,.023,.034)*film*0.35;
     // tiny aggregate glints near the lamp: grain peaks on bare wet asphalt catch the light
     float glint=smoothstep(0.68,0.84,grain)*bare*(0.20+0.80*pool);
     col+=vec3(1.0,.74,.44)*glint*0.06;
-    // rain ripple ring glints near the lamp
-    ringGl=rip.z*(0.05+0.95*min(pool+0.55*poolA,1.5));
-    col+=vec3(1.0,.74,.44)*ringGl*0.30;
+    // Evaluate a signed change in reflected lamp radiance. The rest
+    // state already contains the flat mirror, so avoid counting it twice.
+    vec3 halfway=normalize(normalize(lamp-hit)-d);
+    float softness=.053+.084*rough;
+    vec2 rest=halfway.xz-baseSlope*.12;
+    vec2 tilted=halfway.xz-wetN.xz;
+    // Two normalized slope lobes: keep a compact luminous core inside
+    // a soft shoulder without increasing the integral on the slope plane.
+    float qSpec=dot(tilted,tilted)/(softness*softness);
+    float spec=mix(exp(-qSpec),1.62*exp(-2.25*qSpec)+.112*exp(-.40*qSpec),min(aperture,1.));
+    float flatSpec=exp(-dot(rest,rest)/(softness*softness));
+    float visible=resolved*max(wetEdge,.84*film)*(.45+.9*grain);
+    // Small wind ripples break up the reflection between impacts.
+    float broken=clamp(.65+cap.y+.8*fetch.x,0.,1.);
+    float motion=clamp(length(rip.xy)*4.+length(baseSlope)*2.,0.,1.);
+    vec3 lampDelta=vec3(1.,.74,.42)*(.44*spec-.35*flatSpec)*visible*motion*broken;
+    col+=max(lampDelta,-.23*col);
+    // The dark side of a passing slope reflects the pavement instead
+    // of the sky. Preserve the paired light and dark bands through DOF.
+    float face=dot(wob,normalize(-d.xz));
+    float sheen=clamp(face*2.6,-.85,1.);
+    float arc=visible*(.52+1.02*broken);
+    col*=1.+arc*min(0.,sheen)*.47;
+    col+=vec3(.62,.77,1.)*arc*max(0.,sheen)*(.102+.12*min(1.,rip.z));
+    col=max(col,vec3(0.));
     // distance haze: fade to the sky colour at the horizon so the sky/road line is soft
     vec3 hz=normalize(vec3(d.x,0.018,d.z));
     col=mix(skyCol(hz),col,exp(-dist/42.0));
+    if(${forest}){
+      vec3 floorRGB=skyCol(d)*ambient;
+      ${naturalSoil?`
+      float shore=1.-smoothstep(4.8,8.5,dist);
+      float water=smoothstep(.001,.011,terrainDepth+.002*(grain-.5));
+      col=mix(floorRGB*(.78+.38*grain),col,shore*(.06+.88*water));
+      `:`
+      float shore=smoothstep(2.1,6.4,dist+abs(hit.x)*.7+sin(hit.x*5.)*.21);
+      col=mix(col*.68+floorRGB*.32,floorRGB,shore);
+      `}
+    }
     lin=col;
   }
   // lamp head (lampshade): dark housing above the bulb that also cuts the upper halo
@@ -750,6 +594,7 @@ void main(){
     float dh=bh*bh-ch;
     if(dh>0.0){float th=-bh-sqrt(dh); if(th>0.0&&th<groundT){covHead=1.0;headDepth=th;}}
   }
+  if(${forest}){covPole=0.;covArm=0.;covHead=0.;}
   // overlay pole and arm with AA coverage
   float cov=max(covPole,covArm);
   if(cov>0.0){
@@ -769,12 +614,12 @@ void main(){
   // volumetric rain mist lit by the lamp (light shaft). Also runs in the reflection pass: the mirrored
   // camera is below the road, so the march starts where its ray crosses the road plane and then
   // follows the reflected ray up through the same mist (puddles now mirror the mist light).
-  if(uReflect>0.5 || d.y<0.32){
+  if(${STORM?'true':'uReflect>0.5 || d.y<0.32'}){
     float tMax=min(d.y<0.? groundT : 26.0, 16.0);
     float tStart=uReflect>0.5 ? clamp(-eye.y/max(d.y,1e-3),0.25,15.9) : 0.25;
     const int STEPS=16;
     float dt=(tMax-tStart)/float(STEPS);
-    float jit=h(gl_FragCoord.xy+vec2(uT*13.0,7.0));
+    float jit=h(gl_FragCoord.xy+vec2(${STORM?'0.0':'uT*13.0'},7.0));
     vec3 acc=vec3(0.);
     float tau=0.;
     for(int i=0;i<STEPS;i++){
@@ -790,6 +635,25 @@ void main(){
       float shaft=smoothstep(0.42,0.82,downCos); // lampshade: light goes down only
       float rf=exp(-tt/9.0);
       float phase=1.0+${AIR_FWD.toFixed(2)}*pow(max(dot(d,toL/max(dL,1e-3)),0.0),3.0); // forward scattering when looking toward the lamp
+      ${STORM?`
+      float hit=surge(p);
+      float sheet=sheetDensity(p,uT,hit)*smoothstep(1.8,5.8,tt)*(1.0-smoothstep(5.,7.,p.y));
+      float spray=exp(-p.y*5.5)*(0.12+sheet+0.35*pulse(p,0)+1.7*hit)*dn;
+      float path=max(0.,min(dt,depthV-tt+dt*0.5));
+      float od=(${optics.extinction.toFixed(6)}*sheet+0.32*spray)*path;
+      vec3 light=vec3(.096,.115,.144)+vec3(.68,.46,.24)*att*shaft;
+      // Single scattering over a constant-density segment. The ambient
+      // field is diffuse; apply angular gain only to the directed light.
+      if(uAdvected){
+        float mu=clamp(dot(d,toL/max(.001,dL)),-1.,1.);
+        const float g=${optics.anisotropy.toFixed(6)};
+        float hg=(1.-g*g)/pow(1.+g*g-2.*g*mu,1.5);
+        light=vec3(.096,.115,.144)+vec3(.68,.46,.24)*att*shaft*mix(1.,hg,.34);
+      }
+      if(multiScatter)light+=indirectAt(p);
+      acc+=exp(-tau)*(1.0-exp(-od))*light/0.13;
+      tau+=od;
+      gust*=uAdvected?.94+.24*sheet:.75+.85*sheet;`:''}
       float sc=hf*(0.40+0.80*dn)*att*shaft*(1.0+1.5*shaft)*dt*rf*${MISTK.toFixed(2)}*phase*gust;
       float dens=hf*(0.4+0.6*dn)*dt*rf*gust;
       acc+=vec3(1.0,.70,.42)*sc;
@@ -824,7 +688,8 @@ void main(){
     }
     lin=lin*exp(-tau)+acc*vec3(0.13,0.13,0.13);
   }
-  // distant rain curtain: a thin sheet of falling streaks about 11 m out that veils the far buildings and road.
+  // Distant rain. Sample at different depths instead of sliding all detail
+  // over one fixed screen distance. Keep the lamp evaluation shared.
   // Main view only. It uses the same lamp lighting as the mist, so it glows most near the lamp azimuths.
   if(uReflect<0.5){
     float tv=min(groundT,${VEIL_D.toFixed(1)});
@@ -832,11 +697,26 @@ void main(){
     if(vw>0.001){
       vec3 pc=eye+d*tv;
       // fine, short falling streaks (v29 used a much coarser pattern that read as wide light columns)
-      float vx=pc.x*9.5+pc.z*4.0+uT*${(WIND[0]*0.85).toFixed(2)};
+      float vx=${STORM?'(pc.x+2.6*uT+0.40*uDrift.x-gustOffset(pc,0))*9.5+(pc.z-0.7*uT)*4.0':'pc.x*9.5+pc.z*4.0+uT*'+(WIND[0]*0.85).toFixed(2)};
       float vy=pc.y+uT*${(VFALL*0.80).toFixed(2)};
+      ${oldStyle?`
       float s1=fbm3(vec2(vx,vy*1.55));
       float s2=fbm3(vec2(vx*2.3+3.1,vy*3.10+1.7));
       float sn=smoothstep(0.46,0.72,s1)*(0.40+0.60*smoothstep(0.32,0.68,s2));
+      `:`
+      // Leave low-frequency extinction to the volume. Avoid bright thin
+      // vertical ridges competing with the motion of the actual drops.
+      float s1=fbm3(vec2(vx*.74+vy*1.7,vy*5.3));
+      float s2=fbm3(vec2(vx*1.18+3.1,vy*9.1+1.7));
+      float sn=.085+.30*smoothstep(.40,.78,s1)*(.35+.65*s2);
+      ${STORM?`
+      vec3 nearP=eye+d*(tv*.68);
+      vec3 farP=eye+d*min(groundT,tv*1.43);
+      vec2 nearUV=vec2((nearP.x+2.25*uT+.31*uDrift.x)*6.3+nearP.z*1.7,nearP.y+5.8*uT);
+      vec2 farUV=vec2((farP.x+2.94*uT+.46*uDrift.x)*5.6-farP.z*1.4,farP.y+4.6*uT);
+      float detail=bandNoise(vec2(nearUV.x+nearUV.y,nearUV.y*3.9))
+                  +bandNoise(vec2(farUV.x-.55*farUV.y,farUV.y*4.7));
+      sn=.34*sn+.105*detail;`:''}`}
       vec3 va=vec3(.0);
       vec3 toL=lamp-pc;float dL=length(toL);
       float att=1.0/(1.0+dL*dL*0.85);
@@ -853,7 +733,7 @@ void main(){
         va+=uAuxC[j].rgb*attA*shA*(1.0+0.55*shA)*A.w*${AUX_MIST.toFixed(2)}*0.40;
       }
       va+=vec3(.018,.023,.036);                               // cool ambient light on the sheet
-      float vk=vw*sn*${RAIN_VEIL.toFixed(3)}*${MISTK.toFixed(2)};
+      float vk=vw*sn*${RAIN_VEIL.toFixed(3)}*${MISTK.toFixed(2)}*uFarRain;
       lin=lin*(1.0-0.06*vk)+va*vk;
     }
   }
@@ -886,51 +766,76 @@ void main(){
 const compFS=`#version 300 es
 precision highp float;
 in vec2 vUv;out vec4 o;
-uniform sampler2D uScene,uBloom,uBloom2,uDepth;
-uniform float uExposure,uT,uFocus,uDofStrength;
+uniform sampler2D uScene,uBloom,uBloom2,uDepth,uLensFogTex,uLensPSF,uLensTrail;
+uniform float uExposure,uT,uFocus,uDofStrength,uLens,uLensDrops,uLensFog,uLensDiffraction,uGrime;
+uniform float uLensBlurPx,uLensThickness,uCondensation;
 uniform vec2 uRes;
 uniform vec3 uFlare; // xy = screen uv of the main lamp bulb, z = ghost strength of that lamp
+uniform vec4 uLensLights[8]; // screen position and relative brightness
+uniform vec4 uLensParticles[48]; // centre in height-normalized coordinates, radius, phase
+uniform vec4 uLensMotion[48]; // velocity, stretch and irregularity
+uniform int uLensParticleCount;
+uniform vec2 uLensTrailTexel;
 float h(vec2 p){return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453);}
+// Quantized integer hash keeps the lens pattern stable across GPU backends.
+float lensHash(vec2 p){
+  ivec2 q=ivec2(floor(p*256.+.5));
+  uint n=uint(q.x)*1664525u ^ uint(q.y)*1013904223u ^ 2246822519u;
+  n^=n>>16;n*=2246822519u;n^=n>>13;n*=3266489917u;n^=n>>16;
+  return float(n&0x00ffffffu)/16777216.;
+}
+float lensNoise(vec2 p){vec2 i=floor(p),f=fract(p);f=f*f*(3.-2.*f);
+  return mix(mix(lensHash(i),lensHash(i+vec2(1,0)),f.x),mix(lensHash(i+vec2(0,1)),lensHash(i+1.),f.x),f.y);}
 vec3 filmic(vec3 x){return clamp((x*(2.51*x+.03))/(x*(2.43*x+.59)+.14),0.,1.);}
 void main(){
   // chromatic aberration: red and blue slightly shifted toward the frame corners
   vec2 dv=vUv-0.5;
-  vec2 off=dv*dot(dv,dv)*0.009;
+  vec2 off=uLens*dv*dot(dv,dv)*mix(.002,.009,smoothstep(.15,.48,vUv.y));
   vec3 c;
   c.r=texture(uScene,vUv+off).r;
   c.g=texture(uScene,vUv).g;
   c.b=texture(uScene,vUv-off).b;
   // depth of field: gather a small disc where the scene depth is away from focus
   float z=texture(uDepth,vUv).r;
-  // v39: strengthen the blur only on the near side of focus (front road), so the
+  // Modest blur on the near side of focus keeps partial arcs legible while the
   // distant scene stays sharp while the foreground road softens slightly.
-  float coc=clamp(abs(1.0/z-1.0/uFocus)*uDofStrength*(z<uFocus?1.6:1.0),0.0,7.0);
+  float coc=uLens*clamp(abs(1.0/z-1.0/uFocus)*uDofStrength*(z<uFocus?.84:1.0),0.0,7.0);
   if(coc>0.4){
-    vec3 acc=c;
-    for(int i=0;i<8;i++){
+    vec3 acc=c*.5;
+    float weights=.5;
+    for(int i=0;i<24;i++){
       float fi=float(i);
-      float rad2=sqrt((fi+0.5)/8.0)*coc;
+      float area=(fi+.5)/24.;
+      float rad2=sqrt(area)*coc;
       float ang=fi*2.39996+0.7;
-      acc+=texture(uScene,vUv+vec2(cos(ang),sin(ang))*rad2/uRes).rgb;
+      float w=1.-.58*smoothstep(.65,1.,area);
+      vec3 sampleColor=texture(uScene,vUv+vec2(cos(ang),sin(ang))*rad2/uRes).rgb;
+      // Gentle highlight priority before tone mapping, only on near defocus.
+      w*=1.+.32*smoothstep(1.,3.,coc)*smoothstep(.35,1.6,max(sampleColor.r,sampleColor.b));
+      acc+=sampleColor*w;
+      weights+=w;
     }
-    c=mix(c,acc/9.0,smoothstep(0.4,1.6,coc));
+    c=mix(c,acc/weights,smoothstep(0.4,1.6,coc));
   }
   // lens water drops: a sparse set of beads on the front element (static, deterministic).
   // Each bead bends the picture into a small inverted, slightly blurred image and adds a faint highlight.
-  {
+  if(uLensDrops>0.){
     vec2 asp=vec2(uRes.x/uRes.y,1.0);
     vec2 sp=vUv*asp;
     for(int L=0;L<2;L++){
       float cs=L==0?0.046:0.165;
-      float prob=L==0?0.34:0.30;
+      float prob=L==0?0.24:0.20;
       vec2 ci=floor(sp/cs);
       for(int j=0;j<2;j++)for(int i=0;i<2;i++){
         vec2 cid=ci+vec2(float(i),float(j));
-        float p1=h(cid*1.31+vec2(7.2+float(L)*11.3,3.4));
+        float p1=lensHash(cid*1.31+vec2(7.2+float(L)*11.3,3.4));
         if(p1>prob) continue;
-        float p2=h(cid*2.17+vec2(1.9,8.6));
-        float p3=h(cid*0.77+vec2(4.4,2.8));
+        float p2=lensHash(cid*2.17+vec2(1.9,8.6));
+        float p3=lensHash(cid*0.77+vec2(4.4,2.8));
         vec2 ctr=(cid+vec2(0.18)+0.64*vec2(p2,p3))*cs;
+        // A few beads creep down once at different times; the others stick.
+        float starts=2.0+8.0*p2;
+        ctr.y-=cs*.025*step(.72,p3)*smoothstep(starts,starts+2.5,uT);
         float rad=(L==0?0.0026:0.0065)+(L==0?0.0028:0.0085)*p1/prob;
         vec2 dv=sp-ctr;
         // gravity: the bead is a little taller than wide and fuller at the bottom
@@ -939,9 +844,18 @@ void main(){
         float rw=rad*(1.0+0.10*sin(ang*3.0+p2*6.2832)+0.06*sin(ang*5.0+p3*6.2832));
         float tw=1.0+0.16*smoothstep(0.1,-0.9,dv.y/rw);
         float dd=length(vec2(dq.x/tw,dq.y))/rw;
-        if(dd<1.0){
-          float edge=smoothstep(1.0,0.55,dd);            // very soft fade: no hard bubble outline
-          vec2 off=-dv*(0.85+0.45*p3)/asp;              // water bead = small fisheye lens (inverted, minified)
+        float edgeWidth=uLensBlurPx/(uRes.y*rw);
+        if(dd<1.+edgeWidth){
+          float edge=1.-smoothstep(max(.5,.94-edgeWidth),1.+edgeWidth,dd);
+          vec2 axes=vec2(rw*tw,rw*1.16),p=dv/axes;
+          p*=min(1.,.995/max(length(p),.0001));
+          float capH=max(.02,uLensThickness)*rw*mix(.62,1.35,p3);
+          float capZ=capH*sqrt(max(.0001,1.-dot(p,p)));
+          vec3 normal=normalize(vec3(p/axes,capZ/(capH*capH)));
+          vec3 inside=refract(vec3(0.,0.,-1.),normal,1./1.333);
+          vec3 outgoing=refract(inside,vec3(0.,0.,1.),1.333/1.5);
+          vec2 off=(inside.xy*(capZ/max(.05,-inside.z))+
+                    outgoing.xy*(rw*.65/max(.05,-outgoing.z)))/asp;
           vec2 op=vec2(dv.y,-dv.x)/asp;
           float br=L==0?0.0016:0.0042;
           vec3 s=texture(uScene,vUv+off).rgb*0.36;
@@ -954,14 +868,84 @@ void main(){
           // broad soft glint on the lamp side (no crisp ring)
           vec2 hq=(dv/rw-vec2(-0.28,-0.36))/vec2(0.36,0.30);
           s+=vec3(1.0,.88,.72)*exp(-dot(hq,hq))*0.05;
-          c=mix(c,s,edge*(L==0?0.68:0.78));
+          c=mix(c,s,edge*(L==0?0.38:0.48)*uLensDrops);
         }
       }
     }
+    // Moving beads are simulated together, so collisions produce one larger
+    // bead instead of two unrelated screen-space patterns.
+    for(int k=0;k<48;k++){
+      if(k>=uLensParticleCount)break;
+      vec4 particle=uLensParticles[k];
+      vec2 center=particle.xy;float radius=particle.z*${forest?'1.24':'1.'};
+      vec2 d=sp-center;
+      vec4 motion=uLensMotion[k];vec2 velocity=motion.xy;float speed=length(velocity);
+      float individuality=lensHash(vec2(particle.w,7.41));
+      vec2 down=speed>.002?velocity/speed:vec2(0.,-1.);
+      vec2 local=vec2(dot(d,vec2(-down.y,down.x)),-dot(d,down));
+      float tilt=clamp(motion.z,1.,2.4);
+      float waist=1.-mix(.12,.28,individuality)*smoothstep(0.,.9,local.y/radius)+mix(.05,.16,individuality)*smoothstep(0.,.9,-local.y/radius);
+      float angle=atan(local.y,local.x);
+      float outline=1.+mix(.025,.070,individuality)*sin(3.*angle+particle.w+motion.w*1.8)+mix(.01,.035,individuality)*sin(5.*angle+1.7*particle.w+motion.w);
+      vec2 axes=max(vec2(radius*outline*waist/tilt,radius*outline*tilt),vec2(.00001));
+      float broad=length(local/axes);
+      float blurRadius=uLensBlurPx/uRes.y;
+      if(broad<1.+blurRadius/min(axes.x,axes.y)){
+        // Integrate five aperture positions. Each ray traverses an ellipsoidal
+        // cap, refracts into water and exits at the planar glass interface.
+        vec3 sum=vec3(0.);float coverage=0.;
+        float capHeight=max(.02,uLensThickness)*radius*mix(.58,1.38,individuality);
+        float backlight=length(texture(uBloom2,center/asp).rgb);
+        float lampPower=length(texture(uScene,clamp(uFlare.xy,vec2(0.),vec2(1.))).rgb);
+        vec2 towardLight=normalize((uFlare.xy*asp-center)+vec2(1e-5));
+        vec2 localLight=vec2(dot(towardLight,vec2(-down.y,down.x)),-dot(towardLight,down));
+        for(int a=0;a<5;a++){
+          vec2 sampleOffset=a==0?vec2(0.):a==1?vec2(1.,0.):a==2?vec2(-1.,0.):a==3?vec2(0.,1.):vec2(0.,-1.);
+          vec2 p=local+sampleOffset*blurRadius;
+          vec2 unit=p/axes;float q=length(unit);
+          if(q>=1.)continue;
+          float capZ=capHeight*sqrt(max(.0001,1.-q*q));
+          vec3 normal=normalize(vec3(unit/axes,capZ/(capHeight*capHeight)));
+          vec3 inside=refract(vec3(0.,0.,-1.),normal,1./1.333);
+          float distanceToBase=capZ/max(.05,-inside.z);
+          vec2 basePoint=p+inside.xy*distanceToBase;
+          vec3 throughGlass=refract(inside,vec3(0.,0.,1.),1.333/1.5);
+          vec2 displacement=basePoint-p+throughGlass.xy*(radius*.65/max(.05,-throughGlass.z));
+          vec2 worldShift=vec2(-down.y,down.x)*displacement.x-down*displacement.y;
+          vec3 refracted=texture(uScene,vUv+worldShift/asp).rgb;
+          refracted*=mix(vec3(1.),vec3(.84,.75,.61),uGrime*(.4+.6*motion.w));
+          float fresnel=.02+.98*pow(1.-normal.z,5.);
+          vec3 reflected=texture(uScene,vUv-worldShift*.25/asp).rgb;
+          ${forest?`
+          vec2 screenN=vec2(-down.y,down.x)*normal.x-down*normal.y;
+          vec3 canopy=texture(uScene,clamp(vec2(vUv.x+.21*screenN.x,.82+.15*screenN.y),.01,.99)).rgb;
+          reflected=mix(reflected,canopy,smoothstep(-.45,.6,screenN.y));
+          refracted+=canopy*.52*pow(max(0.,dot(vec3(screenN,normal.z),normalize(vec3(-.28,.76,.58)))),14.);
+          `:''}
+          refracted=mix(refracted,reflected,clamp(fresnel*.55,0.,.35));
+          float specular=pow(max(0.,dot(normal,normalize(vec3(localLight*.55,1.)))),28.);
+          refracted+=vec3(1.,.9,.75)*specular*.12*min(max(backlight,lampPower*.5),2.);
+          float edge=1.-smoothstep(.92,1.,q);
+          sum+=refracted*edge;coverage+=edge;
+        }
+        if(coverage>0.)c=mix(c,sum/coverage,min(1.,coverage/5.)*.90*uLensDrops);
+      }
+    }
+    // The track field is rendered at quarter resolution and fades gradually.
+    float trail=clamp(texture(uLensTrail,vUv).r,0.,1.)*uLensDrops;
+    if(trail>.001){
+      vec2 g=vec2(texture(uLensTrail,vUv+vec2(uLensTrailTexel.x,0)).r-
+                  texture(uLensTrail,vUv-vec2(uLensTrailTexel.x,0)).r,
+                  texture(uLensTrail,vUv+vec2(0,uLensTrailTexel.y)).r-
+                  texture(uLensTrail,vUv-vec2(0,uLensTrailTexel.y)).r);
+      vec3 displaced=texture(uScene,vUv-g*.003).rgb;
+      c=mix(c,displaced,trail*.35);
+      c+=vec3(1.,.9,.75)*trail*(.009+.08*min(length(texture(uBloom2,vUv).rgb),2.));
+    }
   }
   vec3 bl=texture(uBloom,vUv).rgb;
-  c+=bl*vec3(1.0,0.85,0.68)*0.50;
-  c+=texture(uBloom2,vUv).rgb*vec3(1.0,0.86,0.70)*0.48;
+  c+=bl*vec3(1.0,0.85,0.68)*0.50*uLens;
+  c+=texture(uBloom2,vUv).rgb*vec3(1.0,0.86,0.70)*0.48*uLens;
   // lens flare: faint mirrored ghosts of the bright lights (sampled from the wide bloom, tinted by the coating)
   vec2 gd=0.5-vUv;
   vec3 ghost=vec3(0.);
@@ -983,7 +967,33 @@ void main(){
       ghost+=tint*disc*(uFlare.z*0.035);
     }
   }
-  c+=ghost;
+  c+=ghost*uLens;
+  // Seven-blade diffraction response baked from the lens study. The central
+  // core is excluded because the source already exists in the scene image.
+  if(uLensDiffraction>0.)for(int i=0;i<8;i++){
+    vec3 light=uLensLights[i].xyz;
+    vec2 dp=(vUv-light.xy)*uRes;
+    if(light.z>0. && all(greaterThanEqual(light.xy,vec2(0.))) && all(lessThanEqual(light.xy,vec2(1.)))
+       && all(lessThan(abs(dp),vec2(128.)))){
+      vec3 source=texture(uScene,light.xy).rgb;
+      float peak=max(source.r,max(source.g,source.b));
+      float visible=smoothstep(.6,1.6,peak);
+      vec3 response=texture(uLensPSF,(dp+vec2(128.5))/257.).rgb;
+      c+=response*source*(12.*light.z*visible*uLensDiffraction)*smoothstep(1.5,3.5,length(dp));
+    }
+  }
+  // Uneven condensation on the front element diffuses the linear HDR image;
+  // wide bright-source scatter uses the already available bloom field.
+  if(uLensFog>0.){
+    float patches=.15+.50*lensNoise(vUv*vec2(8.,5.)+vec2(2.7,6.2))
+      +.35*lensNoise(vUv*vec2(37.,23.)+vec2(9.1,1.3));
+    float microDew=smoothstep(.58,.82,lensNoise(vUv*vec2(190.,110.)+vec2(5.1,9.2)));
+    // A moving bead clears fine condensation along the deposited film.
+    float cleared=clamp(texture(uLensTrail,vUv).r*uLensDrops*2.5,0.,.8);
+    float amount=clamp(uLensFog*(patches*.30+.10*microDew)*(.30+.85*uCondensation)*(1.-cleared),0.,.6);
+    vec3 diffused=texture(uLensFogTex,vUv).rgb;
+    c=mix(c,diffused,amount)+texture(uBloom2,vUv).rgb*(amount*.12);
+  }
   c*=uExposure;
   c=filmic(c);
   // v38: tighten contrast and colour. Lower the blacks slightly, stronger S-curve,
@@ -996,9 +1006,9 @@ void main(){
   c*=mix(vec3(1.05,1.00,0.93),vec3(1.0),smoothstep(0.32,0.95,l));
   // vignette
   vec2 q=vUv-0.5; float r=length(q*vec2(1.0,0.82));
-  c*=1.0-0.42*smoothstep(0.30,0.95,r);
+  c*=1.0-uLens*0.42*smoothstep(0.30,0.95,r);
   // fine film grain (deterministic)
-  c+=(h(gl_FragCoord.xy+vec2(floor(uT*30.0)*7.0,3.0))-0.5)*0.010;
+  c+=(h(gl_FragCoord.xy+vec2(floor(uT*30.0)*7.0,3.0))-0.5)*0.003;
   vec3 g=pow(max(c,0.0),vec3(1./2.2));
   // faint triangular dither before 8-bit quantisation: breaks up banding in dark sky gradients
   float dn=h(gl_FragCoord.xy*1.37+vec2(17.0,29.0))+h(gl_FragCoord.xy*2.11+vec2(3.0,11.0))-1.0;
@@ -1009,11 +1019,15 @@ void main(){
 // ---- GL helpers ----
 function compile(type,src){const s=gl.createShader(type);gl.shaderSource(s,src);gl.compileShader(s);if(!gl.getShaderParameter(s,gl.COMPILE_STATUS))throw new Error(gl.getShaderInfoLog(s));return s}
 function program(vs,fs){const p=gl.createProgram();gl.attachShader(p,compile(gl.VERTEX_SHADER,vs));gl.attachShader(p,compile(gl.FRAGMENT_SHADER,fs));gl.linkProgram(p);if(!gl.getProgramParameter(p,gl.LINK_STATUS))throw new Error(gl.getProgramInfoLog(p));return p}
-function makeRT(w,h){
+function makeRT(w,h,pair=false,full=false){
   const tex=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,tex);
-  gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA16F,w,h,0,gl.RGBA,gl.HALF_FLOAT,null);
+  gl.texImage2D(gl.TEXTURE_2D,0,full?gl.RGBA32F:pair?gl.RG16F:gl.RGBA16F,w,h,0,pair?gl.RG:gl.RGBA,full?gl.FLOAT:gl.HALF_FLOAT,null);
   gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
   gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
+  if(full){
+    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.NEAREST);
+  }
   const fbo=gl.createFramebuffer();gl.bindFramebuffer(gl.FRAMEBUFFER,fbo);
   gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,tex,0);
   if(gl.checkFramebufferStatus(gl.FRAMEBUFFER)!==gl.FRAMEBUFFER_COMPLETE)throw new Error('FBO incomplete');
@@ -1024,13 +1038,28 @@ const REW=W/2, REH=H/2, BW=W/4, BH=H/4;
 const reflRT=makeRT(REW,REH), mainRT=makeRT(W,H), sceneRT=makeRT(W,H), depthRT=makeRT(W,H), bloomA=makeRT(BW,BH), bloomB=makeRT(BW,BH);
 const WW=Math.round(W/8), WH=Math.round(H/8);
 const wideA=makeRT(WW,WH), wideB=makeRT(WW,WH);
+// A low-resolution blur of the whole HDR scene, distinct from bright-only bloom.
+const lensFogA=makeRT(BW,BH),lensFogB=makeRT(BW,BH);
+const lensTrailRT=makeRT(BW,BH);
+const lensPSFTex=gl.createTexture();
+{
+  const payload=window.rainLensPSF;if(!payload)throw new Error('Lens PSF data unavailable');
+  const raw=atob(payload.data),bytes=new Uint8Array(raw.length);
+  for(let i=0;i<raw.length;i++)bytes[i]=raw.charCodeAt(i);
+  if(bytes.length!==payload.size*payload.size*3*2)throw new Error('Invalid lens PSF');
+  gl.bindTexture(gl.TEXTURE_2D,lensPSFTex);gl.pixelStorei(gl.UNPACK_ALIGNMENT,1);
+  gl.texImage2D(gl.TEXTURE_2D,0,gl.RGB16F,payload.size,payload.size,0,gl.RGB,gl.HALF_FLOAT,new Uint16Array(bytes.buffer));
+  gl.pixelStorei(gl.UNPACK_ALIGNMENT,4);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
+}
 // main HDR target + depth target as MRT (attachment 1 = linear view depth for DoF)
 gl.bindFramebuffer(gl.FRAMEBUFFER,mainRT.fbo);
 gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT1,gl.TEXTURE_2D,depthRT.tex,0);
 if(gl.checkFramebufferStatus(gl.FRAMEBUFFER)!==gl.FRAMEBUFFER_COMPLETE)throw new Error('main MRT incomplete');
 gl.bindFramebuffer(gl.FRAMEBUFFER,null);
 // transparent mesh-drop target: single-sample resolve texture + 4x MSAA renderbuffer (color + depth)
-// so the teardrop silhouette is averaged by sample coverage instead of looking jagged
+// so the ellipsoid silhouette is averaged by sample coverage instead of looking jagged
 const dropRT=makeRT(W,H);
 let DROP_MSAA=Math.min(4,Math.floor(gl.getParameter(gl.MAX_SAMPLES)||0));
 let dropMSRT=null;
@@ -1046,6 +1075,7 @@ if(DROP_MSAA>1){
   gl.bindFramebuffer(gl.FRAMEBUFFER,null);
 } else DROP_MSAA=1;
 
+const rippleP=program(rippleVS,rippleFS), rippleRT=makeRT(1536,1920);
 const rainP=program(rainVS,rainFS), dropP=program(dropVS,dropFS), dropCompP=program(fsVS,dropCompFS), splP=program(splVS,splFS), bgP=program(fsVS,bgFS),
       brightP=program(fsVS,brightFS), blurP=program(fsVS,blurFS), compP=program(fsVS,compFS),
       copyP=program(fsVS,`#version 300 es
@@ -1080,6 +1110,7 @@ function decodeHDR(s){
   }
   return {w,h,data:out};
 }
+let skyIrradiance=null;
 let bgTex=gl.createTexture(), bgReady=false;
 gl.bindTexture(gl.TEXTURE_2D,bgTex);
 gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,1,1,0,gl.RGBA,gl.UNSIGNED_BYTE,new Uint8Array([0,0,0,255]));
@@ -1091,6 +1122,19 @@ if(BGNAME){
     x.overrideMimeType('text/plain; charset=x-user-defined');
     x.send();
     const img=decodeHDR(x.responseText);
+    if(physicsOptions.get('rainSky')!=='0'){
+      const sum=[0,0,0];let weight=0;
+      for(let y=0;y<32;y++)for(let x=0;x<64;x++){
+        const theta=(y+.5)*Math.PI/64,w=Math.cos(theta)*Math.sin(theta);
+        const offset=4*(Math.floor((y+.5)*img.h/64)*img.w+Math.floor((x+.5)*img.w/64));
+        for(let k=0;k<3;k++){
+          const radiance=img.data[offset+k]*BG_GAIN;
+          sum[k]+=w*radiance/(1+1.25*radiance);
+        }
+        weight+=w;
+      }
+      skyIrradiance=sum.map((v,k)=>v/weight*[.69,.88,1][k]);
+    }
     gl.bindTexture(gl.TEXTURE_2D,bgTex);
     gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA16F,img.w,img.h,0,gl.RGBA,gl.FLOAT,img.data);
     gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
@@ -1107,13 +1151,67 @@ const paramBuf=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,paramBuf);gl.buff
 const dropPosBuf=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,dropPosBuf);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(dropMeshPos),gl.STATIC_DRAW);
 const dropNorBuf=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,dropNorBuf);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(dropMeshNor),gl.STATIC_DRAW);
 const dropIdxBuf=gl.createBuffer();gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,dropIdxBuf);gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,new Uint16Array(dropMeshIdx),gl.STATIC_DRAW);
-const splCornerBuf=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,splCornerBuf);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,0, 1,0, -1,1, 1,1]),gl.STATIC_DRAW);
-const splSeedBuf=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,splSeedBuf);gl.bufferData(gl.ARRAY_BUFFER,splSeed,gl.STATIC_DRAW);
-const splExtraBuf=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,splExtraBuf);gl.bufferData(gl.ARRAY_BUFFER,splExtra,gl.STATIC_DRAW);
+
 
 const loc=(p,n)=>gl.getUniformLocation(p,n);
 function bindFullscreen(){gl.bindBuffer(gl.ARRAY_BUFFER,bq);const l=gl.getAttribLocation(bgP,'pos');gl.enableVertexAttribArray(l);gl.vertexAttribPointer(l,2,gl.FLOAT,false,0,0);}
 function drawFullscreen(){gl.drawArrays(gl.TRIANGLE_STRIP,0,4);}
+// Shared GPU services. Physics modules receive their inputs explicitly.
+const gpu={gl,makeRT,program,compile,fsVS,bindTarget,drawFullscreen,loc};
+// Optional material maps feed the existing road shading; they do not alter
+// the water solver, collision plane or measured terrain.
+const roadMaterialStatus={pending:0,errors:[]},roadTextures=[];
+for(const [key,fallback] of [['color',[128,128,128,255]],['normal',[128,128,255,255]],['height',[128,128,128,255]]]){
+  const tex=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,tex);
+  gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,1,1,0,gl.RGBA,gl.UNSIGNED_BYTE,new Uint8Array(fallback));
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.REPEAT);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.REPEAT);
+  const url=window.rainRoadMaterial?.[key];
+  if(url){roadMaterialStatus.pending++;const img=new Image();img.onload=()=>{
+    const active=gl.getParameter(gl.ACTIVE_TEXTURE),flip=gl.getParameter(gl.UNPACK_FLIP_Y_WEBGL);
+    gl.activeTexture(gl.TEXTURE13);const previous=gl.getParameter(gl.TEXTURE_BINDING_2D);
+    try{gl.bindTexture(gl.TEXTURE_2D,tex);gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,false);
+      gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,img);
+      gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR_MIPMAP_LINEAR);gl.generateMipmap(gl.TEXTURE_2D);
+      const e=gl.getError();if(e)throw new Error(`Road texture WebGL error ${e}`);
+    }catch(e){roadMaterialStatus.errors.push(String(e));}
+    finally{gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,flip);gl.bindTexture(gl.TEXTURE_2D,previous);gl.activeTexture(active);roadMaterialStatus.pending--;}
+  };img.onerror=()=>{roadMaterialStatus.errors.push(`Road ${key} failed to load`);roadMaterialStatus.pending--;};img.src=url;}
+  roadTextures.push(tex);
+}
+// The transport grid uses the same cell positions as the water accounting grid.
+const flowTerrainData=new Float32Array(194*242*4);
+if(groundHeightSamples)for(let z=0;z<242;z++)for(let x=0;x<194;x++){
+  const wx=-12+(x-.5)/8,wz=(z-.5)/8;
+  const gx=Math.floor((wx+8)*8),gz=Math.floor((wz-1)*8);
+  if(gx>=0&&gx<128&&gz>=0&&gz<96){const h=groundHeightSamples[gz*128+gx];
+    if(Number.isFinite(h)){const i=4*(z*194+x);flowTerrainData[i]=h;flowTerrainData[i+1]=1;}}
+}
+const flowTerrain=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,flowTerrain);
+gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.NEAREST);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.NEAREST);
+gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
+gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA32F,194,242,0,gl.RGBA,gl.FLOAT,flowTerrainData);
+const waterModel=createRainWater({
+  finePool:localWater,
+  gpu,roadNoise,roadSurface,PUD_LO,PUD_HI,impactGLSL,paramBuf,COUNT,
+  secondaryWaves,sprayCount,poolWaves,diameters,groundDepthTexture
+});
+const {pool,drawReturns,waterBudget}=waterModel;
+const pollution=createRainPollution({gpu,COUNT,sprayCount,diameters,paramBuf,flowTerrain});
+const windModel=createWindField({
+  gpu,weather,forcing,physicsOptions,spatial,eddyScale,createRainFluid,
+  mulberry,norm,cross,stepHz,airScale,liftGain,sceneGeometry
+});
+const {fluidProfile,flowSeed,boundary,fluid,flowGLSL,rainVolume}=windModel;
+const pineMesh=pineScene&&fluid?rainPines():null;
+if(pineMesh)windModel.branches=pineSprings(gpu,fluid,pineMesh.tips);
+const stones=pineMesh&&naturalSoil?pineStones(groundHeightSamples):null;
+const particleSolver=createRainfall({
+  gpu,weather,precipitation,windModel,forcing,waterModel,physicsOptions,
+  H_TOP,baseBuf,paramBuf,sprayCount,spatial,eddyScale,airScale,
+  attitude,deformation,coupling,nonlinear,dropShape,inertia,pollution
+});
+
 function drawRain(t,vpm,rw,rh,mode){
   const p=rainP;
   gl.useProgram(p);
@@ -1122,6 +1220,9 @@ function drawRain(t,vpm,rw,rh,mode){
   gl.bindBuffer(gl.ARRAY_BUFFER,paramBuf);gl.enableVertexAttribArray(2);gl.vertexAttribPointer(2,3,gl.FLOAT,false,0,0);gl.vertexAttribDivisor(2,1);
   gl.uniformMatrix4fv(loc(p,'uVP'),false,vpm);
   gl.uniform1f(loc(p,'uT'),t);
+  gl.uniform1f(loc(p,'uGrime'),surfaceState.grime);
+  bindGusts(p,t);
+  particleSolver.bind(1);
   gl.uniform1f(loc(p,'H_TOP'),H_TOP);
   gl.uniform1f(loc(p,'VFALL'),VFALL);
   gl.uniform1f(loc(p,'SHUTTER'),SHUTTER);
@@ -1140,20 +1241,24 @@ function drawDropMesh(t,vpm){
   gl.viewport(0,0,W,H);
   gl.clearColor(0,0,0,0); gl.clearDepth(1); gl.depthMask(true);
   gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
-  gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LEQUAL); gl.depthMask(true);
+  // Convex front faces only. Depth testing would reject overlapping shutter samples.
+  gl.disable(gl.DEPTH_TEST);
   gl.enable(gl.CULL_FACE); gl.cullFace(gl.BACK); gl.frontFace(gl.CCW);
-  gl.enable(gl.BLEND); gl.blendFunc(gl.ONE,gl.ONE_MINUS_SRC_ALPHA);
+  gl.enable(gl.BLEND); gl.blendFunc(gl.ONE,gl.ONE);
   const p=dropP; gl.useProgram(p);
   gl.bindBuffer(gl.ARRAY_BUFFER,dropPosBuf);gl.enableVertexAttribArray(0);gl.vertexAttribPointer(0,3,gl.FLOAT,false,0,0);gl.vertexAttribDivisor(0,0);
   gl.bindBuffer(gl.ARRAY_BUFFER,dropNorBuf);gl.enableVertexAttribArray(1);gl.vertexAttribPointer(1,3,gl.FLOAT,false,0,0);gl.vertexAttribDivisor(1,0);
-  gl.bindBuffer(gl.ARRAY_BUFFER,baseBuf);gl.enableVertexAttribArray(2);gl.vertexAttribPointer(2,4,gl.FLOAT,false,0,0);gl.vertexAttribDivisor(2,1);
-  gl.bindBuffer(gl.ARRAY_BUFFER,paramBuf);gl.enableVertexAttribArray(3);gl.vertexAttribPointer(3,3,gl.FLOAT,false,0,0);gl.vertexAttribDivisor(3,1);
+  gl.bindBuffer(gl.ARRAY_BUFFER,baseBuf);gl.enableVertexAttribArray(2);gl.vertexAttribPointer(2,4,gl.FLOAT,false,0,0);gl.vertexAttribDivisor(2,DROP_SAMPLES);
+  gl.bindBuffer(gl.ARRAY_BUFFER,paramBuf);gl.enableVertexAttribArray(3);gl.vertexAttribPointer(3,3,gl.FLOAT,false,0,0);gl.vertexAttribDivisor(3,DROP_SAMPLES);
   gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,dropIdxBuf);
   gl.uniformMatrix4fv(loc(p,'uVP'),false,vpm);
   gl.uniform1f(loc(p,'uT'),t);
+  bindGusts(p,t);
+  particleSolver.bind(DROP_SAMPLES);
   gl.uniform1f(loc(p,'H_TOP'),H_TOP);
   gl.uniform1f(loc(p,'VFALL'),VFALL);
   gl.uniform1f(loc(p,'uShutter'),SHUTTER);
+  gl.uniform1f(loc(p,'uGrime'),surfaceState.grime);
   gl.uniform3fv(loc(p,'uWind'),WIND);
   gl.uniform3fv(loc(p,'uCam'),eye);
   gl.uniform3fv(loc(p,'uFwd'),fwd);
@@ -1168,7 +1273,8 @@ function drawDropMesh(t,vpm){
   gl.uniform4fv(loc(p,'uAuxC[0]'),auxCol);
   gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,sceneRT.tex);gl.uniform1i(loc(p,'uScene'),0);
   gl.activeTexture(gl.TEXTURE1);gl.bindTexture(gl.TEXTURE_2D,depthRT.tex);gl.uniform1i(loc(p,'uDepth'),1);
-  gl.drawElementsInstanced(gl.TRIANGLES,dropMeshIdx.length,gl.UNSIGNED_SHORT,0,NEAR);
+  gl.uniform1i(loc(p,'uClipScene'),sceneView?1:0);
+  gl.drawElementsInstanced(gl.TRIANGLES,dropMeshIdx.length,gl.UNSIGNED_SHORT,0,NEAR*DROP_SAMPLES);
   gl.disable(gl.DEPTH_TEST); gl.disable(gl.CULL_FACE); gl.disable(gl.BLEND);
   if(dropMSRT){
     gl.bindFramebuffer(gl.READ_FRAMEBUFFER,dropMSRT.fbo);
@@ -1178,34 +1284,58 @@ function drawDropMesh(t,vpm){
     gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER,null);
   }
 }
-function compositeDrops(){
+function compositeDrops(t){
   bindTarget(mainRT);
   gl.drawBuffers([gl.COLOR_ATTACHMENT0,gl.NONE]);
   gl.disable(gl.BLEND);
   gl.useProgram(dropCompP);
+  gl.uniform1f(loc(dropCompP,'uFallSlope'),(WIND[0]-(STORM?squall(t).speed:0))/terminal[focusBin]);
   gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,dropRT.tex);gl.uniform1i(loc(dropCompP,'uDrop'),0);
   gl.activeTexture(gl.TEXTURE1);gl.bindTexture(gl.TEXTURE_2D,sceneRT.tex);gl.uniform1i(loc(dropCompP,'uScene'),1);
   drawFullscreen();
 }
-function drawSplashes(t,vpm,weight){
-  gl.useProgram(splP);
-  gl.bindBuffer(gl.ARRAY_BUFFER,splCornerBuf);gl.enableVertexAttribArray(0);gl.vertexAttribPointer(0,2,gl.FLOAT,false,0,0);gl.vertexAttribDivisor(0,0);
-  gl.bindBuffer(gl.ARRAY_BUFFER,splSeedBuf);gl.enableVertexAttribArray(1);gl.vertexAttribPointer(1,4,gl.FLOAT,false,0,0);gl.vertexAttribDivisor(1,1);
-  gl.bindBuffer(gl.ARRAY_BUFFER,splExtraBuf);gl.enableVertexAttribArray(2);gl.vertexAttribPointer(2,2,gl.FLOAT,false,0,0);gl.vertexAttribDivisor(2,1);
-  gl.uniformMatrix4fv(loc(splP,'uVP'),false,vpm);
-  gl.uniform1f(loc(splP,'uT'),t);
-  gl.uniform3fv(loc(splP,'uCam'),eye);
-  gl.uniform3fv(loc(splP,'uRight'),right);
-  gl.uniform3fv(loc(splP,'uUp'),up);
-  gl.uniform3fv(loc(splP,'uLamp'),lamp);
-  gl.uniform1f(loc(splP,'uWeight'),weight);
-  gl.uniform4fv(loc(splP,'uAuxP[0]'),auxPos);
-  gl.uniform4fv(loc(splP,'uAuxC[0]'),auxCol);
-  gl.drawArraysInstanced(gl.TRIANGLE_STRIP,0,4,NSPL);
+function drawImpacts(t){
+  bindTarget(rippleRT);
+  gl.clearBufferfv(gl.COLOR,0,new Float32Array(4));
+  gl.useProgram(rippleP);
+  gl.uniform1f(loc(rippleP,'uT'),t);
+  particleSolver.bindImpact();
+  gl.enable(gl.BLEND);gl.blendFunc(gl.ONE,gl.ONE);
+  gl.drawArraysInstanced(gl.TRIANGLE_STRIP,0,4,COUNT);
+  if(secondaryWaves)drawReturns(rippleP,particleSolver.beads);
 }
-function drawBG(t,cam,reflect,reflTex,vpm){
+function drawSplashes(t,vpm){
+  gl.useProgram(splP);
+  // Scene-mesh drawing changes attribute zero; restore the quad explicitly.
+  gl.bindBuffer(gl.ARRAY_BUFFER,bq);gl.enableVertexAttribArray(0);
+  gl.vertexAttribPointer(0,2,gl.FLOAT,false,0,0);gl.vertexAttribDivisor(0,0);
+  gl.bindBuffer(gl.ARRAY_BUFFER,particleSolver.beads);
+  for(let i=1;i<=2;i++){
+    gl.enableVertexAttribArray(i);gl.vertexAttribPointer(i,4,gl.FLOAT,false,48,(i-1)*16);
+    gl.vertexAttribDivisor(i,1);
+  }
+  gl.bindBuffer(gl.ARRAY_BUFFER,pollution.sprayBuffer(particleSolver.renderIndex));
+  gl.enableVertexAttribArray(3);gl.vertexAttribPointer(3,4,gl.FLOAT,false,16,0);gl.vertexAttribDivisor(3,1);
+  gl.uniformMatrix4fv(loc(splP,'uVP'),false,vpm);
+  gl.uniform1f(loc(splP,'uT'),t);gl.uniform1f(loc(splP,'exposure'),SHUTTER);gl.uniform1f(loc(splP,'uGrime'),surfaceState.grime);
+  gl.uniform3fv(loc(splP,'uCam'),eye);gl.uniform3fv(loc(splP,'uRight'),right);
+  gl.uniform3fv(loc(splP,'uUp'),up);gl.uniform3fv(loc(splP,'uLamp'),lamp);
+  gl.drawArraysInstanced(gl.TRIANGLE_STRIP,0,4,sprayCount);
+}
+function drawBG(t,cam,reflect,reflTex,vpm,scatterPass){
   gl.useProgram(bgP);
+  gl.activeTexture(gl.TEXTURE4);gl.bindTexture(gl.TEXTURE_2D,rippleRT.tex);
+  gl.uniform1i(loc(bgP,'uImpacts'),4);
+  if(pool){
+    gl.activeTexture(gl.TEXTURE5);gl.bindTexture(gl.TEXTURE_2D,pool.surface.tex);
+    gl.uniform1i(loc(bgP,'uPool'),5);
+    if(pool.near){
+      gl.activeTexture(gl.TEXTURE2);gl.bindTexture(gl.TEXTURE_2D,pool.near.surface.tex);
+      gl.uniform1i(loc(bgP,'uNearPool'),2);
+    }
+  }
   bindFullscreen();
+  if(groundDepthTexture){gl.activeTexture(gl.TEXTURE10);gl.bindTexture(gl.TEXTURE_2D,groundDepthTexture);gl.uniform1i(loc(bgP,'uGroundDepth'),10);gl.activeTexture(gl.TEXTURE0);}
   gl.uniform3fv(loc(bgP,'eye'),cam.eye);gl.uniform3fv(loc(bgP,'fwd'),cam.fwd);
   gl.uniform3fv(loc(bgP,'right'),cam.right);gl.uniform3fv(loc(bgP,'up'),cam.up);
   gl.uniform3fv(loc(bgP,'lamp'),lamp);
@@ -1213,6 +1343,18 @@ function drawBG(t,cam,reflect,reflTex,vpm){
   gl.uniform1f(loc(bgP,'tanH'),tanH);
   gl.uniform1f(loc(bgP,'aspect'),W/H);
   gl.uniform1f(loc(bgP,'uT'),t);
+  gl.uniform1f(loc(bgP,'uGrime'),surfaceState.grime);
+  gl.uniform1f(loc(bgP,'uFarRain'),surfaceState.farRain);
+  gl.uniform1f(loc(bgP,'uRoadMaterial'),!forest&&window.rainRoadMaterial&&roadMaterialStatus.pending===0&&roadMaterialStatus.errors.length===0?1:0);
+  for(let i=0;i<roadTextures.length;i++){
+    gl.activeTexture(gl.TEXTURE13+i);gl.bindTexture(gl.TEXTURE_2D,roadTextures[i]);
+    gl.uniform1i(loc(bgP,['uRoadColor','uRoadNormal','uRoadHeight'][i]),13+i);
+  }
+  gl.activeTexture(gl.TEXTURE0);
+  gl.activeTexture(gl.TEXTURE11);gl.bindTexture(gl.TEXTURE_2D,pollution.texture);gl.uniform1i(loc(bgP,'uPollution'),11);gl.activeTexture(gl.TEXTURE0);
+  bindGusts(bgP,t);
+  gl.uniform1i(loc(bgP,'multiScatter'),!!scatterPass);scatterPass?.bind(bgP);
+  gl.uniform1i(loc(bgP,'surfaceLight'),!!scatterPass&&useSurfaceLight);
   gl.uniform1f(loc(bgP,'uReflect'),reflect?1:0);
   gl.uniform1f(loc(bgP,'POLE_TOP'),POLE_TOP);
   gl.uniform1f(loc(bgP,'ARM_Y'),ARM_Y);
@@ -1244,67 +1386,230 @@ function blur(src,dst,dx,dy){
   drawFullscreen();
 }
 
-function renderAt(t){
+function scatteringFor(settings){
+  return rainVolume&&settings.orders>1?createRainScattering({
+  gl,program,fsVS,makeRT,bindTarget,drawFullscreen,bindGusts,curtainGLSL,
+  walls:fluid.blocks,settings,lightPosition:lamp,occupancy:fluid,skyIrradiance
+  }):null;
+}
+const scattering=scatteringFor(optics);
+const trees=!!pineMesh;
+const sceneView=physicsOptions.get('showmesh')==='1'
+  ? createRainSceneView(gl,program,trees?[...(sceneMeshes||[]),pineMesh,...(stones?[stones]:[])]:sceneMeshes,[mainRT,reflRT],{
+      surfaceGLSL,treeFlow:trees?flowGLSL:'',bindTree:trees?p=>{fluid.bind(p);windModel.branches.bind(p);}:null,
+      micro:setting('micro',1,0,2),curtainGLSL:rainVolume?curtainGLSL:'',
+      bindDensity:rainVolume?bindGusts:null}) : null;
+const lensWater=createLensWater({aspect:W/H,impactAt:t=>{
+  const gust=STORM?squall(t).speed:0;
+  const incoming=Math.max(0,-(WIND[0]-gust)*fwd[0]-WIND[2]*fwd[2]+7*fwd[1]);
+  return (STORM?1:weather.name==='rain'?.55:.18)*(.85+.13*incoming+.08*gust);
+},windAt:t=>{
+  const gust=STORM?squall(t).speed:0;
+  return (WIND[0]-gust)*right[0]+WIND[2]*right[2];
+}});
+const lensCondensation=createLensCondensation({forcingAt:t=>{
+  const gust=STORM?Math.min(1,squall(t).speed/10):0;
+  return {rain:STORM?.60+.25*gust:weather.name==='rain'?.40:.16,
+    spray:STORM?gust:.08};
+}});
+window.rainLensCondensation=lensCondensation;
+const lensTrailRenderer=createLensTrailRenderer(gl,program,lensTrailRT,W/H);
+window.rainLensWater=lensWater;
+function updateLensWater(t){
+  const state=lensWater.seek(Math.max(0,t));lensTrailRenderer.draw(state.trails);
+  return state;
+}
+let lastRenderTime=0;
+function renderAt(t,scatterPass=scattering){
+  lastRenderTime=t;
+  particleSolver.seek(t);
+  scatterPass?.solve(t);
+  drawImpacts(t);
   // ---- pass 1: planar reflection (mirrored camera, half res) ----
   bindTarget(reflRT);
   gl.disable(gl.BLEND);
-  drawBG(t,{eye:eyeM,fwd:fwdM,right:rightM,up:upM},true,null,vpM);
+  drawBG(t,{eye:eyeM,fwd:fwdM,right:rightM,up:upM},true,null,vpM,scatterPass);
+  if(sceneView){sceneView.draw(vpM,eyeM,lamp,t,WIND,useSurfaceLight?scatterPass:null);gl.depthMask(false);}
   gl.enable(gl.BLEND);gl.blendFunc(gl.ONE,gl.ONE);
   drawRain(t,vpM,REW,REH,0);
+  gl.depthMask(true);
 
   // ---- pass 2: main scene ----
   bindTarget(mainRT);
-  drawBG(t,{eye,fwd,right,up},false,reflRT,vpM);
+  drawBG(t,{eye,fwd,right,up},false,reflRT,vpM,scatterPass);
+  if(sceneView){sceneView.draw(vp,eye,lamp,t,WIND,useSurfaceLight?scatterPass:null);gl.depthMask(false);}
   // keep only color attachment 0 for the additive passes (depth target is final now)
   gl.drawBuffers([gl.COLOR_ATTACHMENT0,gl.NONE]);
   gl.enable(gl.BLEND);gl.blendFunc(gl.ONE,gl.ONE);
-  // splash motion blur: 3 sub-samples across the shutter time (analytic shutter blur)
-  for(let k=-1;k<=1;k++) drawSplashes(t+k*SHUTTER/3,vp,1/3);
+  drawSplashes(t,vp);
   drawRain(t,vp,W,H,1);
+  gl.depthMask(true);
   // ---- pass 2b: near drops as real 3D water meshes ----
   // copy the finished scene so the mesh drops can refract it without a read/write feedback loop
   bindTarget(sceneRT);gl.useProgram(copyP);
   gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,mainRT.tex);gl.uniform1i(loc(copyP,'uTex'),0);
   drawFullscreen();
   drawDropMesh(t,vp);
-  compositeDrops();
+  compositeDrops(t);
 
   // ---- pass 3: bloom ----
-  bindTarget(bloomA);gl.useProgram(brightP);
-  gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,mainRT.tex);gl.uniform1i(loc(brightP,'uTex'),0);
-  drawFullscreen();
-  blur(bloomA,bloomB,1.0,0.0); blur(bloomB,bloomA,0.0,1.0);
-  blur(bloomA,bloomB,2.2,0.0); blur(bloomB,bloomA,0.0,2.2);
-  // wide bloom (1/8 res): soft far glow around the lamp
-  bindTarget(wideA);gl.useProgram(brightP);
-  gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,mainRT.tex);gl.uniform1i(loc(brightP,'uTex'),0);
-  drawFullscreen();
-  blur(wideA,wideB,1.0,0.0); blur(wideB,wideA,0.0,1.0);
-  blur(wideA,wideB,2.0,0.0); blur(wideB,wideA,0.0,2.0);
+  if(lensState.enabled){
+    bindTarget(bloomA);gl.useProgram(brightP);
+    gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,mainRT.tex);gl.uniform1i(loc(brightP,'uTex'),0);
+    drawFullscreen();
+    blur(bloomA,bloomB,1.0,0.0); blur(bloomB,bloomA,0.0,1.0);
+    blur(bloomA,bloomB,2.2,0.0); blur(bloomB,bloomA,0.0,2.2);
+    // wide bloom (1/8 res): soft far glow around the lamp
+    bindTarget(wideA);gl.useProgram(brightP);
+    gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,mainRT.tex);gl.uniform1i(loc(brightP,'uTex'),0);
+    drawFullscreen();
+    blur(wideA,wideB,1.0,0.0); blur(wideB,wideA,0.0,1.0);
+    blur(wideA,wideB,2.0,0.0); blur(wideB,wideA,0.0,2.0);
+    if(lensState.fog>0){
+      bindTarget(lensFogA);gl.useProgram(copyP);
+      gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,mainRT.tex);gl.uniform1i(loc(copyP,'uTex'),0);
+      drawFullscreen();blur(lensFogA,lensFogB,1.3,0.0);blur(lensFogB,lensFogA,0.0,1.3);
+    }
+  }
 
-  // ---- pass 4: composite ----
+  // ---- pass 4: lens surface and composite ----
+  const lensFrame=lensState.enabled&&lensState.drops>0?updateLensWater(t):null;
   bindTarget(null);
   gl.useProgram(compP);
   gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,mainRT.tex);gl.uniform1i(loc(compP,'uScene'),0);
   gl.activeTexture(gl.TEXTURE1);gl.bindTexture(gl.TEXTURE_2D,bloomA.tex);gl.uniform1i(loc(compP,'uBloom'),1);
   gl.activeTexture(gl.TEXTURE2);gl.bindTexture(gl.TEXTURE_2D,wideA.tex);gl.uniform1i(loc(compP,'uBloom2'),2);
   gl.activeTexture(gl.TEXTURE3);gl.bindTexture(gl.TEXTURE_2D,depthRT.tex);gl.uniform1i(loc(compP,'uDepth'),3);
+  gl.activeTexture(gl.TEXTURE4);gl.bindTexture(gl.TEXTURE_2D,lensFogA.tex);gl.uniform1i(loc(compP,'uLensFogTex'),4);
+  gl.activeTexture(gl.TEXTURE5);gl.bindTexture(gl.TEXTURE_2D,lensPSFTex);gl.uniform1i(loc(compP,'uLensPSF'),5);
+  gl.activeTexture(gl.TEXTURE6);gl.bindTexture(gl.TEXTURE_2D,lensTrailRT.tex);gl.uniform1i(loc(compP,'uLensTrail'),6);
+  gl.uniform2f(loc(compP,'uLensTrailTexel'),1/lensTrailRT.w,1/lensTrailRT.h);
+  const lensParticles=new Float32Array(48*4);
+  const lensMotion=new Float32Array(48*4);
+  if(lensFrame)for(let i=0;i<lensFrame.renderDrops.length;i++){
+    const d=lensFrame.renderDrops[i];lensParticles.set([d.x,d.y,d.r,d.phase],4*i);
+    lensMotion.set([d.vx,d.vy,d.stretch,d.wobble],4*i);
+  }
+  gl.uniform1i(loc(compP,'uLensParticleCount'),lensFrame?lensFrame.renderDrops.length:0);
+  gl.uniform4fv(loc(compP,'uLensParticles[0]'),lensParticles);
+  gl.uniform4fv(loc(compP,'uLensMotion[0]'),lensMotion);
+  gl.uniform4fv(loc(compP,'uLensLights[0]'),lensLights);
+  gl.uniform1f(loc(compP,'uLens'),lensState.enabled?1:0);
+  gl.uniform1f(loc(compP,'uLensDrops'),lensState.enabled?lensState.drops:0);
+  gl.uniform1f(loc(compP,'uLensFog'),lensState.enabled?lensState.fog:0);
+  gl.uniform1f(loc(compP,'uCondensation'),lensCondensation.seek(t));
+  gl.uniform1f(loc(compP,'uLensThickness'),.62);
+  // A front-element defocus proxy linked to focus and aperture, in pixels.
+  gl.uniform1f(loc(compP,'uLensBlurPx'),Math.min(5,2.2*optics.aperture*Math.abs(1/.35-1/optics.focus)/(1/.35-1/9)));
+  gl.uniform1f(loc(compP,'uLensDiffraction'),lensState.enabled?lensState.diffraction:0);
+  gl.uniform1f(loc(compP,'uGrime'),surfaceState.grime);
   gl.uniform1f(loc(compP,'uExposure'),1.50);
   gl.uniform1f(loc(compP,'uT'),t);
   gl.uniform2f(loc(compP,'uRes'),W,H);
   gl.uniform3f(loc(compP,'uFlare'),lampUV[0],lampUV[1],GHOST);
-  gl.uniform1f(loc(compP,'uFocus'),9.0);
-  gl.uniform1f(loc(compP,'uDofStrength'),18.0);
+  gl.uniform1f(loc(compP,'uFocus'),optics.focus);
+  gl.uniform1f(loc(compP,'uDofStrength'),forest?4.2:18.0);
   drawFullscreen();
   gl.finish();
-  return {t,drops:COUNT,splashes:NSPL};
+  return {t,drops:COUNT,splashSlots:sprayCount};
 }
 window.renderAt=renderAt;
 const dbgP=program(fsVS,`#version 300 es
 precision highp float;in vec2 vUv;out vec4 o;uniform sampler2D uTex;void main(){vec3 c=texture(uTex,vUv).rgb;o=vec4(pow(c/(1.0+max(c,0.0)),vec3(1./2.2)),1.);}`);
-window.debugRT=(name)=>{const rt=name==='refl'?reflRT:name==='main'?mainRT:name==='bloom'?bloomA:name==='drop'?dropRT:null;bindTarget(null);gl.useProgram(dbgP);gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,rt.tex);gl.uniform1i(loc(dbgP,'uTex'),0);drawFullscreen();gl.finish();};
-window.rain3dInfo={version:42,mode:STORM?'storm':'rain',bg:bgReady?BGNAME:null,drops:COUNT,splashes:NSPL,height:H_TOP,fallSpeed:VFALL,wind:WIND,shutter:SHUTTER,lamp,
+const waveDebug=program(fsVS,`#version 300 es
+precision highp float;
+in vec2 vUv;out vec4 o;uniform highp sampler2D uTex;
+void main(){
+  // 12 x 6.75 m world-space crop. Fetch one texel so interpolation
+  // within a single crest cannot be mistaken for two-wave cancellation.
+  vec2 xz=(vUv-.5)*vec2(12.,6.75)+vec2(0.,6.);
+  vec4 a=texelFetch(uTex,ivec2((xz+vec2(12.,0.))*64.),0);
+  float lost=max(0.,a.w-abs(a.z));
+  vec3 color=a.z>=0.?vec3(.13,.83,.96):vec3(1.,.46,.17);
+  o=vec4(vec3(.025,.055,.09)+color*(1.-exp(-abs(a.z)*1.7))
+    +vec3(.97,.24,.9)*(1.-exp(-lost*2.)),1.);
+}`);
+const waterView=program(fsVS,`#version 300 es
+precision highp float;
+in vec2 vUv;out vec4 o;
+uniform highp sampler2D water,bed;
+uniform bool depthOnly;
+void main(){
+  vec2 uv=(vUv-.5)*vec2(.68,.51)+vec2(.5,.44);
+  float d=texture(bed,uv).x;
+  vec2 state=texture(water,uv).xy;
+  vec3 base=mix(vec3(.04,.16,.22),vec3(.1,.45,.59),d/.032);
+  if(!depthOnly){
+    base*=.55;
+    base+=vec3(.26,.9,1.)*max(0.,state.x)*1.9+vec3(1.,.46,.12)*max(0.,-state.x)*1.9;
+  }
+  o=vec4(d<.002?vec3(.035,.045,.066):base,1.);
+}`);
+window.debugRT=(name)=>{
+  if(pool&&(name==='pool'||name==='depth')){
+    bindTarget(null);gl.useProgram(waterView);
+    gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,pool.surface.tex);gl.uniform1i(loc(waterView,'water'),0);
+    gl.activeTexture(gl.TEXTURE1);gl.bindTexture(gl.TEXTURE_2D,pool.bed.tex);gl.uniform1i(loc(waterView,'bed'),1);
+    gl.uniform1i(loc(waterView,'depthOnly'),name==='depth');drawFullscreen();return;
+  }
+  if(name==='wave'){
+    bindTarget(null);gl.useProgram(waveDebug);gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D,rippleRT.tex);gl.uniform1i(loc(waveDebug,'uTex'),0);drawFullscreen();return;
+  }
+  const rt=name==='refl'?reflRT:name==='main'?mainRT:name==='bloom'?bloomA:name==='drop'?dropRT:null;bindTarget(null);gl.useProgram(dbgP);gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,rt.tex);gl.uniform1i(loc(dbgP,'uTex'),0);drawFullscreen();gl.finish();};
+window.rainWaterMM3=()=>waterBudget.read(particleSolver.committedBeads);
+window.rainPollutionUg=()=>pollution.read(particleSolver.committedIndex,surfaceState.grime);
+window.rain3dInfo={version:68,weather:weather.name,camera:{eye,fov},optics,densityGrid:rainVolume?[64,32,64]:null,secondaryWaves,poolWaves,interference,deformation,attitude,dropShape,coupling,boundary,fluidGrid:fluid?.dims,nonlinear,spatial,oldStyle,dropSamples:DROP_SAMPLES,mode:weather.name,bg:bgReady?BGNAME:null,drops:COUNT,splashSlots:sprayCount,height:H_TOP,fallSpeed:terminal[meshStart],diameters,terminal,wind:WIND,shutter:SHUTTER,lamp,
   nearDrops:NEAR,dropMeshTriangles:dropMeshIdx.length/3,dropMSAA:DROP_MSAA,
-  passes:['reflection(640x360)','main HDR(1280x720)+depth MRT','near 3D water mesh drops: refraction+reflection+GGX(1280x720)','bloom(320x180)+wide bloom(160x90)','composite(DoF+bloom+grade)']};
+  passes:[...(scattering?['volume scattering x'+optics.orders]:[]),'reflection(640x360)','main HDR(1280x720)+depth MRT','near 3D water mesh drops: refraction+reflection+GGX(1280x720)','bloom(320x180)+wide bloom(160x90)','composite(DoF+bloom+grade)']};
 renderAt(0);
+const lensEnabled=document.getElementById('lens-enabled');
+const lensDrops=document.getElementById('lens-drops');
+const lensFog=document.getElementById('lens-fog');
+const weatherGrime=document.getElementById('weather-grime');weatherGrime.value=surfaceState.grime;
+weatherGrime.addEventListener('input',()=>{surfaceState.grime=+weatherGrime.value;renderAt(lastRenderTime);});
+const farRainControl=document.getElementById('weather-far-rain');farRainControl.value=surfaceState.farRain;
+farRainControl.addEventListener('input',()=>{surfaceState.farRain=+farRainControl.value;renderAt(lastRenderTime);});
+lensEnabled.checked=lensState.enabled;lensDrops.value=lensState.drops;lensFog.value=lensState.fog;
+function updateLensControls(){
+  lensState.enabled=lensEnabled.checked;lensState.drops=+lensDrops.value;lensState.fog=+lensFog.value;
+  lensDrops.disabled=lensFog.disabled=!lensState.enabled;
+  renderAt(lastRenderTime);
+}
+lensEnabled.addEventListener('change',updateLensControls);
+lensDrops.addEventListener('input',updateLensControls);lensFog.addEventListener('input',updateLensControls);
+lensDrops.disabled=lensFog.disabled=!lensState.enabled;
+const lensPlay=document.getElementById('lens-play');
+let playing=false,playPrevious=null;
+const soundToggle=document.getElementById('sound-enabled');
+let audioCtx,sendSound;
+async function syncAudio(){
+  if(!playing||!soundToggle.checked){if(audioCtx)await audioCtx.suspend();return;}
+  try{
+    if(!audioCtx){
+      audioCtx=new AudioContext({sampleRate:48000});
+      sendSound=await startForestAudio(audioCtx);
+    }
+    if(playing&&soundToggle.checked)await audioCtx.resume();
+    else await audioCtx.suspend();
+  }catch(e){console.error(e);soundToggle.checked=false;await audioCtx?.close();audioCtx=null;}
+}
+soundToggle.onchange=syncAudio;
+function playFrame(now){
+  if(!playing)return;
+  if(playPrevious!==null)renderAt(lastRenderTime+Math.min(.1,(now-playPrevious)/1000));
+  if(soundToggle.checked&&sendSound&&playPrevious!==null)
+    sendSound(lastRenderTime,Math.min(.1,(now-playPrevious)/1000));
+  playPrevious=now;requestAnimationFrame(playFrame);
+}
+lensPlay.addEventListener('click',()=>{
+  playing=!playing;syncAudio();playPrevious=null;lensPlay.textContent=playing?'一時停止':'再生';
+  if(playing)requestAnimationFrame(playFrame);
+});
+if(physicsOptions.get('controls')==='0')document.getElementById('lens-controls').hidden=true;
+if(new URLSearchParams(location.search).has('debug')){
+  const script=document.createElement('script');
+  script.src='rain-motion-debug.js';
+  document.body.appendChild(script);
+}
 </script>

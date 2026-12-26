@@ -1,0 +1,10 @@
+from pathlib import Path
+from playwright.sync_api import sync_playwright
+url=Path('docs/3d-research/rain3d-proto.html').resolve().as_uri()+'?mode=storm'
+with sync_playwright() as p:
+ b=p.chromium.launch(executable_path=p.chromium.executable_path,args=['--enable-unsafe-swiftshader','--ignore-gpu-blocklist'])
+ t=b.new_page();t.goto(url,timeout=120000)
+ r=t.evaluate('''()=>{const cells=Uint8Array.from({length:16384},(_,i)=>i%7===0?1:0),packed=rainPackOccupancy(cells);const tex=gl.createTexture();gl.activeTexture(gl.TEXTURE11);gl.bindTexture(gl.TEXTURE_2D,tex);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.NEAREST);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.NEAREST);gl.texImage2D(gl.TEXTURE_2D,0,gl.R32UI,32,16,0,gl.RED_INTEGER,gl.UNSIGNED_INT,packed);const vs=`#version 300 es
+precision highp float;precision highp usampler2D;uniform highp usampler2D occupancy;out float value;void main(){int i=gl_VertexID;uint bits=texelFetch(occupancy,ivec2((i>>5)%32,(i>>5)/32),0).r;value=float((bits>>uint(i&31))&1u);gl_Position=vec4(0);}`;let p=gl.createProgram();gl.attachShader(p,compile(gl.VERTEX_SHADER,vs));gl.attachShader(p,compile(gl.FRAGMENT_SHADER,`#version 300 es
+precision highp float;out vec4 o;void main(){o=vec4(0);}`));gl.transformFeedbackVaryings(p,['value'],gl.INTERLEAVED_ATTRIBS);gl.linkProgram(p);if(!gl.getProgramParameter(p,gl.LINK_STATUS))throw Error(gl.getProgramInfoLog(p));gl.useProgram(p);gl.uniform1i(gl.getUniformLocation(p,'occupancy'),11);let buffer=gl.createBuffer();gl.bindBuffer(gl.TRANSFORM_FEEDBACK_BUFFER,buffer);gl.bufferData(gl.TRANSFORM_FEEDBACK_BUFFER,16384*4,gl.DYNAMIC_READ);gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER,0,buffer);gl.enable(gl.RASTERIZER_DISCARD);gl.beginTransformFeedback(gl.POINTS);gl.drawArrays(gl.POINTS,0,16384);gl.endTransformFeedback();gl.disable(gl.RASTERIZER_DISCARD);let out=new Float32Array(16384);gl.getBufferSubData(gl.TRANSFORM_FEEDBACK_BUFFER,0,out);let diff=0;for(let i=0;i<out.length;i++)diff+=out[i]!==cells[i];let error=gl.getError();gl.deleteBuffer(buffer);gl.deleteTexture(tex);gl.deleteProgram(p);return {diff,error}}''')
+ print(r);assert r=={'diff':0,'error':0}
