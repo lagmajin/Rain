@@ -3,6 +3,7 @@ import json, subprocess, argparse
 from pathlib import Path
 from collections import defaultdict
 import cv2 as cv
+from lightning_thermal import fractions, solve
 import numpy as np
 from lightning_attachment import stroke_distances, simulate
 
@@ -60,16 +61,37 @@ def render(data,out):
         k=max(1,int(s/4))
         small=cv.resize(img,(W//k,H//k),interpolation=cv.INTER_AREA) if k>1 else img
         return cv.resize(cv.GaussianBlur(small,(0,0),s/k),(W,H))
-    def frame(progress,t,repeat=False):
+    distances=stroke_distances(data)
+    weights=fractions(data)
+    unique,lookup=np.unique(weights,return_inverse=True)
+    lookup=lookup.ravel()
+    states=solve(30000*unique,.01*np.maximum(unique,.002)**.45)
+    second=solve(np.array([15000.]),.009)
+    leader=solve(np.array([500.]),.001,duration=100,rise=.45,tail=5)
+    np.savez_compressed(out.with_suffix('.npz'),edge_class=lookup,time_us=states[0],
+                        current_A=states[1],temperature_K=states[2],
+                        sigma_S_m=states[3],relative_light=states[4])
+    print('peak I,T,sigma,light',*[x.max() for x in states[1:]])
+    def frame(progress,t,repeat=False,integrate=False):
         field=np.zeros((H*2,W*2),np.float32)
         for path,start,dep,i,gain in lines:
             if i>=progress or (repeat and dep):continue
             age=t-start
-            v=.34*gain*np.exp(-max(0,progress-i-1)/95)*np.exp(-max(t,0)/22)
-            if age>0:
-                power=(1-np.exp(-age/1.4))*np.exp(-age/41)
-                v+=power*(17 if not dep else 2.8*np.exp(-dep/4)*gain)
+            v=0.
+            if not integrate:
+                local=(progress-i-1)*.7+t
+                v=14*gain*np.interp(local,leader[0],leader[4][:,0],right=0)
+            if np.isfinite(start):
+                curve=second[4][:,0] if repeat else states[4][:,lookup[i]]
+                if integrate:
+                    v=18*.1*curve.sum()/40
+                elif age>0:
+                    v+=18*np.interp(age,states[0],curve,right=0)
             if v>.0004:cv.polylines(field,[path],False,float(v),2 if not dep else 1)
+            if not integrate and v>.0004 and progress<len(lines) and local<6:
+                # Display unresolved leader tips at their growth endpoint.
+                end=path[0] if tuple(data['edges'][i]['a']) in distances and distances[tuple(data['edges'][i]['a'])]>distances[tuple(data['edges'][i]['b'])] else path[-1]
+                cv.circle(field,tuple(end),3,float(4*v),-1)
         core=cv.resize(field,(W,H),interpolation=cv.INTER_AREA)
         diffuse=blur(core,88)*(.45+cloud*4.2)*np.maximum(.2,1+noise*.8)
         beam=core*trans + blur(core*(1-trans),12)*.28
@@ -82,7 +104,7 @@ def render(data,out):
         ff.stdin.write(im.tobytes()*n)
     N=len(lines)
     emit(blank,30)
-    emit(frame(N,39));emit(blank);emit(frame(N,53,True));emit(blank,47)
+    emit(frame(N,0,integrate=True));emit(blank);emit(frame(N,0,True,True));emit(blank,47)
     for f in range(120):emit(frame(int((N-1)*((f+1)/120)),0))
     for t in np.r_[np.linspace(.2,34,40),np.geomspace(35,370,50)]:emit(frame(N,t))
     emit(blank,10)
@@ -93,8 +115,9 @@ def render(data,out):
 if __name__=='__main__':
     parser=argparse.ArgumentParser()
     parser.add_argument('--input',type=Path,default=Path('preview/lightning-return.json'))
-    parser.add_argument('--output',type=Path,default=Path('preview/flash.mp4'))
+    parser.add_argument('--output',type=Path,default=Path('preview/thermal.mp4'))
     args=parser.parse_args()
     args.output.parent.mkdir(exist_ok=True,parents=True)
     render(json.loads(args.input.read_text()) if args.input.exists() else simulate(),args.output)
+
 
