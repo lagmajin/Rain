@@ -23,3 +23,34 @@ for(const vx of [-8,8]){
   assert(onlyGrass.counts.grass>0 && !onlyGrass.counts.leaf && !onlyGrass.counts.twig && !onlyGrass.counts.fleck);
 }
 console.log('wind-only fragments: both directions, types, replay, off passed');
+
+const {createFragmentDynamics,fragmentTypes}=require('./wind-fragments.js');
+function setup(obstacles=[],depth=0){
+  return createFragmentDynamics({mulberry,obstacles,supply:particles=>particles.map(
+    ()=>({air:[-7,0,0],bed:.03,depth,current:[-.15,.02]}))});
+}
+const flow=setup();
+const film=flow.spawn('film',0,2,3,0,0,0,42);
+const tin=flow.spawn('can',0,2,3,0,0,0,42);
+flow.step(0,1/30);
+assert(film.vx<tin.vx && tin.mass>film.mass);
+const trunk=setup([{trunk:true,x:0,z:3,h:6,r:.21}]);
+trunk.spawn('leaf',.31,1,3,-7,0,0,11);
+trunk.step(0,1/30);
+assert(trunk.stats.tree>0);
+const wall=setup([{min:[-.1,0,2],max:[.1,3,4]}]);
+wall.spawn('paper',.23,1,3,-7,0,0,31);
+wall.step(0,1/30);
+assert(wall.stats.wall>0);
+const wet=setup([],.02);
+for(const kind of Object.keys(fragmentTypes))wet.spawn(kind,0,.06,3,0,-1,0,9);
+for(let i=0;i<30;i++)wet.step(i/30,1/30);
+assert(wet.stats.water>=11 && wet.stats.ground>0 && wet.stats.drift>1);
+const snap=wet.snapshot();
+wet.step(1,1/30);
+const after=wet.sample(1);
+assert(after.data.every(Number.isFinite));
+wet.restore(snap);
+wet.step(1,1/30);
+assert.deepEqual(wet.sample(1),after);
+console.log('mass, trunk, wall, puddle drift, deposition and replay passed');

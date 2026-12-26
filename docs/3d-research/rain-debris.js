@@ -110,3 +110,64 @@ function createFragmentView({gl,program,emitter}){
     gl.bindVertexArray(null);gl.disable(gl.DEPTH_TEST);
   },get count(){return Object.values(counts).reduce((a,b)=>a+b,0);},get counts(){return {...counts};}};
 }
+
+// Gather only occupied particle locations, not an entire wind volume.
+// One RGBA32F row for local air and water depth, one for surface velocity
+// and terrain. The last columns also carry animated trunk displacement.
+function createFragmentSampler({gl,program,makeRT,fluid,pool,ground,soil,branches,trunks}){
+  const limit=96,rt=makeRT(limit,2,false,true),vao=gl.createVertexArray();
+  const xyz=new Float32Array(limit*3),pixels=new Float32Array(limit*8);
+  const gather=program(`#version 300 es
+void main(){
+  vec2 v=vec2((gl_VertexID<<1)&2,gl_VertexID&2);
+  gl_Position=vec4(v*2.-1.,0.,1.);
+}`,`#version 300 es
+precision highp float;
+precision highp sampler2D;
+${fluid.sampleGLSL}
+uniform vec3 particle[${limit}];
+uniform sampler2D waterBed,terrain,branchState;
+out vec4 sampleValue;
+void main(){
+  int i=int(gl_FragCoord.x);
+  vec3 p=particle[i];
+  vec2 uv=(p.xz-vec2(-8.,1.))/vec2(16.,12.);
+  bool inside=all(greaterThanEqual(uv,vec2(0.)))&&all(lessThan(uv,vec2(1.)));
+  if(gl_FragCoord.y<1.){
+    float water=${pool?'inside?texture(waterBed,uv).r:0.':'0.'};
+    sampleValue=vec4(windFluctuation(p),water);
+  }else{
+    vec2 flow=windFluctuation(vec3(p.x,.45,p.z)).xz;
+    flow*=.026/(1.+.061*length(flow));
+    float base=${soil?'inside?texture(terrain,uv).g:0.':'0.'};
+    float sway=0.;
+    ${branches?`if(i<${trunks.length*2})sway=texelFetch(branchState,ivec2(i/2,0),0)[i%2];`:''}
+    sampleValue=vec4(flow,base,sway);
+  }
+}`);
+  function texture(name,unit,tex){
+    gl.activeTexture(gl.TEXTURE0+unit);gl.bindTexture(gl.TEXTURE_2D,tex);
+    gl.uniform1i(gl.getUniformLocation(gather,name),unit);
+  }
+  return bodies=>{
+    if(bodies.length>limit)throw RangeError('fragment gather capacity');
+    bodies.forEach((p,i)=>xyz.set([p.x,p.y,p.z],i*3));
+    gl.disable(gl.RASTERIZER_DISCARD);gl.disable(gl.BLEND);gl.disable(gl.DEPTH_TEST);
+    gl.bindVertexArray(vao);gl.useProgram(gather);fluid.bind(gather);
+    if(pool)texture('waterBed',1,pool.bed.tex);
+    if(soil)texture('terrain',2,ground);
+    if(branches)branches.bind(gather);
+    gl.uniform3fv(gl.getUniformLocation(gather,'particle[0]'),xyz);
+    const width=Math.max(bodies.length,2*trunks.length);
+    gl.bindFramebuffer(gl.FRAMEBUFFER,rt.fbo);gl.viewport(0,0,width,2);
+    gl.drawArrays(gl.TRIANGLES,0,3);
+    gl.readPixels(0,0,width,2,gl.RGBA,gl.FLOAT,pixels);
+    gl.bindFramebuffer(gl.FRAMEBUFFER,null);gl.enable(gl.RASTERIZER_DISCARD);
+    gl.activeTexture(gl.TEXTURE0);
+    trunks.forEach((o,j)=>{o.swayX=pixels[4*width+8*j+3];o.swayZ=pixels[4*width+8*j+7];});
+    return bodies.map((p,i)=>{
+      const j=i*4,k=j+width*4;
+      return {air:pixels.subarray(j,j+3),depth:pixels[j+3],current:pixels.subarray(k,k+2),bed:pixels[k+2]};
+    });
+  };
+}

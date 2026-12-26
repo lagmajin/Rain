@@ -27,6 +27,7 @@ html,body{margin:0;background:#000}canvas{display:block}
 <script src="rain-lens-water.js"></script>
 <script src="rain-outdoor.js"></script>
 <script src="rain-sound.js"></script>
+<script src="wind-fragments.js"></script>
 <script src="rain-debris.js"></script>
 <script src="rain-litter.js"></script>
 <script src="rain-pines.js"></script>
@@ -77,7 +78,7 @@ const groundInput=window.rainGroundGeometry || classifiedScene?.ground;
 // procedural wet-road fallback; explicitly supplied ground keeps its old mask.
 const groundFallback=!!classifiedScene?.ground && !window.rainGroundGeometry;
 let groundDepthTexture=null;
-let groundHeightSamples=null;
+let groundHeightSamples=null,fragmentDepths=null;
 let groundCoverage=null;
 const naturalSoil=!groundInput&&pineParams.get('bg')==='misty_pines'&&pineParams.get('soil')!=='0';
 if(groundInput||naturalSoil){
@@ -86,6 +87,7 @@ if(groundInput||naturalSoil){
   const depths=rainGroundDepressions(heights,128,96);
   groundCoverage=Array.from(heights).filter(Number.isFinite).length/heights.length;
   if(groundFallback)for(let i=0;i<depths.length;i++)if(!Number.isFinite(heights[i]))depths[i]=-1;
+  fragmentDepths=depths;
   groundDepthTexture=gl.createTexture();
   gl.bindTexture(gl.TEXTURE_2D,groundDepthTexture);
   gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.NEAREST);
@@ -590,6 +592,21 @@ void main(){
       float shore=1.-smoothstep(4.8,8.5,dist);
       float margin=(n(hit.xz*19.+.36*mslope)-.5)*.006+.004*(grain-.5);
       float water=smoothstep(.001,.011,terrainDepth+margin);
+      ${pineScene?`
+      // Keep the physical ground under the roots even where the panorama
+      // still depicts distant trunks. Blend back through an uneven treeline.
+      float floorMask=smoothstep(5.1,6.7,dist)*(1.-smoothstep(8.3,12.,dist+1.35*(grain-.5)));
+      vec3 soilRGB=vec3(.013,.019,.021)*(.57+.86*sTone)*ambient;
+      floorRGB=mix(floorRGB,soilRGB,floorMask);
+      float shade=0.;
+      ${pineRoots.map(([x,z,h,r])=>`{
+        vec2 offset=hit.xz-vec2(${x.toFixed(3)},${z.toFixed(3)});
+        float d2=dot(offset,offset)/${(r*r).toFixed(5)};
+        shade=max(shade,.53*exp(-d2*.18)+.23*exp(-d2*.042));
+      }`).join('')}
+      floorRGB*=1.-shade;
+      col*=1.-.74*shade;
+      `:''}
       floorRGB*=mix(1.,reliefLight,shore);
       col=mix(floorRGB*(.78+.38*grain),col,shore*(.06+.88*water));
       `:`
@@ -1204,6 +1221,36 @@ const stones=pineMesh&&naturalSoil?pineStones(groundHeightSamples):null;
 const lensTracker=createLensTracker({camera,aspect:W/H,precipitation,weather,forcing,
   distance:setting('glassDistance',.12,.04,.25)});
 window.rainLensHits=lensTracker.events;
+const debrisAmount=setting('debris',forest?1:.65,0,2);
+const biome=physicsOptions.get('debrisPreset')||(forest?'forest':'urban');
+const fragmentKinds=physicsOptions.has('debrisKinds')
+  ?physicsOptions.get('debrisKinds').split(',').filter(k=>Object.hasOwn(fragmentTypes,k))
+  :fragmentPresets[biome]||fragmentPresets.urban;
+const debrisSeed=setting('debrisSeed',19341,0,2147483647);
+function makeFragments(){
+  const options={mulberry,amount:debrisAmount,shutter:SHUTTER,kinds:fragmentKinds,seed:debrisSeed};
+  const gust=t=>STORM?squall(t):{speed:0,travel:0};
+  const trunks=pineMesh?pineRoots.map(([x,z,h,r])=>({x,z,h,r,trunk:true})):[];
+  const supply=fluid?createFragmentSampler({gl,program,makeRT,fluid,pool,ground:groundDepthTexture,
+    soil:naturalSoil,branches:windModel.branches,trunks}):(bodies,t)=>bodies.map(p=>{
+      const i=Math.floor((p.z-1)*8)*128+Math.floor((p.x+8)*8);
+      const inside=Math.abs(p.x)<8&&p.z>=1&&p.z<13;
+      return {air:[WIND[0]-gust(t).speed,0,WIND[2]],current:[0,0],
+              bed:inside&&naturalSoil?groundHeightSamples[i]:0,
+              depth:inside&&fragmentDepths?Math.max(0,fragmentDepths[i]):0};
+    });
+  const system=createFragmentDynamics({...options,supply,
+    obstacles:[...trunks,...(sceneGeometry||[]).filter(b=>!b.trunk)],
+    source(t,r){
+      const vx=WIND[0]-gust(t).speed,speed=Math.abs(vx),z=1.55+5.7*r();
+      const x=-Math.sign(vx)*(.84*z+.45);
+      return {rate:.65+.72*Math.max(0,speed-1.5),pos:[x,.35+2.5*r(),z],
+        velocity:[vx*(.55+.44*r()),r()*1.6-.18,WIND[2]+r()-.5]};
+    }});
+  windModel.fragments=system;
+  return system;
+}
+const windDebris=debrisAmount?createFragmentView({gl,program,emitter:makeFragments()}):null;
 const particleSolver=createRainfall({lensTracker,
   gpu,weather,precipitation,windModel,forcing,waterModel,physicsOptions,
   H_TOP,baseBuf,paramBuf,sprayCount,spatial,eddyScale,airScale,
@@ -1402,7 +1449,7 @@ window.rainLightning=lightning;
 const trees=!!pineMesh;
 const sceneView=physicsOptions.get('showmesh')==='1'
   ? createRainSceneView(gl,program,trees?[...(sceneMeshes||[]),pineMesh,...(stones?[stones]:[])]:sceneMeshes,[mainRT,reflRT],{
-      surfaceGLSL,mist:windModel.mist,lightning,treeFlow:trees?flowGLSL:'',bindTree:trees?p=>{fluid.bind(p);windModel.branches.bind(p);}:null,
+      surfaceGLSL,mist:windModel.mist,lightning,soil:trees&&naturalSoil?groundDepthTexture:null,treeFlow:trees?flowGLSL:'',bindTree:trees?p=>{fluid.bind(p);windModel.branches.bind(p);}:null,
       micro:setting('micro',1,0,2),curtainGLSL:rainVolume?curtainGLSL:'',
       bindDensity:rainVolume?bindGusts:null}) : null;
 const lensWater=createLensWater({aspect:W/H,initial:[],births:false,
@@ -1422,17 +1469,6 @@ function updateLensWater(t){
   const state=lensWater.seek(Math.max(0,t));lensTrailRenderer.draw(state.trails);
   return state;
 }
-const debrisAmount=setting("debris",forest?1:0,0,2);
-const fragmentKinds=(physicsOptions.get('debrisKinds')??'grass,leaf,twig,fleck')
-  .split(',').filter(k=>['grass','leaf','twig','fleck'].includes(k));
-const windDebris=debrisAmount?createFragmentView({gl,program,emitter:createWindFragments({
-  mulberry,amount:debrisAmount,shutter:SHUTTER,kinds:fragmentKinds,
-  seed:setting('debrisSeed',19341,0,2147483647),
-  windAt(t){
-    const gust=STORM?squall(t):{speed:0,travel:0};
-    return {vx:WIND[0]-gust.speed,vz:WIND[2],x:WIND[0]*t-gust.travel,z:WIND[2]*t};
-  }
-})}):null;
 let lastRenderTime=0;
 function renderAt(t,scatterPass=scattering){
   lastRenderTime=t;

@@ -396,6 +396,7 @@ void main(){
   }
   function advanceWind(){
     const wind=driveWind(tick);windModel.mist?.step(tick/stepHz,wind,buffers[index]);windModel.branches?.step();
+    windModel.fragments?.step(tick/stepHz,1/fluid.hz);
     gl.bindVertexArray(vao);gl.useProgram(program);
     fluid.bind(program);
   }
@@ -415,6 +416,7 @@ void main(){
       copy(entry.particles,buffers[index]);copy(entry.spray,spray[index],sprayBytes);
       if(fluid)fluid.restore(entry.wind);
       windModel.mist?.restore(entry.mist);rainVolume?.restore(entry.density);windModel.branches?.restore(entry.branches);
+      windModel.fragments?.restore(entry.fragments);
       if(pool)pool.restore(entry.pool);waterBudget.restore(entry.volume);pollution.restore(entry.pollution,index);
       // Pool wind reconstruction uses a fullscreen shader during restore.
       gl.bindVertexArray(vao);gl.useProgram(program);
@@ -425,6 +427,7 @@ void main(){
       advance(1-index,1/stepHz);index=1-index;tick++;
       batch?.record(buffers[index],tick,tick===goal);
       if(fluid && tick%(stepHz/fluid.hz)===0)advanceWind();
+      if(!fluid&&tick%(stepHz/30)===0)windModel.fragments?.step(tick/stepHz,1/30);
       if(pool&&tick%2===0){
         pool.step(tick/stepHz,buffers[index],spray[index],(tick-2)/stepHz);
         gl.bindVertexArray(vao);gl.useProgram(program);
@@ -440,7 +443,7 @@ void main(){
         }
         const snapshot=alloc();copy(buffers[index],snapshot);const spraySnapshot=alloc(sprayBytes);
         copy(spray[index],spraySnapshot,sprayBytes);
-        snapshots.set(tick,{mist:windModel.mist?.snapshot(),particles:snapshot,spray:spraySnapshot,volume:waterBudget.snapshot(),pollution:pollution.snapshot(index),branches:windModel.branches?.snapshot(),density:rainVolume?.snapshot(),wind:fluid?.snapshot(),pool:pool?.snapshot()});
+        snapshots.set(tick,{fragments:windModel.fragments?.snapshot(),mist:windModel.mist?.snapshot(),particles:snapshot,spray:spraySnapshot,volume:waterBudget.snapshot(),pollution:pollution.snapshot(index),branches:windModel.branches?.snapshot(),density:rainVolume?.snapshot(),wind:fluid?.snapshot(),pool:pool?.snapshot()});
       }
     }
     const frac=t-tick/stepHz;

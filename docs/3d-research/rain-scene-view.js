@@ -1,6 +1,6 @@
 // Optional diagnostic rendering of the same world-space triangle soup used by
 // the wind and rain boundary. This is not a replacement for scene materials.
-function createRainSceneView(gl, program, meshes, targets, {surfaceGLSL='',mist=null,lightning=null,micro=0,curtainGLSL='',bindDensity=null,treeFlow="",bindTree=null}={}) {
+function createRainSceneView(gl, program, meshes, targets, {surfaceGLSL='',mist=null,lightning=null,micro=0,curtainGLSL='',bindDensity=null,treeFlow="",bindTree=null,soil=null}={}) {
   if (!meshes?.length) return null;
   const vertex = `#version 300 es
 precision highp float;
@@ -38,6 +38,7 @@ ${curtainGLSL}
 in vec3 world,vertexAlbedo;
 in vec2 vertexUv;
 uniform vec3 camera,lamp,wind;
+${soil?'uniform highp sampler2D soilHeight;':''}
 ${surfaceGLSL}
 uniform float time,microStrength;
 uniform sampler2D albedoTexture,normalTexture,armTexture;
@@ -55,6 +56,10 @@ float smoothNoise(vec3 p){
 }
 void main(){
   if(world.y<0.) discard;
+  ${soil?`
+  vec2 landUV=(world.xz-vec2(-8.,1.))/vec2(16.,12.);
+  vec2 bed=texture(soilHeight,landUV).rg;
+  if(world.y<bed.g+bed.r)discard;`:''}
   vec3 dpdx=dFdx(world),dpdy=dFdy(world);
   vec3 n=normalize(cross(dpdx,dpdy));
   if(useNormal){
@@ -115,6 +120,16 @@ void main(){
     }
     scene=scene*trans+inScatter*${treeFlow?".62":"1."};
   }
+  ${soil?`
+  // Cool skylight veil, with wet bark darkened at the ground contact.
+  float contact=1.-smoothstep(.0,.27,world.y-bed.g);
+  float haze=1.-exp(-.019*distanceToEye);
+  scene=mix(scene*(1.-.36*contact),vec3(.071,.104,.14),haze*(1.-.35*contact));
+  // Approximate the same flash scattering integrated along background rays.
+  vec3 mid=.5*(camera+world),flashRay=uLightningPos-mid;
+  float flashWeight=uLightning*min(16.,distanceToEye)*exp(-max(0.,mid.y)*.13)
+                    / (1.+.018*dot(flashRay,flashRay));
+  scene+=.13*vec3(.09,.12,.17)*flashWeight;`:''}
   color=vec4(${mist?'throughMist(scene,camera,normalize(world-camera),distanceToEye)':'scene'},1.);
   depth=vec4(distanceToEye,0.,0.,1.);
 }`;
@@ -218,6 +233,10 @@ void main(){
     gl.uniform1f(gl.getUniformLocation(p,'microStrength'),micro);
     gl.uniform1i(gl.getUniformLocation(p,'albedoTexture'),12);
     gl.uniform1i(gl.getUniformLocation(p,'normalTexture'),13);gl.uniform1i(gl.getUniformLocation(p,'armTexture'),14);
+    if(soil){
+      gl.activeTexture(gl.TEXTURE10);gl.bindTexture(gl.TEXTURE_2D,soil);
+      gl.uniform1i(gl.getUniformLocation(p,'soilHeight'),10);
+    }
     if(bindTree)bindTree(p);
     if(bindDensity)bindDensity(p,time);
     for(const entry of entries){

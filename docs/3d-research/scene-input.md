@@ -100,10 +100,15 @@ check_mist.py は巻き戻しと、発生源を止めて速度場を固定した
 
     python docs/3d-research/capture_mesh_scene.py preview/pines.json preview/gustbits.mp4 --background misty_pines --mode storm --sound --seconds 6 --fps 30 --debris 1.3
 
-pines.json は空配列。URL の debris または録画の --debris は0〜2。森の既定は雨量に関係なく1、他は0。0で停止。
-種類は debrisKinds=grass,leaf,twig,fleck または --debris-kinds grass leaf twig fleck で指定する。順に切れた草、葉の破片、小枝、微細な小片。debrisSeed または --debris-seed で飛来物だけのシードを変更できる。
+pines.json は空配列。URL の debris または録画の --debris は0〜2。森の既定は1、その他は0.65。0で停止。
+debrisPreset または --debris-preset に forest / urban を指定できる。背景からの既定の選択を上書きする。debrisSeed または --debris-seed は飛来物だけのシード。種類を直接選ぶなら debrisKinds=leaf,film,receipt または --debris-kinds leaf film receipt を使う。
 
-rain-debris.js の createWindFragments は雨や WebGL から独立して動く。windAt(t) には水平速度 vx,vz（m/s）とその時間積分 x,z（m）を渡す。sample(t) が形状と種類別の個数を返す。描画側は露光中18時点を合成する。森では突風の速度と移動距離を共有する。飛来物の流体格子の直接積分、衝突、着地後の堆積は扱わない。水や汚れの収支に含めない。node check_fragments.js で無降雨の動作を検査できる。
+- 森には grass（切れた草）、leaf（葉）、twig（小枝）、bark（樹皮）、seed（種子）、fleck（細片）がある。
+- 都市には paper（紙）、receipt（レシート）、film（薄いフィルム）、wrapper（包装材）、carton（厚紙）、can（空き缶）に加えて葉や細片が混じる。
+
+wind-fragments.js の createFragmentDynamics は雨や WebGL から独立して動く。source で発生位置と初速、supply で各物体の位置の風速 air、地面の高さ bed、水深 depth、表層速度 current を供給する。単位は m と s。step(t,dt) で固定刻みの更新、sample(t) で現在の描画形状を取得する。巻き戻しには snapshot / restore を使う。node check_fragments.js で風だけのテストを実行できる。
+
+シーンでは30 Hzの風の更新ごとに、各片の位置で3D格子を補間して読み戻す。飛行中は相対風と投影面積に応じた抗力、回転、重力を近似する。衝突は移動量に応じて細分し、揺れる幹の断面と建物の境界箱、地面を調べる。個々の葉や枝との衝突は扱わない。森の地形は高さと水深、都市の手続き的な路面は平面と水深を参照する。着水した浮遊物は水面モデルと同じ地上45 cmの風から推定した表層流に追従する。空き缶は浮かない設定。材料値、寿命、浮力は映像向けの仮定で、流体への反作用や水量・汚れの移動は含まない。3D流体を切った場合は平均風と突風のみを使う。旧 createWindFragments は互換用の解析的な描画モデル。
 
 ## 水面の風
 

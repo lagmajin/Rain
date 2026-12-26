@@ -21,7 +21,9 @@ def main():
     ap.add_argument('--legacy-acoustics',action='store_true',help='use edge approximation and up to two reflections')
     ap.add_argument('--first-order',action='store_true',help='disable double reflections and edge diffraction')
     ap.add_argument('--no-reflections',action='store_true',help='omit reflected sound paths only')
-    ap.add_argument('--debris-kinds',nargs='+',choices=['grass','leaf','twig','fleck'])
+    ap.add_argument('--debris-preset',choices=['forest','urban'])
+    ap.add_argument('--debris-kinds',nargs='+',choices=['grass','leaf','twig','fleck','seed','bark',
+                    'paper','receipt','carton','film','wrapper','can'])
     ap.add_argument('--debris-seed',type=int,default=19341)
     ap.add_argument('--no-pool-wind',action='store_true')
     ap.add_argument('--debris',type=float,help='windborne debris, 0 to 2')
@@ -90,6 +92,8 @@ def main():
         params['autoground'] = 1
     if args.no_pool_wind:
         params['poolWind']=0
+    if args.debris_preset:
+        params['debrisPreset']=args.debris_preset
     if args.debris_kinds:
         params['debrisKinds']=','.join(args.debris_kinds)
     params['debrisSeed']=args.debris_seed
@@ -185,6 +189,7 @@ def main():
             print('Pollution (µg):', page.evaluate('rainPollutionUg()'), flush=True)
             if args.field_probe:
                 probe.finish(page,args.output)
+            print('Fragments:',page.evaluate('windModel.fragments?.stats'),flush=True)
             print('Water (mm³):', page.evaluate('rainWaterMM3()'), flush=True)
         finally:
             encoder.stdin.close()

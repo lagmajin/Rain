@@ -1,5 +1,5 @@
 // Seeded conifers, with flexibility increasing along each attached shoot.
-const pineRoots=[[-3.15,4.7,9,.19],[4.65,6,10,.24],[-5,10,11,.22],[2.8,10,9,.15]];
+const pineRoots=[[-3.15,4.7,9,.19],[4.65,6,10,.24],[-2.75,7.35,11,.22],[1.35,7.15,9,.15]];
 // One occupied wind cell per trunk. Avoid doubling its width at grid seams.
 function pineBlocks(){
   return pineRoots.map(([x,z,h])=>({trunk:true,min:[x,0,z],max:[x+.001,h,z+.001]}));
@@ -36,6 +36,18 @@ function rainPines(){
       const lo=levels[i-1],hi=levels[i];
       limb(trunk(lo),trunk(hi),width(lo),width(hi),0,0,18);
     }
+    // Buttresses descend into the height field. Keep their RNG separate
+    // so changing root detail cannot reseed the canopy.
+    const saved=seed;
+    for(let j=0;j<6;j++){
+      const a=j*2.39996+.22*tree+.36*rand(),dx=Math.cos(a),dz=Math.sin(a);
+      const r=radius*(1.06+.70*rand());
+      const knee=[x+r*dx,.043+.058*rand(),z+r*dz];
+      const foot=[x+r*1.84*dx+.08*dz,.009,z+r*1.84*dz-.08*dx];
+      limb(trunk(.21+.23*rand()),knee,radius*.51,radius*.21,0,0,7);
+      limb(knee,foot,radius*.21,.006,0,0,7);
+    }
+    seed=saved;
     for(let j=0;j<24;j++){
       const y=levels[j+2],a=j*2.4+rand(),l=(1.3+rand()*1.45)*(1-y/14);
       const dir=[Math.cos(a),rand()*.42-.23,Math.sin(a)],side=[-dir[2],0,dir[0]];
