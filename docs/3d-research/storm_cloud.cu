@@ -274,7 +274,7 @@ extern "C" __global__ void march(float* rho,float* sun,float* noise,float* skyLu
 }
 
 // x,y = ice and graupel mass, z,w = signed charge carried by each.
-extern "C" __global__ void mixed(float4* v,float4* q,float4* ice,float4* next,float efficiency,float4* bins){
+extern "C" __global__ void mixed(float4* v,float4* q,float4* ice,float4* next,float efficiency,float4* bins,float* rain){
  GRID
  float4 u=v[i];
  float4 a=ice[i];
@@ -294,7 +294,18 @@ extern "C" __global__ void mixed(float4* v,float4* q,float4* ice,float4* next,fl
     float4 m=bins[i];float keep=q[i].z/drop;
     bins[i]=make_float4(m.x*keep,m.y*keep,m.z*keep,m.w*keep);
  }
- q[i].y+=melt*(gm+im);
+ if(rain){
+    // Warm-cloud autoconversion, in addition to meltwater.
+    float warm=sat(temp*.2f);
+    float liquid=q[i].z;
+    float precip=.009f*warm*fmaxf(0,liquid-.055f);
+    if(bins && precip>0){
+       float4 a=bins[i];float keep=1-precip/liquid;
+       bins[i]=make_float4(a.x*keep,a.y*keep,a.z*keep,a.w*keep);
+    }
+    q[i].z-=precip;
+    rain[i]+=precip+melt*(gm+im);
+ }else q[i].y+=melt*(gm+im);
  q[i].x+=.13f*(freeze+rime-melt*(gm+im));
  // One non-inductive polarity regime. No charge source without liquid.
  float transfer=efficiency*im*gm*drop*.385f*expf(-sq((temp+16)/10));
@@ -671,4 +682,37 @@ extern "C" __global__ void sync_scalars(int* slots,float4* base,float4* fine,flo
     fine[8*j+k]=s;
  }
  base[i]=make_float4(b.z,a.y,b.x,b.y);
+}
+
+
+// Split conservative donor transport. Each half step exports at most
+// half the local mass per face. The bottom face drains precipitation.
+extern "C" __global__ void rain_flux(float4* v,float* a,float* dest,int axis,float* runoff){
+ GRID NEIGH
+ int low=axis==0?l:axis==1?b:f,high=axis==0?r:axis==1?t:h;
+ float lo=axis==0?v[low].x:axis==1?v[low].y:v[low].z;
+ float hi=axis==0?v[i].x:axis==1?v[i].y:v[i].z;
+ float fall=axis==1?.92f:0;
+ float left=low==i?-fall*a[i]:flux(lo-fall,a[low],a[i]);
+ float right=high==i?0:flux(hi-fall,a[i],a[high]);
+ dest[i]=fmaxf(0,a[i]+.5f*(left-right));
+ if(y==0 && axis==1)runoff[x+X*z]-=.5f*left;
+}
+// Cooling tracer diagnoses recent evaporation; only the temperature
+// perturbation drives buoyancy in the next projected update.
+extern "C" __global__ void rain_exchange(float4* q,float4* v,float* rain,float* cold,
+ float* next,float latent,float cooling,float supply,float* source){
+ GRID
+ float4 u=v[i],a=q[i];
+ float cap=.98f*expf(.23f*a.x-.022f*y);
+ float speed=sqrtf(u.x*u.x+u.z*u.z);
+ float water=rain[i];
+ float deficit=fmaxf(0,cap-a.y);
+ float evap=fminf(water,fminf(.45f*deficit,.045f*sqrtf(water)*deficit/fmaxf(.1f,cap)));
+ float add=supply*.060f*expf(-.32f*y)*sat(.12f+speed*2)*fmaxf(0,.96f*fminf(1.08f,cap)-a.y-evap);
+ rain[i]-=evap;
+ q[i].y+=evap+add;
+ q[i].x-=cooling*latent*evap;
+ next[i]=.972f*tri(cold,x-u.x,y-u.y,z-u.z)+latent*evap;
+ source[i]=add;
 }

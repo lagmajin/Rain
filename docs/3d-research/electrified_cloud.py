@@ -3,12 +3,18 @@ from storm_cloud import Cloud,SHAPE,F,cp,np
 from scipy.fft import dstn,idstn
 
 class Storm(Cloud):
-    def __init__(self,seed=41,efficiency=1.,droplets=False,cs=0.,sublimation=False,convection=False,amr=False,two_way=False,composite=False):
+    def __init__(self,seed=41,efficiency=1.,droplets=False,cs=0.,sublimation=False,convection=False,amr=False,two_way=False,composite=False,cold_pool=False):
         if cs<0 or not np.isfinite(cs) or (cs and not droplets):
             raise ValueError("cs requires a finite nonnegative coefficient and droplet bins")
         self.cs,self.sublimation=cs,sublimation
         super().__init__(seed,True)
         if droplets:self.bins,self.next_bins=cp.zeros_like(self.q),cp.zeros_like(self.q)
+        self.cold_pool=cold_pool
+        self.rain=np.uint64(0)
+        self.cooling=self.supply=1.
+        if cold_pool:
+            self.rain,self.rain_tmp,self.cold,self.cold_tmp,self.source=[cp.zeros(SHAPE,F) for _ in range(5)]
+            self.runoff=cp.zeros((SHAPE[0],SHAPE[2]),F)
         self.composite=composite
         self.amr=amr or two_way or composite
         self.coarse=None
@@ -39,13 +45,23 @@ class Storm(Cloud):
         super().step(latent,wind)
         if self.sublimation:
             self.call('sublimate',self.q,self.ice,F(latent))
-        self.call('mixed',self.v,self.q,self.ice,self.tmpice,F(self.efficiency),self.bins)
+        self.call('mixed',self.v,self.q,self.ice,self.tmpice,F(self.efficiency),self.bins,self.rain)
         self.ice,self.tmpice=self.tmpice,self.ice
         for axis in range(3):
             self.call('transport',self.v,self.ice,self.tmpice,np.int32(axis))
             self.ice,self.tmpice=self.tmpice,self.ice
 
+        if self.cold_pool:self.precipitation(latent)
         if self.amr:self.refine(latent)
+
+    def precipitation(self,latent):
+        for axis in range(3):
+            for _ in range(2):
+                self.call('rain_flux',self.v,self.rain,self.rain_tmp,np.int32(axis),self.runoff)
+                self.rain,self.rain_tmp=self.rain_tmp,self.rain
+        self.call('rain_exchange',self.q,self.v,self.rain,self.cold,self.cold_tmp,
+                  F(latent),F(self.cooling),F(self.supply),self.source)
+        self.cold,self.cold_tmp=self.cold_tmp,self.cold
 
     def refine(self,latent):
         # Two alternating workspaces keep old child states alive during advection.
@@ -186,11 +202,11 @@ class Storm(Cloud):
         return segments,amount
 
 
-def render(out,frames=360,seed=41,threshold=.034,neural=False,pressure="j20",classic=False,droplets=False,cs=0.,sublimation=False,convection=False,amr=False,two_way=False,composite=False):
+def render(out,frames=360,seed=41,threshold=.034,neural=False,pressure="j20",classic=False,droplets=False,cs=0.,sublimation=False,convection=False,amr=False,two_way=False,composite=False,cold_pool=False):
     import subprocess
     from scipy.io import wavfile
     from lightning_thunder import pressure_sources,thunder
-    s=Storm(seed,droplets=droplets,cs=cs,sublimation=sublimation,convection=convection,amr=amr,two_way=two_way,composite=composite)
+    s=Storm(seed,droplets=droplets,cs=cs,sublimation=sublimation,convection=convection,amr=amr,two_way=two_way,composite=composite,cold_pool=cold_pool)
     s.sculpt=not classic
     if pressure!="j20":
         from pressure_network import configure
@@ -265,4 +281,5 @@ if __name__=='__main__':
     ap.add_argument("--amr",action="store_true")
     ap.add_argument("--two-way",action="store_true",help="enable AMR with projected velocity feedback")
     ap.add_argument("--composite",action="store_true",help="coupled AMR pressure and scalar flux corrections")
+    ap.add_argument("--cold-pool",action="store_true")
     render(**vars(ap.parse_args()))
