@@ -1,6 +1,6 @@
 // Optional diagnostic rendering of the same world-space triangle soup used by
 // the wind and rain boundary. This is not a replacement for scene materials.
-function createRainSceneView(gl, program, meshes, targets, {surfaceGLSL='',mist=null,micro=0,curtainGLSL='',bindDensity=null,treeFlow="",bindTree=null}={}) {
+function createRainSceneView(gl, program, meshes, targets, {surfaceGLSL='',mist=null,lightning=null,micro=0,curtainGLSL='',bindDensity=null,treeFlow="",bindTree=null}={}) {
   if (!meshes?.length) return null;
   const vertex = `#version 300 es
 precision highp float;
@@ -69,6 +69,7 @@ void main(){
   vec3 srgb=useTexture?texture(albedoTexture,vertexUv).rgb:vertexAlbedo;
   vec3 base=pow(clamp(srgb,0.,1.),vec3(2.2));
   vec3 scene=base*(.22${surfaceGLSL?'*rainLight(world)':''}+1.25*light);
+  ${surfaceGLSL?'scene+=base*lightningSurface(world,n);':''}
   if(useArm){
     vec3 arm=texture(armTexture,vertexUv).rgb;
     float rough=clamp(arm.g*.65,.12,1.),metal=clamp(arm.b,0.,1.);
@@ -201,7 +202,7 @@ void main(){
     gl.clearDepth(1);gl.clear(gl.DEPTH_BUFFER_BIT);
     gl.useProgram(p);
     if(surfaceGLSL){
-      scatter?.bind(p);mist?.bind(p,time);
+      scatter?.bind(p);mist?.bind(p,time);lightning?.bind(p,time);
       gl.uniform1i(gl.getUniformLocation(p,'surfaceLight'),!!scatter);
     }
     gl.uniformMatrix4fv(gl.getUniformLocation(p,'vp'),false,vp);

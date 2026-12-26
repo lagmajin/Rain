@@ -33,6 +33,7 @@ def main():
     ap.add_argument('--start', type=float, default=0)
     ap.add_argument('--background', default='vignaioli_night')
     ap.add_argument('--fov', type=float, default=44, help='vertical field of view in degrees')
+    ap.add_argument('--lightning', action='store_true', help='enable the standalone lightning demonstration')
     ap.add_argument('--mode', choices=('storm','rain','drizzle'), default='storm')
     ap.add_argument('--aim-x', type=float, default=.5)
     ap.add_argument('--aim-y', type=float, default=-.35)
@@ -67,7 +68,7 @@ def main():
         ap.error('road material must contain color, normal and height')
     if boundary is not None and (not isinstance(boundary,list) or not boundary):
         ap.error('boundary must be a nonempty array of min/max boxes')
-    params = dict(mode=args.mode, mesh='voxel', occupancy='texture', showmesh=1, bg=args.background,
+    params = dict(lightning=1 if args.lightning else 0, mode=args.mode, mesh='voxel', occupancy='texture', showmesh=1, bg=args.background,
                   fov=args.fov, aimX=args.aim_x, aimY=args.aim_y,
                   dropVariety=args.drop_variety, micro=args.micro, subgrid=args.subgrid, grime=args.grime, farRain=args.far_rain,
                   lens=1 if args.lens=='on' else 0, lensDrops=args.lens_drops, lensFog=args.lens_fog,
