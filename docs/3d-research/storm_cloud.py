@@ -34,6 +34,9 @@ class Cloud:
         self.storm=storm
         self.mesh=self.detail=None
         self.origin=self.next_origin=self.profile=np.uint64(0)
+        self.parcels=self.updated=self.env=np.uint64(0)
+        self.feedback=1.
+        self.edge=0.
         self.forcing=1.
         self.reserve=self.loading=np.uint64(0)
         self.sculpt=False
@@ -49,7 +52,8 @@ class Cloud:
         self.module.get_function(name)((int((n+255)//256),),(256,),args)
 
     def step(self,latent,wind):
-        self.call('evolve',self.v,self.q,self.V,self.Q,self.noise,F(self.time),F(latent),F(wind),F(self.storm),self.bins,self.next_bins,self.reserve,self.loading,self.profile,F(self.forcing),self.origin,self.next_origin)
+        self.call('evolve',self.v,self.q,self.V,self.Q,self.noise,F(self.time),F(latent),F(wind),F(self.storm),self.bins,self.next_bins,self.reserve,self.loading,self.profile,F(self.forcing),self.origin,self.next_origin,self.parcels,self.updated,self.env,F(self.feedback))
+        self.parcels,self.updated=self.updated,self.parcels
         self.origin,self.next_origin=self.next_origin,self.origin
         self.bins,self.next_bins=self.next_bins,self.bins
         self.v,self.V=self.V,self.v
@@ -75,7 +79,7 @@ class Cloud:
         if self.sculpt:
             if isinstance(self.bins,cp.ndarray):
                 fields=(self.mesh[0],self.motion) if self.mesh else (np.uint64(0),)*2
-                self.call('interface_density',rho,self.noise,self.sun,F(self.time),*fields)
+                self.call('interface_density',rho,self.noise,self.sun,F(self.time),*fields,F(self.edge))
             else:self.call('billows',rho,self.noise,self.sun,F(self.time))
             rho,self.sun=self.sun,rho
         self.illuminate(rho)

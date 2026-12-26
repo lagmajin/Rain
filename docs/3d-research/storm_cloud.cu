@@ -44,7 +44,7 @@ __device__ float4 grow(float4 m,float excess,float cap,float* exchange){
  *exchange=result.x+result.y+result.z+result.w-before;
  return result;
 }
-extern "C" __global__ void evolve(float4* v,float4* q,float4* V,float4* Q,float* noise,float time,float latent,float wind,float storm,float4* bins,float4* result,float* reserve,float4* loading,float2* profile,float forcing,float* origin,float* nextOrigin){
+extern "C" __global__ void evolve(float4* v,float4* q,float4* V,float4* Q,float* noise,float time,float latent,float wind,float storm,float4* bins,float4* result,float* reserve,float4* loading,float2* profile,float forcing,float* origin,float* nextOrigin,float4* parcels,float4* updated,float4* env,float feedback){
  GRID
  float4 u=v[i];
  float a=x-u.x,d=y-u.y,e=z-u.z;
@@ -89,11 +89,37 @@ extern "C" __global__ void evolve(float4* v,float4* q,float4* V,float4* Q,float*
  m.x*=fade;m.y*=fade;m.z*=fade;
  w.x=mix(w.x,wind*(.2f+y*.012f),.028f)+.014f*noise[i];
  float buoyancy=.053f*m.x;
+ float B=profile?profile[y].y:0;
+ if(parcels){
+    // Dry potential temperature, vapor mixing ratio, virtual buoyancy, fallout.
+    float4 h=tri(parcels,a,d,e),ref=env[y];
+    float theta=mix(h.x,env[0].x+2.f*m.x,feed);
+    float rv=mix(h.y,env[0].y*sat(m.y/.97f),feed);
+    theta=mix(ref.x,theta,fade);
+    rv=mix(ref.y,rv,fade);
+    float dry=theta*ref.z,dm=0;
+    // Pseudoadiabatic adjustment: solve rv-dm=rs(Tdry+Lv/cp*dm,p).
+    for(int it=0;it<4;it++){
+        float T=dry+2490.f*dm;
+        float es=fminf(.9f*ref.w,611.2f*expf(17.67f*(T-273.15f)/(T-29.65f)));
+        float rs=.622f*es/(ref.w-es);
+        if(!it && rv<=rs)break;
+        float slope=rs*ref.w/(ref.w-es)*17.67f*243.5f/sq(T-29.65f);
+        dm=fminf(rv,fmaxf(0,dm+(rv-dm-rs)/(1+2490.f*slope)));
+    }
+    theta+=2490.f*dm/ref.z;
+    rv-=dm;
+    float tv=theta*(1+rv/.622f)/(1+rv);
+    float tv0=ref.x*(1+ref.y/.622f)/(1+ref.y);
+    B=9.81f*(tv/tv0-1);
+    updated[i]=make_float4(theta,rv,B,dm);
+    if(profile)B=mix(profile[y].y,B,feedback);
+ }
  if(profile){
     // Blend (rather than add twice) parcel and local latent buoyancy.
     nextOrigin[i]=mix(.998f*tri(origin,a,d,e),1.f,feed)*fade;
     float fraction=sat(nextOrigin[i])*sat((m.y+m.z)/fmaxf(.1f,cap));
-    buoyancy=mix(buoyancy,.18f*profile[y].y,(.12f+.43f*sat((y-7)/18.f))*fraction);
+    buoyancy=mix(buoyancy,.18f*B,(.12f+.43f*sat((y-7)/18.f))*fraction);
  }
  w.y=w.y*.984f+buoyancy-.026f*m.z;
  if(loading)w.y-=.026f*(loading[i].x+loading[i].y);
@@ -414,7 +440,7 @@ extern "C" __global__ void optical(float4* q,float4* bins,float4* ice,float* rho
  float solid=.84f*ice[i].x+.018f*ice[i].y;
  rho[i]=(liquid+solid)*2.7f;
 }
-extern "C" __global__ void interface_density(float* rho,float* noise,float* out,float tm,int* slots,float4* motion){
+extern "C" __global__ void interface_density(float* rho,float* noise,float* out,float tm,int* slots,float4* motion,float edge){
  GRID
  float n=tri(noise,x,y,z);
  float m=tri(noise,fabsf(fmodf(2*x+318-tm*.08f,318)-159),
@@ -431,6 +457,14 @@ extern "C" __global__ void interface_density(float* rho,float* noise,float* out,
  float top=sat((y-57)/24);
  float coverage=sat((core+blur*.6f-.015f+.009f*m)*13);
  float d=core*mix(coverage*coverage,coverage,top);
+ // Require lateral support in two directions for thin mid-level wisps.
+ if(edge>0){
+    float sx=tri(rho,x-2,y,z)+tri(rho,x+2,y,z);
+    float sz=tri(rho,x,y,z-2)+tri(rho,x,y,z+2);
+    float support=sat((sqrtf(sx*sz)+.16f*core-.03f)*4.5f);
+    float weight=edge*(1-.8f*top)*sat((y-8)/10.f);
+    d*=mix(1.f,support*support*(3-2*support),weight);
+ }
  out[i]=fade*d*1.75f;
 }
 
@@ -708,7 +742,7 @@ extern "C" __global__ void rain_flux(float4* v,float* a,float* dest,int axis,flo
 // Cooling tracer diagnoses recent evaporation; only the temperature
 // perturbation drives buoyancy in the next projected update.
 extern "C" __global__ void rain_exchange(float4* q,float4* v,float* rain,float* cold,
- float* next,float latent,float cooling,float supply,float* source,float* origin){
+ float* next,float latent,float cooling,float supply,float* source,float* origin,float4* parcels,float4* env){
  GRID
  float4 u=v[i],a=q[i];
  float cap=.98f*expf(.23f*a.x-.022f*y);
@@ -722,5 +756,10 @@ extern "C" __global__ void rain_exchange(float4* q,float4* v,float* rain,float* 
  if(origin)origin[i]=sat((a.y*origin[i]+add)/fmaxf(1e-8f,q[i].y));
  q[i].x-=cooling*latent*evap;
  next[i]=.972f*tri(cold,x-u.x,y-u.y,z-u.z)+latent*evap;
+ if(parcels){
+    float scale=env[0].y;
+    parcels[i].y+=scale*(evap+add);
+    parcels[i].x-=cooling*2490.f*scale*evap/env[y].z;
+ }
  source[i]=add;
 }

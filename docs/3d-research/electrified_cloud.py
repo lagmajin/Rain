@@ -3,14 +3,17 @@ from storm_cloud import Cloud,SHAPE,F,cp,np
 from scipy.fft import dstn,idstn
 
 class Storm(Cloud):
-    def __init__(self,seed=41,efficiency=1.,droplets=False,cs=0.,sublimation=False,convection=False,amr=False,two_way=False,composite=False,cold_pool=False,cape=False,lapse=6.6,surface_rh=.78):
+    def __init__(self,seed=41,efficiency=1.,droplets=False,cs=0.,sublimation=False,convection=False,amr=False,two_way=False,composite=False,cold_pool=False,cape=False,lapse=6.6,surface_rh=.78,history=False,edge=0.):
         if cs<0 or not np.isfinite(cs) or (cs and not droplets):
             raise ValueError("cs requires a finite nonnegative coefficient and droplet bins")
         self.cs,self.sublimation=cs,sublimation
         super().__init__(seed,True)
-        if cape:
+        if not 0<=edge<=1:raise ValueError("edge must be in [0,1]")
+        self.edge=edge
+        if cape or history:
             from sounding import profile
             self.set_sounding(*profile(SHAPE[1],lapse,surface_rh))
+            if history:self.init_history(self.sounding)
         if droplets:self.bins,self.next_bins=cp.zeros_like(self.q),cp.zeros_like(self.q)
         self.cold_pool=cold_pool
         self.rain=np.uint64(0)
@@ -41,6 +44,15 @@ class Storm(Cloud):
         if not isinstance(self.origin,cp.ndarray):self.origin,self.next_origin=cp.zeros(SHAPE,F),cp.zeros(SHAPE,F)
         self.profile=cp.asarray(np.column_stack((data[:,1]-273.15,data[:,5])),dtype=F)
 
+    def init_history(self,data):
+        from sounding import mixing
+        T,rh,p=data[:,1:4].T
+        exner=(p/100000.)**(287.05/1004.)
+        self.env=cp.asarray(np.column_stack((T/exner,mixing(T,p,rh),exner,p)),dtype=F)
+        self.parcels=cp.zeros_like(self.q)
+        self.parcels[...,:2]=self.env[None,:,None,:2]
+        self.updated=cp.empty_like(self.q)
+
     def step(self,latent=1.2,wind=.34):
         if isinstance(self.reserve,cp.ndarray):
             self.call('recharge',self.reserve,self.v,n=self.reserve.size)
@@ -69,7 +81,7 @@ class Storm(Cloud):
                 self.call('rain_flux',self.v,self.rain,self.rain_tmp,np.int32(axis),self.runoff)
                 self.rain,self.rain_tmp=self.rain_tmp,self.rain
         self.call('rain_exchange',self.q,self.v,self.rain,self.cold,self.cold_tmp,
-                  F(latent),F(self.cooling),F(self.supply),self.source,self.origin)
+                  F(latent),F(self.cooling),F(self.supply),self.source,self.origin,self.parcels,self.env)
         self.cold,self.cold_tmp=self.cold_tmp,self.cold
 
     def refine(self,latent):
@@ -211,11 +223,11 @@ class Storm(Cloud):
         return segments,amount
 
 
-def render(out,frames=360,seed=41,threshold=.034,neural=False,pressure="j20",classic=False,droplets=False,cs=0.,sublimation=False,convection=False,amr=False,two_way=False,composite=False,cold_pool=False,cape=False,lapse=6.6,surface_rh=.78):
+def render(out,frames=360,seed=41,threshold=.034,neural=False,pressure="j20",classic=False,droplets=False,cs=0.,sublimation=False,convection=False,amr=False,two_way=False,composite=False,cold_pool=False,cape=False,lapse=6.6,surface_rh=.78,history=False,edge=0.):
     import subprocess
     from scipy.io import wavfile
     from lightning_thunder import pressure_sources,thunder
-    s=Storm(seed,droplets=droplets,cs=cs,sublimation=sublimation,convection=convection,amr=amr,two_way=two_way,composite=composite,cold_pool=cold_pool,cape=cape,lapse=lapse,surface_rh=surface_rh)
+    s=Storm(seed,droplets=droplets,cs=cs,sublimation=sublimation,convection=convection,amr=amr,two_way=two_way,composite=composite,cold_pool=cold_pool,cape=cape,lapse=lapse,surface_rh=surface_rh,history=history,edge=edge)
     s.sculpt=not classic
     if pressure!="j20":
         from pressure_network import configure
@@ -224,14 +236,14 @@ def render(out,frames=360,seed=41,threshold=.034,neural=False,pressure="j20",cla
         from cloud_network import attach
         attach(s)
     out.parent.mkdir(exist_ok=True,parents=True)
-    if cape:
+    if cape or history:
         print(s.parcel)
         np.savetxt(out.with_suffix('.profile.csv'),s.sounding,delimiter=',',header='height_m,T_K,rh,p_Pa,parcel_K,B_ms2')
     video=out.with_suffix('.silent.mp4')
     ff=subprocess.Popen(['ffmpeg','-loglevel','error','-y','-f','rawvideo','-pix_fmt','rgb24',
         '-s','1280x720','-r','30','-i','-','-c:v','libx264','-crf','16','-pix_fmt','yuv420p',str(video)],stdin=subprocess.PIPE)
     events=[]
-    history=[]
+    log=[]
     size_log=[]
     age=100
     for i in range(frames):
@@ -245,7 +257,7 @@ def render(out,frames=360,seed=41,threshold=.034,neural=False,pressure="j20",cla
                 sizes=s.bins.sum((0,1,2),dtype=cp.float64).get()
                 area=sizes@(1/np.array([3.,7.,13.,22.]))
                 size_log.append([s.time,*sizes,sizes.sum()/max(area,1e-20)])
-            history.append([s.time,s.field()[1].max(),float(s.q[...,2].sum()),*s.ice.sum((0,1,2),dtype=cp.float64).get()])
+            log.append([s.time,s.field()[1].max(),float(s.q[...,2].sum()),*s.ice.sum((0,1,2),dtype=cp.float64).get()])
         power=[1.,.16,.035][age] if age<3 else 0.
         ff.stdin.write(s.render(1280,720,-.22+i*.0008,power).tobytes())
         age+=1
@@ -256,7 +268,7 @@ def render(out,frames=360,seed=41,threshold=.034,neural=False,pressure="j20",cla
         age+=1
     ff.stdin.close()
     if ff.wait():raise RuntimeError('video')
-    np.savetxt(out.with_suffix('.csv'),history,delimiter=',',header='step,E_after,liquid,ice,graupel,positive,negative')
+    np.savetxt(out.with_suffix('.csv'),log,delimiter=',',header='step,E_after,liquid,ice,graupel,positive,negative')
     if droplets:
         np.savetxt(out.with_suffix('.sizes.csv'),size_log,delimiter=',',header='step,r3,r7,r13,r22,effective_radius_um')
     segments=[];times=[];energy=[]
@@ -297,4 +309,6 @@ if __name__=='__main__':
     ap.add_argument("--cape",action="store_true")
     ap.add_argument("--lapse",type=float,default=6.6)
     ap.add_argument("--surface-rh",type=float,default=.78)
+    ap.add_argument("--history",action="store_true",help="advect thermodynamic histories (implies --cape)")
+    ap.add_argument("--edge",type=float,default=0.,help="thin filament suppression, 0 to 1")
     render(**vars(ap.parse_args()))

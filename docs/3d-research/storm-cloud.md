@@ -143,3 +143,15 @@ sounding.py の sounding(z,t,rh,p0) は高度m、気温K、相対湿度0〜1、�
 seed 41、RTX 4070 Ti、100更新後344更新を交互計測。同期実時間中央値25.09→25.95 ms、720p転送込み描画68回5.53→5.72 ms。探索と符号化は除く。放電192/244/280。[Logroñoの実写](https://commons.wikimedia.org/wiki/File:Timelapse_CUMULONIMBUS_sobre_Logro%C3%B1o._Convecci%C3%B3n_07-05-2018.webm)の複数時点と定性比較。中盤の丸い塔に比べ後半の側面が筋状。
 
 別実験では444更新後に地表加熱・加湿を切り、格子高10の旧候補周辺25点を180更新追跡。平均高度のピークは旧14.10、新19.27だが、新版で同じ候補を検出していない。そこで444まで旧条件で再現して切替。履歴がない地表由来率を高さ10まで1、15まで線形減衰と仮定すると平均ピーク14.26、最高15.97。高度20到達なし。冷気や残留運動は継続するため純粋な自由対流の証明にはならない。
+
+## 気塊の履歴による浮力
+
+    python docs/3d-research/electrified_cloud.py --droplets --cs .23 --sublimation --pressure n4 --convection --composite --frames 450 --cold-pool --history --edge .95 --out preview/history.mp4
+    python docs/3d-research/check_history.py --out preview/history-timings.csv
+    python docs/3d-research/check_history.py --branch --out preview/history-branch.csv
+
+--history は --cape を含む。親格子で乾燥温位と水蒸気混合比を移流し、地表供給と降水の蒸発冷却を反映。環境気圧から温度を復元し、凝結分と潜熱を最大4回のNewton反復で求める。液相の擬似断熱近似。[仮温度](https://unidata.github.io/MetPy/latest/api/generated/metpy.calc.virtual_temperature.html)の環境との差で浮力を計算。格子内で混ざった履歴であり個々の分子の追跡ではない。既存の無次元雲水場とは別の補助場で、凝結は直接雲水に加算しない。放射、氷相潜熱や水量の完全な整合は未検証。地表供給の係数は演出用。--edge は粒径描画で水平二方向からの密度の支えが小さい筋を減衰する。
+
+seed 41、n4、連成AMR、RTX 4070 Tiで100更新後350更新を交互に計測。共有曲線→履歴で中央値21.50→20.91 ms、描画転送70回4.81→4.67 ms。探索と符号化は除く。細分化範囲や形状も変わるため単独の高速化とは言えない。履歴2面で52.5 MiB追加。高さ12〜63、120〜450で30更新間隔、処理前の消散0.002〜0.08のセルの消散総和13853→7187、0.4超では676199→674780。雲縁の長さとは異なる。Logroño実写との定性比較では細い筋が一部残り、後半は雲頂が低い。
+
+動画とは別に旧モデルで履歴のみ受動移流。444更新の冷気縁を再現してから加熱・加湿を止め、前回と同じ地表由来率の仮定で浮力を切替。25点の平均高度ピーク14.60、最高50.94。初期上昇域内の14点中2点が20を越えたが、横移動後の再上昇で雲水＋氷晶は最大0.00120、判定値0.01未満。境界の影響や他の流れへの乗り移りも排除できず、雲の自律成長は確認できない。
