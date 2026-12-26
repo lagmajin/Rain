@@ -11,38 +11,48 @@ def make(unified):
     return s
 
 
-def native(out):
+def native(out,fv=False,switch=False,earliest=1):
     from scipy.ndimage import label
     from cupyx.scipy.ndimage import map_coordinates
     from check_cape import track
     s=make(True)
+    s.conservative=fv and not switch
     rows=[]
-    for i in range(1,493):
+    prev=None
+    trigger=None
+    for i in range(1,631):
         s.step()
         if i%4==0:s.discharge()
-        if i==300:prev=s.v[:,10,:,1].get()
-        if i<312:continue
-        if i==312:
+        if trigger is None:
+            if i%12:continue
             w=s.v[:,10,:,1].get()
             loc=[]
-            births(prev,w,pool_front(s)[1],loc)
-            assert loc
+            if prev is not None:births(prev,w,pool_front(s)[1],loc)
+            prev=w
+            if not loc or i<earliest:
+                if i>=450:raise RuntimeError('no new cold-front updraft')
+                continue
+            trigger=i
+            if switch:assert i==312
             ids,_=label(w>.18)
-            z,x=np.rint(loc[0]).astype(int)
-            assert ids[z,x]>0
-            zx=np.argwhere(ids==ids[z,x])
+            regions=[np.argwhere(ids==j) for j in range(1,ids.max()+1)]
+            zx=min(regions,key=lambda r:np.linalg.norm(r.mean(0)-loc[0]))
             points=cp.asarray([[z,10,x] for z,x in zx],cp.float32)
+            print('trigger',i,loc[0],len(points))
             s.forcing=s.supply=0.
+            if switch:s.conservative=True
         else:points=track(s,points)
         a=[map_coordinates(f,points.T,order=1,mode='nearest') for f in
            (s.parcels[...,2],s.q[...,2]+s.ice[...,0],s.parcels[...,3])]
         for k,r in enumerate(cp.column_stack((points,*a)).get()):rows.append([i,k,*r])
+        if i==trigger+180:break
     np.savetxt(out,rows,delimiter=',',header='step,id,z,y,x,B,condensate,dm')
     print('native',len(points),np.max(rows,0))
 
 
-def benchmark(out):
-    sims=[make(False),make(True)]
+def benchmark(out,fv=False):
+    sims=[make(fv),make(True)]
+    sims[1].conservative=fv
     rows=[]
     for i in range(1,451):
         times=[np.nan]*4
@@ -56,8 +66,23 @@ def benchmark(out):
     print('median',np.nanmedian(np.array(rows)[100:],0))
 
 
-def budget(out):
+def budget(out,fv=False):
     s=make(True)
+    s.conservative=fv
+    s.work=cp.empty_like(s.p)
+    if not fv:
+        # Same reference as the flux integral. Interpolate departure theta
+        # anomalies on the two bracketing layers before changing pressure.
+        legacy=cp.RawKernel(s.module.code+"""
+extern "C" __global__ void legacy_work(float4* v,float4* parcels,float4* env,float* work){
+ GRID
+ float a=x-v[i].x,d=fminf(Y-1.001f,fmaxf(0,y-v[i].y)),e=z-v[i].z;
+ int k=int(d);
+ float A=tri(parcels,a,k,e).x-300.f;
+ float B=tri(parcels,a,k+1,e).x-300.f;
+ work[i]=1004.f*mix(A*(env[y].z-env[k].z),B*(env[y].z-env[k+1].z),d-k);
+}
+""","legacy_work")
     scale=float(s.scale)
     s.ledger=cp.empty((2,*s.q.shape),cp.float32)
     def total(a):return float(a.sum(dtype=cp.float64))
@@ -70,6 +95,8 @@ def budget(out):
     start=last=np.asarray(inventory())
     dispatch=s.call
     def observe(name,*args,**kwargs):
+        if not fv and name=='evolve':
+            legacy(((s.p.size+255)//256,),(256,),(s.v,s.parcels,s.env,s.work))
         if name=='divergence' and s.after_adjustment is None:
             s.after_adjustment=np.asarray(inventory())
         dispatch(name,*args,**kwargs)
@@ -97,13 +124,15 @@ def budget(out):
         end=np.asarray(inventory())
         rain_feed=total(s.source)*scale
         heat=total(b[...,1])+1004*2490*feed
-        external=np.array([feed-total(b[...,2]),heat-1004*2490*total(b[...,2])])
+        external=np.array([feed-total(b[...,2]),heat-1004*2490*(total(b[...,2])-total(a[...,3]))])
         late=end-s.after_adjustment-rain_feed*np.array([1,1004*2490])
         early=end-last-external-late
         last=end
+        relax=total(b[...,3])
+        work=total(s.work)
         rows.append([i,*errors,total(cp.maximum(a[...,2],0)),total(cp.maximum(-a[...,2],0)),
-                     feed,heat,total(b[...,2]),*early,*late,*end])
-    np.savetxt(out,rows,delimiter=',',header='step,max_dwater,max_dheat,condense,evaporate,feed,feed_heat,fade,early_water,early_heat,late_water,late_heat,inventory_incl_runoff,enthalpy')
+                     feed,heat,total(b[...,2]),total(a[...,3]),*early,*late,relax,work,early[1]-relax-work,*end])
+    np.savetxt(out,rows,delimiter=',',header='step,max_dwater,max_dheat,condense,evaporate,feed,feed_heat,fade,liquid_fade,early_water,early_heat,late_water,late_heat,relax,work,heat_residual,inventory_incl_runoff,enthalpy')
     a=np.array(rows)
     print('initial',start,'final',a[-1,-2:],'max',a[:,1:3].max(0),'sum',a[:,3:-2].sum(0))
 
@@ -113,5 +142,9 @@ if __name__=='__main__':
     ap.add_argument('--out',required=True)
     ap.add_argument('--budget',action='store_true')
     ap.add_argument('--native',action='store_true')
+    ap.add_argument('--fv',action='store_true')
+    ap.add_argument('--switch',action='store_true',help="switch transport only at the original gust front")
+    ap.add_argument('--earliest',type=int,default=1)
     args=ap.parse_args()
-    (native if args.native else budget if args.budget else benchmark)(args.out)
+    if args.native:native(args.out,args.fv,args.switch,args.earliest)
+    else:(budget if args.budget else benchmark)(args.out,args.fv)

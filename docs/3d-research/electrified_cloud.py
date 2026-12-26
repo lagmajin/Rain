@@ -3,12 +3,14 @@ from storm_cloud import Cloud,SHAPE,F,cp,np
 from scipy.fft import dstn,idstn
 
 class Storm(Cloud):
-    def __init__(self,seed=41,efficiency=1.,droplets=False,cs=0.,sublimation=False,convection=False,amr=False,two_way=False,composite=False,cold_pool=False,cape=False,lapse=6.6,surface_rh=.78,history=False,edge=0.,unified=False):
+    def __init__(self,seed=41,efficiency=1.,droplets=False,cs=0.,sublimation=False,convection=False,amr=False,two_way=False,composite=False,cold_pool=False,cape=False,lapse=6.6,surface_rh=.78,history=False,edge=0.,unified=False,conservative=False):
         if cs<0 or not np.isfinite(cs) or (cs and not droplets):
             raise ValueError("cs requires a finite nonnegative coefficient and droplet bins")
         self.cs,self.sublimation=cs,sublimation
         super().__init__(seed,True)
         if not 0<=edge<=1:raise ValueError("edge must be in [0,1]")
+        self.conservative=conservative
+        if conservative:unified=True
         self.edge=edge
         if unified:history=droplets=cold_pool=True
         if cape or history:
@@ -237,12 +239,12 @@ class Storm(Cloud):
         return segments,amount
 
 
-def render(out,frames=360,seed=41,threshold=.034,neural=False,pressure="j20",classic=False,droplets=False,cs=0.,sublimation=False,convection=False,amr=False,two_way=False,composite=False,cold_pool=False,cape=False,lapse=6.6,surface_rh=.78,history=False,edge=0.,unified=False):
+def render(out,frames=360,seed=41,threshold=.034,neural=False,pressure="j20",classic=False,droplets=False,cs=0.,sublimation=False,convection=False,amr=False,two_way=False,composite=False,cold_pool=False,cape=False,lapse=6.6,surface_rh=.78,history=False,edge=0.,unified=False,conservative=False):
     import subprocess
     from scipy.io import wavfile
     from lightning_thunder import pressure_sources,thunder
-    s=Storm(seed,droplets=droplets,cs=cs,sublimation=sublimation,convection=convection,amr=amr,two_way=two_way,composite=composite,cold_pool=cold_pool,cape=cape,lapse=lapse,surface_rh=surface_rh,history=history,edge=edge,unified=unified)
-    if unified:history=droplets=True
+    s=Storm(seed,droplets=droplets,cs=cs,sublimation=sublimation,convection=convection,amr=amr,two_way=two_way,composite=composite,cold_pool=cold_pool,cape=cape,lapse=lapse,surface_rh=surface_rh,history=history,edge=edge,unified=unified,conservative=conservative)
+    if unified or conservative:history=droplets=True
     s.sculpt=not classic
     if pressure!="j20":
         from pressure_network import configure
@@ -327,4 +329,5 @@ if __name__=='__main__':
     ap.add_argument("--history",action="store_true",help="advect thermodynamic histories (implies --cape)")
     ap.add_argument("--edge",type=float,default=0.,help="thin filament suppression, 0 to 1")
     ap.add_argument("--unified",action="store_true",help="shared saturation adjustment for history, cloud bins and rain")
+    ap.add_argument("--conservative",action="store_true",help="finite-volume thermodynamic transport (implies --unified)")
     render(**vars(ap.parse_args()))

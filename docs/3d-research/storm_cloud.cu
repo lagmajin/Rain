@@ -44,12 +44,12 @@ __device__ float4 grow(float4 m,float excess,float cap,float* exchange){
  *exchange=result.x+result.y+result.z+result.w-before;
  return result;
 }
-extern "C" __global__ void evolve(float4* v,float4* q,float4* V,float4* Q,float* noise,float time,float latent,float wind,float storm,float4* bins,float4* result,float* reserve,float4* loading,float2* profile,float forcing,float* origin,float* nextOrigin,float4* parcels,float4* updated,float4* env,float feedback,int unified,float4* audit){
+extern "C" __global__ void evolve(float4* v,float4* q,float4* V,float4* Q,float* noise,float time,float latent,float wind,float storm,float4* bins,float4* result,float* reserve,float4* loading,float2* profile,float forcing,float* origin,float* nextOrigin,float4* parcels,float4* updated,float4* env,float feedback,int unified,float4* audit,int fv){
  GRID
  float4 u=v[i];
  float a=x-u.x,d=y-u.y,e=z-u.z;
- float4 w=tri(v,a,d,e),m=tri(q,a,d,e);
- float vaporIn=m.y;
+ float4 w=tri(v,a,d,e),m=fv?q[i]:tri(q,a,d,e);
+ float vaporIn=m.y,liquidIn=m.z;
  // Perturbation temperature, vapor, condensate, advected texture.
  float n=tri(noise,x,10+.25f*time,z);
  float feed;
@@ -80,7 +80,7 @@ extern "C" __global__ void evolve(float4* v,float4* q,float4* V,float4* Q,float*
  float cap=.98f*expf(.23f*m.x-.022f*y);
  float change=fmaxf(-m.z,.38f*(m.y-cap));
  float4 mass;
- if(unified){change=0;mass=tri(bins,a,d,e);}
+ if(unified){change=0;mass=fv?bins[i]:tri(bins,a,d,e);}
  else if(bins){
     mass=grow(tri(bins,a,d,e),m.y-cap,cap,&change);
     m.z=mass.x+mass.y+mass.z+mass.w;
@@ -95,7 +95,7 @@ extern "C" __global__ void evolve(float4* v,float4* q,float4* V,float4* Q,float*
  float B=profile?profile[y].y:0;
  if(parcels){
     // Dry potential temperature, vapor mixing ratio, virtual buoyancy, fallout.
-    float4 h=tri(parcels,a,d,e),ref=env[y];
+    float4 h=fv?parcels[i]:tri(parcels,a,d,e),ref=env[y];
     float theta=mix(h.x,env[0].x+2.f*m.x,feed);
     float rv=mix(h.y,env[0].y*sat(m.y/.97f),feed);
     float feedHeat=(theta-h.x)*ref.z*1004.f;
@@ -131,11 +131,11 @@ extern "C" __global__ void evolve(float4* v,float4* q,float4* V,float4* Q,float*
        result[i]=sum>1e-15f?make_float4(g.x*f,g.y*f,g.z*f,g.w*f):make_float4(m.z,0,0,0);
        if(audit){
            audit[N+i]=make_float4(scale*vaporFeed,feedHeat,
-                                   scale*(vaporIn+vaporFeed+tri(q,a,d,e).z)*(1-fade),0);
+                                   scale*(vaporIn+vaporFeed+liquidIn)*(1-fade),(theta0-h.x)*ref.z*1004.f-feedHeat);
            float4 r=result[i];
            float dq=(m.y*scale-initial);
            audit[i]=make_float4(dq+scale*((r.x+r.y+r.z+r.w)-liquid),
-               1004.f*((theta-theta0)*ref.z+2490.f*dq),dm,m.z);
+               1004.f*((theta-theta0)*ref.z+2490.f*dq),dm,scale*liquidIn*(1-fade));
        }
     }
     float tv=theta*(1+rv/.622f)/(1+rv);
@@ -810,4 +810,46 @@ extern "C" __global__ void rain_exchange(float4* q,float4* v,float* rain,float* 
 extern "C" __global__ void mirror_vapor(float4* q,float4* parcels,float scale){
  GRID
  parcels[i].y=q[i].y*scale;
+}
+
+
+// Conservative unsplit scalar update. Face velocities are in cells/step.
+// Pack theta relative to 300 K to avoid amplifying projection residuals.
+extern "C" __global__ void fv_pack(float4* v,float4* q,float4* parcels,float* outflow){
+ GRID NEIGH
+ q[i].z=parcels[i].x-300.f;
+ outflow[i]=(r==i?0:fmaxf(v[i].x,0))+(l==i?0:fmaxf(-v[l].x,0))
+           +(t==i?0:fmaxf(v[i].y,0))+(b==i?0:fmaxf(-v[b].y,0))
+           +(h==i?0:fmaxf(v[i].z,0))+(f==i?0:fmaxf(-v[f].z,0));
+}
+__device__ float limited(float a,float b){
+ return fmaxf(0,fminf(a,b))+fminf(0,fmaxf(a,b));
+}
+__device__ float4 face_flux(float4* field,int l,int r,int ll,int rr,float u,float dt,float* outflow){
+ int j=u>=0?l:r;
+ float4 c=field[j],a=field[u>=0?ll:l],b=field[u>=0?r:rr];
+ float scale=.5f*copysignf(1-dt*outflow[j],u);
+ #define FVAL(k) (u*dt)*(c.k+scale*limited(c.k-a.k,b.k-c.k))
+ return make_float4(FVAL(x),FVAL(y),FVAL(z),FVAL(w));
+ #undef FVAL
+}
+extern "C" __global__ void fv_step(float4* v,float4* field,float4* dst,float* outflow,float dt,float4* env,float* work){
+ GRID NEIGH
+ float4 a=field[i];
+ #define AXIS(L,R,D,C,POS,LEN) { \
+    float4 lo=face_flux(field,L,i,POS>1?i-2*D:L,R,L==i?0:v[L].C,dt,outflow); \
+    float4 hi=face_flux(field,i,R,L,POS<LEN-2?i+2*D:R,R==i?0:v[i].C,dt,outflow); \
+    a.x+=lo.x-hi.x;a.y+=lo.y-hi.y;a.z+=lo.z-hi.z;a.w+=lo.w-hi.w; \
+    if(work && D==X && R!=i)work[i]+=1004.f*hi.z*(env[y+1].z-env[y].z); }
+ AXIS(l,r,1,x,x,X)
+ AXIS(b,t,X,y,y,Y)
+ AXIS(f,h,S,z,z,Z)
+ #undef AXIS
+ dst[i]=a;
+}
+extern "C" __global__ void fv_unpack(float4* q,float4* bins,float4* parcels){
+ GRID
+ float4 m=bins[i];
+ parcels[i].x=q[i].z+300.f;
+ q[i].z=m.x+m.y+m.z+m.w;
 }

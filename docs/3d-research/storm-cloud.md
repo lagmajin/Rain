@@ -169,3 +169,22 @@ seed 41、n4、連成AMR、RTX 4070 Tiで100更新後350更新を交互に計測
 450更新、単精度で液相調整直前直後の最大絶対差は混合比3.20e-9 kg/kg以下、局所比エンタルピー0.020 J/kg以下。監査は全セル等重み。水蒸気＋雲水＋氷晶＋霰＋雨＋累積排水は6054.26→6347.25。供給6458.11、既知の境界減衰4523.98を除いた差は−1641.15。cp(T+2490rv−333ri)の総和の未説明差は約−4.38e9。いずれも移流・混合・境界・相調整の段階に集中し、後続の氷相・降水・AMRの差は水−0.0019、熱+1.40e5。温位移流に伴う圧力仕事や温度境界緩和を差し引いていない。領域総質量・総エネルギーの保存は未達。
 
 seed 41。前回候補444更新で水蒸気を保持して移行し供給停止。25点中1点で雲水＋氷晶が0.01超、最大0.109、ただし横移動が大きい。履歴側蒸気へ切り替える案は初期蒸気が約20%増えたため不採用。統合版を最初から動かし312更新で生まれた9点を供給停止後180更新追跡。最高格子高41.54、雲水＋氷晶最大1.91e-5、自律的な雲の発達は未確認。Logroño実写の複数時点より側面が柱状で、雲頂に小さな丸い起伏が少ない。動画は供給継続、放電148/236/316/444。RTX 4070 Ti、100更新予熱後350更新の交互同期中央値8.66→10.51 ms、転送込み描画70回2.08→2.35 ms。探索・符号化・監査なし。
+
+## 保存型の熱・水分移流
+
+    python docs/3d-research/electrified_cloud.py --cs .23 --sublimation --pressure n4 --convection --composite --frames 450 --conservative --edge .95 --out preview/fv.mp4
+    python docs/3d-research/check_fv.py
+    python docs/3d-research/check_unified.py --budget --out preview/fv-before.csv
+    python docs/3d-research/check_unified.py --budget --fv --out preview/fv-budget.csv
+    python docs/3d-research/check_unified.py --native --fv --out preview/fv-front.csv
+    python docs/3d-research/check_unified.py --native --fv --earliest 300 --out preview/fv-second.csv
+    python docs/3d-research/check_unified.py --native --switch --out preview/fv-switch.csv
+    python docs/3d-research/check_unified.py --fv --out preview/fv-time.csv
+
+--conservative は --unified を含む。[有限体積法とリミター](https://www.clawpack.org/master/)に基づく実装。親格子で温位偏差（基準300 K）、温度偏差、水蒸気、雲粒4区分を同一の面速度で移流。閉じた外面、minmod勾配、各セルの全流出Courant数 C が0.9以下になるよう時間分割。面値には勾配の半分に (1−C) を掛ける。AMRの細部、速度、冷却履歴の補間は残る。運動量や全エネルギーの完全保存は対象外。
+
+静止、一様鉛直流、符号混在の速度場で移流単独を検査。単精度で温位偏差の合計5000 Kに対し−0.0161 K。300 Kに戻す丸めもあるため、温位は水分と別の絶対誤差で判定。全領域の監査は等質量セルと仮定。前節の境界損失で液水にも蒸発潜熱を掛けていたため修正し、旧版も再計測。給湿、加熱、境界減衰、温度緩和、温位偏差輸送時の気圧による温度変化を差し引く。旧版では出発点の上下2層から、新版では鉛直面流束から後者を計算。450更新で1セル平均の累積差は水分−9.54e−4→−1.27e−9 kg/kg、熱−2191→+0.096 J/kg。CSVの水はearly_water+late_water、熱はheat_residual+late_heatを合計し1720320で割る。実大気の総量ではない。
+
+RTX 4070 Ti、seed 41、n4、連成AMR。100更新後350更新の交互同期中央値15.08→18.41 ms、720p描画転送70回3.14→3.24 ms。放電探索・監査・符号化を除く。動画では供給継続、発光148/160/200/272/308/444。448更新の液水は26.2%増。[Logroño実写](https://commons.wikimedia.org/wiki/File:Timelapse_CUMULONIMBUS_sobre_Logro%C3%B1o._Convecci%C3%B3n_07-05-2018.webm)と定性比較し、丸い雲頂が重なる一方、左側は計算領域の縁に沿った直線が見える。
+
+別実験で264、300更新の冷気縁から各6、7点、従来条件の312更新から9点を追跡。加熱と地表給湿を止めて180更新後までの最高格子高は14.17、14.28、38.51。雲水＋氷晶は全て0.01未満。最初の領域は外周減衰に近い。自律的な塔の発達は未確認。

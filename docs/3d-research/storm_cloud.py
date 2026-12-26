@@ -35,6 +35,8 @@ class Cloud:
         self.mesh=self.detail=None
         self.origin=self.next_origin=self.profile=np.uint64(0)
         self.parcels=self.updated=self.env=np.uint64(0)
+        self.conservative=False
+        self.work=np.uint64(0)
         self.unified=False
         self.ledger=np.uint64(0)
         self.feedback=1.
@@ -54,7 +56,8 @@ class Cloud:
         self.module.get_function(name)((int((n+255)//256),),(256,),args)
 
     def step(self,latent,wind):
-        self.call('evolve',self.v,self.q,self.V,self.Q,self.noise,F(self.time),F(latent),F(wind),F(self.storm),self.bins,self.next_bins,self.reserve,self.loading,self.profile,F(self.forcing),self.origin,self.next_origin,self.parcels,self.updated,self.env,F(self.feedback),np.int32(self.unified),self.ledger)
+        if self.conservative:self.advect_scalars()
+        self.call('evolve',self.v,self.q,self.V,self.Q,self.noise,F(self.time),F(latent),F(wind),F(self.storm),self.bins,self.next_bins,self.reserve,self.loading,self.profile,F(self.forcing),self.origin,self.next_origin,self.parcels,self.updated,self.env,F(self.feedback),np.int32(self.unified),self.ledger,np.int32(self.conservative))
         self.parcels,self.updated=self.updated,self.parcels
         self.origin,self.next_origin=self.next_origin,self.origin
         self.bins,self.next_bins=self.next_bins,self.bins
@@ -64,6 +67,18 @@ class Cloud:
         self.pressure()
         self.call('project',self.v,self.p)
         self.time+=1
+
+    def advect_scalars(self):
+        self.call('fv_pack',self.v,self.q,self.parcels,self.rhs)
+        self.substeps=max(1,int(np.ceil(float(self.rhs.max())/.9)))
+        dt=F(1/self.substeps)
+        if isinstance(self.work,cp.ndarray):self.work.fill(0)
+        for _ in range(self.substeps):
+            self.call('fv_step',self.v,self.q,self.Q,self.rhs,dt,self.env,self.work)
+            self.call('fv_step',self.v,self.bins,self.next_bins,self.rhs,dt,self.env,np.uint64(0))
+            self.q,self.Q=self.Q,self.q
+            self.bins,self.next_bins=self.next_bins,self.bins
+        self.call('fv_unpack',self.q,self.bins,self.parcels)
 
     def pressure(self):
         self.correct(20)
