@@ -44,24 +44,35 @@ __device__ float4 grow(float4 m,float excess,float cap,float* exchange){
  *exchange=result.x+result.y+result.z+result.w-before;
  return result;
 }
-extern "C" __global__ void evolve(float4* v,float4* q,float4* V,float4* Q,float* noise,float time,float latent,float wind,float storm,float4* bins,float4* result){
+extern "C" __global__ void evolve(float4* v,float4* q,float4* V,float4* Q,float* noise,float time,float latent,float wind,float storm,float4* bins,float4* result,float* reserve,float4* loading){
  GRID
  float4 u=v[i];
  float a=x-u.x,d=y-u.y,e=z-u.z;
  float4 w=tri(v,a,d,e),m=tri(q,a,d,e);
  // Perturbation temperature, vapor, condensate, advected texture.
  float n=tri(noise,x,10+.25f*time,z);
- float src=expf(-sq((x-69+5*sinf(time*.041f))/23)-sq((z-48)/17)-sq((y-6)/5));
- if(storm>0){
-    src=fmaxf(src,.34f*expf(-sq((x-78)/35)-sq((z-48)/26)-sq((y-6)/4)));
- }
- if(storm>0)src=sat((src-.046f)*1.13f);
- float feed=sat(src*(.42f+.19f*n+.14f*sinf(time*.13f+x*.32f)));
- m.x=mix(m.x,.78f+.16f*n,feed);
- m.y=mix(m.y,.875f+.063f*n,feed);
- if(storm>0){
-    m.y=mix(m.y,.94f+.024f*n,feed);
-    m.x=mix(m.x,.27f+.72f*expf(-sq((x-75)/23)-sq((z-45)/16))+.21f*sinf(x*.19f+.55f*sinf(time*.03f))*cosf(z*.22f)+.13f*n,feed*.76f);
+ float feed;
+ if(reserve){
+    // Stationary warm patch, with no prescribed pulse times or updraft centers.
+    float R=reserve[x+X*z];
+    float patch=sat(1-sq((x-.44f*X)/(.27f*X))-sq((z-.5f*Z)/(.38f*Z)));
+    float ground=noise[x+X*7+S*z]-.75f*noise[x+X*26+S*z];
+    feed=.34f*patch*expf(-sq((y-5)/4));
+    m.x=mix(m.x,(.21f+1.05f*R)*(1.f+.38f*tanhf(ground)+.13f*patch),feed);
+    m.y=mix(m.y,.91f+.10f*R+.025f*tanhf(ground),feed);
+ }else{
+    float src=expf(-sq((x-69+5*sinf(time*.041f))/23)-sq((z-48)/17)-sq((y-6)/5));
+    if(storm>0){
+       src=fmaxf(src,.34f*expf(-sq((x-78)/35)-sq((z-48)/26)-sq((y-6)/4)));
+    }
+    if(storm>0)src=sat((src-.046f)*1.13f);
+    feed=sat(src*(.42f+.19f*n+.14f*sinf(time*.13f+x*.32f)));
+    m.x=mix(m.x,.78f+.16f*n,feed);
+    m.y=mix(m.y,.875f+.063f*n,feed);
+    if(storm>0){
+       m.y=mix(m.y,.94f+.024f*n,feed);
+       m.x=mix(m.x,.27f+.72f*expf(-sq((x-75)/23)-sq((z-45)/16))+.21f*sinf(x*.19f+.55f*sinf(time*.03f))*cosf(z*.22f)+.13f*n,feed*.76f);
+    }
  }
  m.w=mix(m.w,n,feed);
  float cap=.98f*expf(.23f*m.x-.022f*y);
@@ -78,6 +89,7 @@ extern "C" __global__ void evolve(float4* v,float4* q,float4* V,float4* Q,float*
  m.x*=fade;m.y*=fade;m.z*=fade;
  w.x=mix(w.x,wind*(.2f+y*.012f),.028f)+.014f*noise[i];
  w.y=w.y*.984f+.053f*m.x-.026f*m.z;
+ if(loading)w.y-=.026f*(loading[i].x+loading[i].y);
  w.z=w.z*.98f+.014f*tri(noise,x+17,y,z+7);
  w.x*=fade;w.y*=fade*sat(y*.25f);w.z*=fade;
  V[i]=w;Q[i]=m;
@@ -333,4 +345,13 @@ extern "C" __global__ void sublimate(float4* q,float4* ice,float latent){
  ice[i].x-=loss;
  q[i].y+=loss;
  q[i].x-=(latent+.13f)*loss;
+}
+
+// Normalized boundary-layer supply, depleted by ventilation through its top.
+extern "C" __global__ void recharge(float* reserve,float4* v){
+ int j=blockIdx.x*blockDim.x+threadIdx.x;
+ if(j>=X*Z)return;
+ int i=j%X+X*11+S*(j/X);
+ float R=reserve[j];
+ reserve[j]=sat(R+.014f*(1-R)-.055f*fmaxf(0,v[i].y)*R);
 }

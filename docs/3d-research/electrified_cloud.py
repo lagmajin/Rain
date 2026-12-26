@@ -3,25 +3,30 @@ from storm_cloud import Cloud,SHAPE,F,cp,np
 from scipy.fft import dstn,idstn
 
 class Storm(Cloud):
-    def __init__(self,seed=41,efficiency=1.,droplets=False,cs=0.,sublimation=False):
+    def __init__(self,seed=41,efficiency=1.,droplets=False,cs=0.,sublimation=False,convection=False):
         if cs<0 or not np.isfinite(cs) or (cs and not droplets):
             raise ValueError("cs requires a finite nonnegative coefficient and droplet bins")
         self.cs,self.sublimation=cs,sublimation
         super().__init__(seed,True)
         if droplets:self.bins,self.next_bins=cp.zeros_like(self.q),cp.zeros_like(self.q)
         self.ice=cp.zeros_like(self.q)
+        if convection:
+            self.reserve=cp.ones((SHAPE[0],SHAPE[2]),F)
         self.tmpice=cp.zeros_like(self.ice)
         self.q[...,1]=.43*cp.exp(-.024*cp.arange(112)[None,:,None])
         self.efficiency=efficiency
         self.rng=np.random.default_rng(seed)
 
     def step(self,latent=1.2,wind=.34):
+        if isinstance(self.reserve,cp.ndarray):
+            self.call('recharge',self.reserve,self.v,n=self.reserve.size)
         if self.cs:
             self.call('strain_k',self.v,self.rhs,F(self.cs))
             self.call('entrain',self.rhs,self.q,self.bins,self.ice,self.Q,self.next_bins,self.tmpice)
             self.q,self.Q=self.Q,self.q
             self.bins,self.next_bins=self.next_bins,self.bins
             self.ice,self.tmpice=self.tmpice,self.ice
+        if isinstance(self.reserve,cp.ndarray):self.loading=self.ice
         super().step(latent,wind)
         if self.sublimation:
             self.call('sublimate',self.q,self.ice,F(latent))
@@ -94,11 +99,11 @@ class Storm(Cloud):
         return segments,amount
 
 
-def render(out,frames=360,seed=41,threshold=.034,neural=False,pressure="j20",classic=False,droplets=False,cs=0.,sublimation=False):
+def render(out,frames=360,seed=41,threshold=.034,neural=False,pressure="j20",classic=False,droplets=False,cs=0.,sublimation=False,convection=False):
     import subprocess
     from scipy.io import wavfile
     from lightning_thunder import pressure_sources,thunder
-    s=Storm(seed,droplets=droplets,cs=cs,sublimation=sublimation)
+    s=Storm(seed,droplets=droplets,cs=cs,sublimation=sublimation,convection=convection)
     s.sculpt=not classic
     if pressure!="j20":
         from pressure_network import configure
@@ -169,4 +174,5 @@ if __name__=='__main__':
     ap.add_argument("--droplets",action="store_true")
     ap.add_argument("--cs",type=float,default=0.,help="Smagorinsky scalar mixing coefficient, requires --droplets")
     ap.add_argument("--sublimation",action="store_true")
+    ap.add_argument("--convection",action="store_true")
     render(**vars(ap.parse_args()))

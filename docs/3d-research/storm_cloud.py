@@ -32,6 +32,7 @@ class Cloud:
     def __init__(self,seed,storm=False):
         self.bins=self.next_bins=np.uint64(0)
         self.storm=storm
+        self.reserve=self.loading=np.uint64(0)
         self.sculpt=False
         self.flash=cp.zeros(SHAPE,F)
         self.module=cp.RawModule(code=Path(__file__).with_name('storm_cloud.cu').read_text())
@@ -45,7 +46,7 @@ class Cloud:
         self.module.get_function(name)((int((n+255)//256),),(256,),args)
 
     def step(self,latent,wind):
-        self.call('evolve',self.v,self.q,self.V,self.Q,self.noise,F(self.time),F(latent),F(wind),F(self.storm),self.bins,self.next_bins)
+        self.call('evolve',self.v,self.q,self.V,self.Q,self.noise,F(self.time),F(latent),F(wind),F(self.storm),self.bins,self.next_bins,self.reserve,self.loading)
         self.bins,self.next_bins=self.next_bins,self.bins
         self.v,self.V=self.V,self.v
         self.q,self.Q=self.Q,self.q
