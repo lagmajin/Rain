@@ -1,0 +1,93 @@
+"""Independent cloud experiment. Requires CuPy/CUDA, SciPy and ffmpeg."""
+import argparse,subprocess
+from pathlib import Path
+import numpy as np
+import cupy as cp
+from scipy.ndimage import zoom
+
+SHAPE=(96,112,160)
+F=np.float32
+
+def turbulence(seed):
+    rng=np.random.default_rng(seed)
+    a=np.zeros(SHAPE,F)
+    for step in (16,8,4,2,1):
+        grid=rng.standard_normal(tuple(int(np.ceil(n/step)) for n in SHAPE),dtype=F)
+        a+=zoom(grid,np.array(SHAPE)/grid.shape,order=1)*step**.38
+    return cp.asarray(a/a.std())
+
+def atmosphere(h):
+    """Spherical atmosphere optical depths along a vertical set of rays."""
+    R=6360000.
+    mu=np.linspace(.64,.012,h)[:,None]
+    s=(np.arange(128)+.5)*2400.
+    altitude=np.sqrt(R*R+s*s+2*R*mu*s)-R
+    ray=2400*np.exp(-altitude/8000).sum(axis=1,keepdims=True)*np.array([5.8,13.5,33.1])*1e-6
+    haze=2400*np.exp(-altitude/1200).sum(axis=1,keepdims=True)*2.33e-5
+    # Dusk source colors. Neither term is an absolute spectral measurement.
+    return cp.asarray(.68*(-np.expm1(-ray))*np.exp(-haze)+
+                      (-np.expm1(-haze))*[.76,.45,.29]+[.012,.025,.065],dtype=F)
+
+class Cloud:
+    def __init__(self,seed):
+        self.module=cp.RawModule(code=Path(__file__).with_name('storm_cloud.cu').read_text())
+        self.v,self.q,self.V,self.Q=[cp.zeros(SHAPE+(4,),F) for _ in range(4)]
+        self.p,self.tmp,self.rhs,self.sun=[cp.zeros(SHAPE,F) for _ in range(4)]
+        self.noise=turbulence(seed)
+        self.time=0
+        self.sky=None
+
+    def call(self,name,*args,n=np.prod(SHAPE)):
+        self.module.get_function(name)((int((n+255)//256),),(256,),args)
+
+    def step(self,latent,wind):
+        self.call('evolve',self.v,self.q,self.V,self.Q,self.noise,F(self.time),F(latent),F(wind))
+        self.v,self.V=self.V,self.v
+        self.q,self.Q=self.Q,self.q
+        self.call('divergence',self.v,self.rhs)
+        for _ in range(20):
+            self.call('jacobi',self.p,self.tmp,self.rhs)
+            self.p,self.tmp=self.tmp,self.p
+        self.call('project',self.v,self.p)
+        self.time+=1
+
+    def render(self,w,h,angle):
+        rho=cp.maximum(self.q[...,2]-.003,0)*(.88+.19*cp.tanh(self.q[...,3]))
+        self.call('shade',self.q,rho,self.sun)
+        out=cp.empty((h,w,3),cp.uint8)
+        if self.sky is None or len(self.sky)!=h:self.sky=atmosphere(h)
+        self.call('march',rho,self.sun,self.noise,self.sky,out,np.int32(w),np.int32(h),F(angle),F(self.time),n=w*h)
+        return out.get()
+
+def run(out,frames,seed,latent,wind,stride,orbit):
+    sim=Cloud(seed)
+    w,h=1280,720
+    out.parent.mkdir(parents=True,exist_ok=True)
+    cmd=['ffmpeg','-loglevel','error','-y','-f','rawvideo','-pix_fmt','rgb24','-s',f'{w}x{h}','-r','30','-i','-','-c:v','libx264','-crf','16','-pix_fmt','yuv420p','-movflags','+faststart',str(out)]
+    with subprocess.Popen(cmd,stdin=subprocess.PIPE) as ff:
+        if orbit:
+            for i in range(350):sim.step(latent,wind)
+        else:
+            for i in range(50):sim.step(latent,wind)
+        for i in range(frames):
+            if not orbit:
+                for _ in range(stride):sim.step(latent,wind)
+            if i%40==0 or i==frames-1:
+                profile=sim.q[...,2].sum(axis=(0,2)).get()
+                print(i,sim.time,profile.sum(),np.where(profile>1)[0][[0,-1]] if profile.max()>1 else '-',float(abs(sim.v).max()),flush=True)
+            ff.stdin.write(sim.render(w,h,-.45+(2*np.pi if orbit else .95)*i/frames).tobytes())
+        ff.stdin.close()
+    if ff.returncode:raise RuntimeError('ffmpeg failed')
+    if orbit:return
+    np.savez_compressed(out.with_suffix('.npz'),velocity=sim.v[...,:3].get(),temperature_anomaly=sim.q[...,0].get(),vapor=sim.q[...,1].get(),liquid=sim.q[...,2].get())
+
+if __name__=='__main__':
+    p=argparse.ArgumentParser()
+    p.add_argument('--out',type=Path,default=Path('preview/cloud.mp4'))
+    p.add_argument('--frames',type=int,default=300)
+    p.add_argument('--seed',type=int,default=41)
+    p.add_argument('--latent',type=float,default=1.2)
+    p.add_argument('--wind',type=float,default=.34)
+    p.add_argument('--stride',type=int,default=1)
+    p.add_argument('--orbit',action='store_true',help='Freeze at step 350 and orbit once')
+    run(**vars(p.parse_args()))
