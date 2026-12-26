@@ -6,7 +6,14 @@ from scipy.ndimage import convolve, maximum_filter
 from PIL import Image,ImageDraw,ImageFilter,ImageChops
 from lightning_dbm import K
 
-def simulate(n=36,steps=750,seed=31,eta=2.,trigger=.025,tol=2e-4):
+def simulate(n=36,steps=750,seed=31,eta=2.,trigger=.025,tol=2e-4, potential_mode="full", observe=None, replay=None):
+    if potential_mode not in ("full","neural"):
+        raise ValueError(potential_mode)
+    neural = potential_mode == "neural"
+    if neural:
+        raw = Path(__file__).with_name("field-weights.js").read_text()
+        layers = json.loads(raw.split("=",1)[1].strip().rstrip(";"))["potential"] + [1.,1.]
+    sweeps = 0
     rng=np.random.default_rng(seed)
     x,y,z=np.indices((n,n,n)); s=n/36
     def cloud(cx,cy,cz,sx,sy,sz):
@@ -23,14 +30,29 @@ def simulate(n=36,steps=750,seed=31,eta=2.,trigger=.025,tol=2e-4):
         free=~fixed
         v[down]=-1;v[up|ground]=0
         for it in range(3000):
+            sweeps += 1
+            # Bound inference to the first 100 sweeps, then use plain physics.
+            omega = layers[(it-1)%10] if neural and 0 < it <= 100 else 1.
             for c in (0,1):
                 avg=(convolve(v,K,mode='nearest')+rho)/6
-                select=free&(parity==c);v[select]=avg[select]
+                select=free&(parity==c)
+                if omega != 1.:
+                    avg = v + omega*(avg-v)
+                v[select]=avg[select]
             if it%10==0:
                 residual=np.max(np.abs(((convolve(v,K,mode='nearest')+rho)/6-v)[free]),initial=0)
                 if residual<tol:break
         if residual>=tol:raise RuntimeError('Poisson solver did not converge')
         residuals.append(float(residual))
+        if observe is not None:
+            observe(step,v,len(edges))
+        if replay is not None:
+            reference,counts = replay
+            if step+1 == len(counts):
+                break
+            for e in reference[counts[step]:counts[step+1]]:
+                (up if e['kind']=='up' else down)[tuple(e['b'])]=True
+            continue
         field=-v[:,1,:]
         # Distinct field peaks represent independent ground initiation sites.
         # Recompute after each initiation, so the established channel can screen
@@ -76,7 +98,7 @@ def simulate(n=36,steps=750,seed=31,eta=2.,trigger=.025,tol=2e-4):
                         edges.append(dict(a=list(q),b=p,kind='connection'));connected=True;break
                 if connected:break
             break
-    return dict(n=n,eta=eta,seed=seed,trigger=trigger,edges=edges,connected=connected,
+    return dict(potential_mode=potential_mode,sweeps=sweeps,n=n,eta=eta,seed=seed,trigger=trigger,edges=edges,connected=connected,
                 upward_start=start,upward_sources=sources,residual_max=max(residuals),charge='three gaussian regions, dimensionless')
 
 def stroke_distances(data,cell_m=50.):
@@ -163,12 +185,12 @@ def render(data,out,cell_m=50.,speed=1.e8):
     if ff.wait():raise RuntimeError('ffmpeg failed')
 
 if __name__=='__main__':
-    ap=argparse.ArgumentParser();ap.add_argument('--seed',type=int,default=31)
+    ap=argparse.ArgumentParser();ap.add_argument('--potential-mode',choices=['full','neural'],default='full');ap.add_argument('--seed',type=int,default=31)
     ap.add_argument('--cell-m',type=float,default=50.)
     ap.add_argument('--stroke-speed',type=float,default=1.e8)
     ap.add_argument('--output',type=Path,default=Path('preview/lightning-attachment.mp4'))
     a=ap.parse_args();a.output.parent.mkdir(parents=True,exist_ok=True)
-    data=simulate(seed=a.seed);a.output.with_suffix('.json').write_text(json.dumps(data,indent=2))
+    data=simulate(seed=a.seed,potential_mode=a.potential_mode);a.output.with_suffix('.json').write_text(json.dumps(data,indent=2))
     render(data,a.output,cell_m=a.cell_m,speed=a.stroke_speed)
     print('edges',len(data['edges']),'up start',data['upward_start'],'connected',data['connected'],'residual',data['residual_max'])
 

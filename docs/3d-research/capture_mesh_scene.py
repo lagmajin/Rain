@@ -34,6 +34,10 @@ def main():
     ap.add_argument('--start', type=float, default=0)
     ap.add_argument('--background', default='vignaioli_night')
     ap.add_argument('--fov', type=float, default=44, help='vertical field of view in degrees')
+    ap.add_argument('--wind-mode',choices=['full','neural'],default='full')
+    ap.add_argument('--potential-mode',choices=['full','neural'],default='full')
+    ap.add_argument('--pressure-iterations',type=int,help='fixed-gain wind control, 16..512')
+    ap.add_argument('--field-probe',action='store_true')
     ap.add_argument('--lightning', action='store_true', help='enable the standalone lightning demonstration')
     ap.add_argument('--mode', choices=('storm','rain','drizzle'), default='storm')
     ap.add_argument('--aim-x', type=float, default=.5)
@@ -69,12 +73,16 @@ def main():
         ap.error('road material must contain color, normal and height')
     if boundary is not None and (not isinstance(boundary,list) or not boundary):
         ap.error('boundary must be a nonempty array of min/max boxes')
-    params = dict(lightning=1 if args.lightning else 0, mode=args.mode, mesh='voxel', occupancy='texture', showmesh=1, bg=args.background,
+    params = dict(windMode=args.wind_mode,lightning=1 if args.lightning else 0, mode=args.mode, mesh='voxel', occupancy='texture', showmesh=1, bg=args.background,
                   fov=args.fov, aimX=args.aim_x, aimY=args.aim_y,
                   dropVariety=args.drop_variety, micro=args.micro, subgrid=args.subgrid, grime=args.grime, farRain=args.far_rain,
                   lens=1 if args.lens=='on' else 0, lensDrops=args.lens_drops, lensFog=args.lens_fog,
                   lensDiffraction=args.lens_diffraction,
                   controls=0)
+    if args.pressure_iterations is not None:
+        if args.wind_mode!='full' or not 16 <= args.pressure_iterations <= 512:
+            ap.error('pressure iterations require full mode and 16..512')
+        params['pressureIterations']=args.pressure_iterations
     if not args.no_auto_ground:
         params['autoground'] = 1
     if args.debris is not None:
@@ -97,6 +105,13 @@ def main():
                              ';window.rainGroundGeometry=' + json.dumps(ground, separators=(',', ':')) +
                              ';window.rainSceneGeometry=' + json.dumps(boundary, separators=(',', ':')) +
                              ';window.rainRoadMaterial=' + json.dumps(road_material, separators=(',', ':')))
+        if args.lightning and args.potential_mode=='neural':
+            from lightning_attachment import simulate
+            bolt=simulate(potential_mode='neural')
+            page.add_init_script('window.rainBolt='+json.dumps(bolt)+';')
+        if args.field_probe:
+            from field_probe import FieldProbe
+            probe=FieldProbe()
         page.goto(url, timeout=240000)
         if errors:
             raise RuntimeError('; '.join(errors))
@@ -131,6 +146,8 @@ def main():
             for frame in range(round(args.seconds * args.fps)):
                 data = page.evaluate("t=>{renderAt(t);return canvas.toDataURL('image/jpeg',.97).split(',')[1]}",
                                      args.start + frame / args.fps)
+                if args.field_probe and frame % max(1,round(args.fps/4))==0:
+                    probe.sample(page)
                 encoder.stdin.write(base64.b64decode(data))
                 if args.sound:
                     count=round((frame+1)*48000/args.fps)-round(frame*48000/args.fps)
@@ -158,6 +175,8 @@ def main():
                 print('Glass contacts (s, px, px):',page.evaluate('''()=>[...rainLensHits.values()].flat()
                     .map(h=>[h.tick/stepHz,Math.round(h.x*H),Math.round((1-h.y)*H)])'''),flush=True)
             print('Pollution (µg):', page.evaluate('rainPollutionUg()'), flush=True)
+            if args.field_probe:
+                probe.finish(page,args.output)
             print('Water (mm³):', page.evaluate('rainWaterMM3()'), flush=True)
         finally:
             encoder.stdin.close()

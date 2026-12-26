@@ -30,6 +30,7 @@ html,body{margin:0;background:#000}canvas{display:block}
 <script src="rain-debris.js"></script>
 <script src="rain-litter.js"></script>
 <script src="rain-pines.js"></script>
+<script src="field-weights.js"></script>
 <script src="rain-fluid.js"></script>
 <script src="rain-optics.js"></script>
 <script src="lightning-path.js"></script>
@@ -1381,7 +1382,7 @@ function scatteringFor(settings){
   }):null;
 }
 const scattering=scatteringFor(optics);
-const lightning=createRainLightning({gl,program,path:lightningPath,enabled:physicsOptions.get('lightning')==='1'});
+const lightning=createRainLightning({gl,program,path:window.rainBolt || lightningPath,enabled:physicsOptions.get('lightning')==='1'});
 window.rainLightning=lightning;
 const trees=!!pineMesh;
 const sceneView=physicsOptions.get('showmesh')==='1'

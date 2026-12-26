@@ -1,6 +1,6 @@
 // Incompressible wind box with periodic X/Z and optional solids. The three components live on the lower
 // MAC faces of each cell. The texture is a lossless flattening of XYZ.
-function createRainFluid(gl,program,random,profile,boundary="street",vented=true,sceneGeometry=null){
+function createRainFluid(gl,program,random,profile,boundary="street",vented=true,sceneGeometry=null,solver=new URLSearchParams(location.search)){
   const settings={
     balanced:[0.80,0.60,7.5],
     initial:[0.28,0.65,6.5],
@@ -278,8 +278,9 @@ void main(){
   // fluid flag, divergence and inverse diagonal. Start at zero each step
   // so restoring just the velocity is sufficient for deterministic seeks.
   // Diagnostic override for convergence studies. Default remains unchanged.
-  const requestedIterations=Number(new URLSearchParams(location.search).get('pressureIterations'));
-  const iterations=Number.isInteger(requestedIterations)&&requestedIterations>=16&&requestedIterations<=512?requestedIterations:88;
+  const requestedIterations=Number(solver.get('pressureIterations'));
+  const neural=bounded&&solver.get('windMode')==='neural';
+  const iterations=neural?fieldWeights.wind.length+8:Number.isInteger(requestedIterations)&&requestedIterations>=16&&requestedIterations<=512?requestedIterations:88;
   const initPressure=bounded&&shader(`
 void main(){
   ivec3 i=cellIndex();
@@ -292,6 +293,7 @@ void main(){
 }`);
   const relax=bounded&&shader(`
 uniform int parity;
+uniform float gain;
 void main(){
   ivec3 i=cellIndex();
   vec4 m=texelFetch(a,addr(i),0);
@@ -299,7 +301,7 @@ void main(){
     vec3 lo=vec3(texelFetch(a,addr(i-X),0).x,i.y>0?texelFetch(a,addr(i-Y),0).x:0.,texelFetch(a,addr(i-Z),0).x);
     vec3 hi=vec3(texelFetch(a,addr(i+X),0).x,i.y<15?texelFetch(a,addr(i+Y),0).x:0.,texelFetch(a,addr(i+Z),0).x);
     float next=(dot(lo+hi,1./(dx*dx))-m.z)*m.w;
-    m.x+=1.84*(next-m.x);
+    m.x+=${neural?"gain":"1.84"}*(next-m.x);
   }
   outV=m;
 }`);
@@ -337,7 +339,9 @@ void main(){
       pass(initPressure,temp[0],[predicted]);
       gl.useProgram(relax);
       const color=gl.getUniformLocation(relax,'parity');
+      const gain=neural&&gl.getUniformLocation(relax,'gain');
       for(let n=0;n<2*iterations;n++){
+        if(neural&&!(n&1))gl.uniform1f(gain,fieldWeights.wind[n>>1]??1.84);
         gl.uniform1i(color,n&1);pass(relax,temp[1-n%2],[temp[n%2]]);
       }
       pass(enforce,velocity,[predicted,temp[0]]);
@@ -362,11 +366,12 @@ void main(){
     gl.copyTexSubImage2D(gl.TEXTURE_2D,0,0,0,0,0,width,height);
     gl.bindFramebuffer(gl.FRAMEBUFFER,null);
   }
-  function inspect(){
+  function inspect(raw=false){
     const v=new Float32Array(N*4);
     gl.bindFramebuffer(gl.FRAMEBUFFER,velocity.fbo);
     gl.readPixels(0,0,width,height,gl.RGBA,gl.FLOAT,v);
     gl.bindFramebuffer(gl.FRAMEBUFFER,null);
+    if(raw)return v;
     const rise=j=>1-Math.exp(-j*spacing[1]/3);
     const plume=Array.from({length:nz},(_,k)=>lift*(1-.52*Math.cos(2*Math.PI*((k+.5)/32-.14))));
     let before=0,after=0,peak=0;
