@@ -29,7 +29,12 @@ def atmosphere(h):
                       (-np.expm1(-haze))*[.76,.45,.29]+[.012,.025,.065],dtype=F)
 
 class Cloud:
-    def __init__(self,seed,storm=False):
+    def __init__(self,seed,storm=False,padding=0,through=False):
+        if padding<0 or padding%4:raise ValueError("padding must be a nonnegative multiple of four")
+        self.shape=(96+2*padding,112,160+2*padding)
+        self.inlet=np.uint64(0)
+        self.through=through
+
         self.bins=self.next_bins=np.uint64(0)
         self.storm=storm
         self.mesh=self.detail=None
@@ -44,15 +49,17 @@ class Cloud:
         self.forcing=1.
         self.reserve=self.loading=np.uint64(0)
         self.sculpt=False
-        self.flash=cp.zeros(SHAPE,F)
-        self.module=cp.RawModule(code=Path(__file__).with_name('storm_cloud.cu').read_text())
-        self.v,self.q,self.V,self.Q=[cp.zeros(SHAPE+(4,),F) for _ in range(4)]
-        self.p,self.tmp,self.rhs,self.sun=[cp.zeros(SHAPE,F) for _ in range(4)]
+        self.flash=cp.zeros(self.shape,F)
+        self.module=cp.RawModule(code=f"#define PAD {padding}\n#define THROUGH {int(through)}\n"+Path(__file__).with_name('storm_cloud.cu').read_text())
+        self.v,self.q,self.V,self.Q=[cp.zeros(self.shape+(4,),F) for _ in range(4)]
+        self.p,self.tmp,self.rhs,self.sun=[cp.zeros(self.shape,F) for _ in range(4)]
         self.noise=turbulence(seed)
+        if padding:self.noise=cp.pad(self.noise,((padding,padding),(0,0),(padding,padding)),mode="reflect")
         self.time=0
         self.sky=None
 
-    def call(self,name,*args,n=np.prod(SHAPE)):
+    def call(self,name,*args,n=None):
+        if n is None:n=self.p.size
         self.module.get_function(name)((int((n+255)//256),),(256,),args)
 
     def step(self,latent,wind):
@@ -74,8 +81,8 @@ class Cloud:
         dt=F(1/self.substeps)
         if isinstance(self.work,cp.ndarray):self.work.fill(0)
         for _ in range(self.substeps):
-            self.call('fv_step',self.v,self.q,self.Q,self.rhs,dt,self.env,self.work)
-            self.call('fv_step',self.v,self.bins,self.next_bins,self.rhs,dt,self.env,np.uint64(0))
+            self.call('fv_step',self.v,self.q,self.Q,self.rhs,dt,self.env,self.work,self.inlet,np.int32(0))
+            self.call('fv_step',self.v,self.bins,self.next_bins,self.rhs,dt,self.env,np.uint64(0),self.inlet,np.int32(1))
             self.q,self.Q=self.Q,self.q
             self.bins,self.next_bins=self.next_bins,self.bins
         self.call('fv_unpack',self.q,self.bins,self.parcels)

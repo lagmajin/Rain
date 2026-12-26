@@ -188,3 +188,34 @@ seed 41。前回候補444更新で水蒸気を保持して移行し供給停止�
 RTX 4070 Ti、seed 41、n4、連成AMR。100更新後350更新の交互同期中央値15.08→18.41 ms、720p描画転送70回3.14→3.24 ms。放電探索・監査・符号化を除く。動画では供給継続、発光148/160/200/272/308/444。448更新の液水は26.2%増。[Logroño実写](https://commons.wikimedia.org/wiki/File:Timelapse_CUMULONIMBUS_sobre_Logro%C3%B1o._Convecci%C3%B3n_07-05-2018.webm)と定性比較し、丸い雲頂が重なる一方、左側は計算領域の縁に沿った直線が見える。
 
 別実験で264、300更新の冷気縁から各6、7点、従来条件の312更新から9点を追跡。加熱と地表給湿を止めて180更新後までの最高格子高は14.17、14.28、38.51。雲水＋氷晶は全て0.01未満。最初の領域は外周減衰に近い。自律的な塔の発達は未確認。
+
+## 風上からの湿潤流入と領域サイズ
+
+    python docs/3d-research/electrified_cloud.py --droplets --cs .23 --sublimation --pressure n4 --convection --composite --frames 450 --cold-pool --conservative --padding 40 --inflow-rh .88 --edge .95 --out preview/wide.mp4
+    python docs/3d-research/check_inflow.py --padding 16 --out preview/open-controls.csv
+    python docs/3d-research/check_unified.py --fv --padding 40 --inflow-rh .88 --budget --out preview/wide-budget.csv
+    python docs/3d-research/check_unified.py --fv --padding 40 --inflow-rh .88 --native --out preview/wide-front.csv
+    python docs/3d-research/check_unified.py --fv --padding 40 --inflow-rh .88 --out preview/wide-time.csv
+    python docs/3d-research/check_fv.py
+
+padding は水平各端に追加するセル数（4の倍数）。中央の初期ノイズ・熱源の幅を保ち、追加部ではノイズを鏡映する。鉛直112層は共通。風上・風下の法線風速を各高度で同じ値に固定し、外側6セルで背景風へ緩和する。[流入値指定、流出時ゼロ勾配](https://doc.openfoam.com/2312/tools/processing/boundary-conditions/rtm/derived/inletOutlet/inletOutlet/)を水蒸気と温位偏差などに適用。雨・氷・雲水は流出のみ。地表の流入相対湿度を指定し、環境との差を高さ1.5 kmで1/eにする。これは実験用の仮定。風向は正のx方向に限定。横の二面と上端の緩衝層は残り、圧力波を完全に通す境界ではない。
+
+[Torriらの冷気外出流による対流開始の研究](https://arxiv.org/abs/1511.02815)を参考に、冷気縁の上昇と湿気の効果を分けて検査。seed 41、192×112×128で12更新ごとに検出。閉鎖時の初回は276、環境湿度で開放すると168、流入地表RHを78%から88%に上げても168。開放2条件の検出時刻4回は全て一致。444更新の雲水＋氷晶の全格子和は42585→42728（+0.33%）。同じ湿潤流入で雨の蒸発冷却だけを止めた感度試験では検出0回。判定には低温の条件も含むため、全ての上昇流が消えたという意味ではない。開放時にはx端の減衰も外れるため、早期化を給湿だけには帰属できない。
+
+別試験で168更新後に地表の熱源・給湿を切り、流入を環境湿度に戻した。背景風と既存の雲は残る。高度10セルから16点の軌跡を180更新追い、領域を出た時点で打ち切る。最高到達高度の中央値17.16セル、最大33.19セル。鉛直120 m換算で2.06 kmと3.98 km。5点が途中流出。最大高度の点はその時点で負浮力かつ雲水＋氷晶がほぼゼロ。前線近傍の上昇検出だけでは深い対流の自立は示せない。
+
+収支では各移流の直前に風上と風下の状態を読み、流入蒸気、流出蒸気＋雲水、氷、雨を計上。流入出熱には顕熱と蒸気潜熱を含め、氷の融解熱を別に補正する。水分と熱の残差は前節と同じ列を各領域のセル数で規格化。192×112×128の450更新では−1.60e−9 kg/kg、+0.0686 J/kg。RTX 4070 Ti、n4と連成AMR、前節同様の交互測定で元の格子から25.64→38.09 ms/更新、720p描画転送4.50→5.17 ms。別実行間でGPU負荷は変動する。
+
+動画用に240×112×176へ広げた場合、同じ450更新で流入水蒸気4753.69、流出蒸気＋雲水4916.20、氷341.67、雨9.82（混合比の格子和）。地表等の正味供給9037.06、緩衝層損失5972.73。水分残差−1.41e−9 kg/kg、熱残差+0.0747 J/kg。元サイズとの交互測定は13.55→36.94 ms/更新、描画2.65→4.55 ms。セル数2.75倍。n4を両方に使用し、ニューラル単独の効果は未測定。
+
+    python docs/3d-research/check_unified.py --fv --padding 40 --inflow-rh .88 --native --duration 360 --out preview/wide-long.csv
+    python docs/3d-research/electrified_cloud.py --droplets --cs .23 --sublimation --pressure n4 --convection --composite --frames 732 --cut-at 372 --cold-pool --conservative --padding 40 --inflow-rh .88 --edge .95 --out preview/cut.mp4
+    python docs/3d-research/track_overlay.py preview/wide-long.csv preview/track.ass --padding 40 --frames 732
+    cd preview
+    ffmpeg -i cut.silent.mp4 -i cut.wav -vf "tmix=frames=4:enable='gte(n,540)',ass=track.ass" -c:v libx264 -crf 15 -c:a aac -b:a 192k -movflags +faststart ascent.mp4
+
+この領域で最初に検出した372更新で地表供給を切り、入口の湿度を環境に戻す。追跡点は速度を補間して移動し、その位置での浮力を黄（正）と青（ゼロ以下）で表示。雲に隠れている点も投影する。最高高度表示はその時刻に領域内にいる点の最大。初期高度1.2 km、14点の個別最高高度の中央値4.35 km、最大5.62 km（556更新）。552更新で正浮力2/14、642更新で0/7、732更新で1/3。11点が流出し、最高点は横の緩衝層に近い。既存の雲との混合や圧力による持ち上げもあり、独立した積乱雲の持続を断定できない。末尾7秒は音響用に雲を固定してカメラだけ回転。映像時間は物理時間と異なる。
+
+[Logroño実写](https://commons.wikimedia.org/wiki/File:Timelapse_CUMULONIMBUS_sobre_Logro%C3%B1o._Convecci%C3%B3n_07-05-2018.webm)の0、274、549、823フレームを参照。低い雲列から塔が突出し上部が横へ流れる。計算でも上部の広がりは見えるが、側面に長い滑らかな筋が残り、実写ほど小さな膨らみが独立していない。映像の形の定性比較であり、現地の温湿度や成長速度との照合はしていない。比較版は両映像とも1120×630を左80・上12から切り出している。追跡版は端の点が見えるように全画幅を使用。
+
+追跡版左下は画面外を含む軌跡。横軸は供給停止後0〜360更新。雲水＋氷晶の格子和は372更新の70767から732更新の23448まで減少。流出の寄与もある。後半に同じ地表付近で放電判定が4更新ごとに繰り返される問題が残る。動画では18秒以降に4フレーム平均を適用して明滅を抑えた。雷鳴と放電イベント自体はそのまま。

@@ -3,11 +3,13 @@ from storm_cloud import Cloud,SHAPE,F,cp,np
 from scipy.fft import dstn,idstn
 
 class Storm(Cloud):
-    def __init__(self,seed=41,efficiency=1.,droplets=False,cs=0.,sublimation=False,convection=False,amr=False,two_way=False,composite=False,cold_pool=False,cape=False,lapse=6.6,surface_rh=.78,history=False,edge=0.,unified=False,conservative=False):
+    def __init__(self,seed=41,efficiency=1.,droplets=False,cs=0.,sublimation=False,convection=False,amr=False,two_way=False,composite=False,cold_pool=False,cape=False,lapse=6.6,surface_rh=.78,history=False,edge=0.,unified=False,conservative=False,padding=0,inflow_rh=None):
         if cs<0 or not np.isfinite(cs) or (cs and not droplets):
             raise ValueError("cs requires a finite nonnegative coefficient and droplet bins")
         self.cs,self.sublimation=cs,sublimation
-        super().__init__(seed,True)
+        if inflow_rh is not None and (not conservative or not 0<=inflow_rh<=1):
+            raise ValueError("inflow requires conservative transport and RH in [0,1]")
+        super().__init__(seed,True,padding,inflow_rh is not None)
         if not 0<=edge<=1:raise ValueError("edge must be in [0,1]")
         self.conservative=conservative
         if conservative:unified=True
@@ -15,15 +17,15 @@ class Storm(Cloud):
         if unified:history=droplets=cold_pool=True
         if cape or history:
             from sounding import profile
-            self.set_sounding(*profile(SHAPE[1],lapse,surface_rh))
+            self.set_sounding(*profile(self.shape[1],lapse,surface_rh))
             if history:self.init_history(self.sounding)
         if droplets:self.bins,self.next_bins=cp.zeros_like(self.q),cp.zeros_like(self.q)
         self.cold_pool=cold_pool
         self.rain=np.uint64(0)
         self.cooling=self.supply=1.
         if cold_pool:
-            self.rain,self.rain_tmp,self.cold,self.cold_tmp,self.source=[cp.zeros(SHAPE,F) for _ in range(5)]
-            self.runoff=cp.zeros((SHAPE[0],SHAPE[2]),F)
+            self.rain,self.rain_tmp,self.cold,self.cold_tmp,self.source=[cp.zeros(self.shape,F) for _ in range(5)]
+            self.runoff=cp.zeros((self.shape[0],self.shape[2]),F)
         self.composite=composite
         self.amr=amr or two_way or composite
         self.coarse=None
@@ -35,12 +37,22 @@ class Storm(Cloud):
         self.buffers=[None,None]
         self.ice=cp.zeros_like(self.q)
         if convection:
-            self.reserve=cp.ones((SHAPE[0],SHAPE[2]),F)
+            self.reserve=cp.ones((self.shape[0],self.shape[2]),F)
         self.tmpice=cp.zeros_like(self.ice)
         self.q[...,1]=.43*cp.exp(-.024*cp.arange(112)[None,:,None])
         self.efficiency=efficiency
         self.rng=np.random.default_rng(seed)
         if unified:self.integrate_water()
+        if self.through:self.set_inflow(inflow_rh)
+
+    def set_inflow(self,rh=None):
+        """None restores the ambient sounding while keeping the through-flow."""
+        from sounding import mixing
+        if not self.through:raise ValueError("closed domain")
+        T,ambient,p=self.sounding[:,1:4].T
+        if rh is not None and not 0<=rh<=1:raise ValueError("invalid RH")
+        humidity=ambient if rh is None else ambient+(rh-ambient)*np.exp(-self.sounding[:,0]/1500.)
+        self.inlet=cp.asarray(mixing(T,p,humidity)/self.scale,dtype=F)
 
     def integrate_water(self,preserve=False):
         self.unified=True
@@ -54,9 +66,9 @@ class Storm(Cloud):
         return self.parcels if self.unified else np.uint64(0)
 
     def set_sounding(self,data,info):
-        if data.shape!=(SHAPE[1],6) or not np.isfinite(data).all():raise ValueError("invalid grid profile")
+        if data.shape!=(self.shape[1],6) or not np.isfinite(data).all():raise ValueError("invalid grid profile")
         self.sounding,self.parcel=data,info
-        if not isinstance(self.origin,cp.ndarray):self.origin,self.next_origin=cp.zeros(SHAPE,F),cp.zeros(SHAPE,F)
+        if not isinstance(self.origin,cp.ndarray):self.origin,self.next_origin=cp.zeros(self.shape,F),cp.zeros(self.shape,F)
         self.profile=cp.asarray(np.column_stack((data[:,1]-273.15,data[:,5])),dtype=F)
 
     def init_history(self,data):
@@ -69,6 +81,7 @@ class Storm(Cloud):
         self.updated=cp.empty_like(self.q)
 
     def step(self,latent=1.2,wind=.34):
+        if self.through and not 0<=wind<=.65:raise ValueError("through-flow wind must be in [0,.65]")
         if isinstance(self.reserve,cp.ndarray):
             self.call('recharge',self.reserve,self.v,n=self.reserve.size)
         if self.cs:
@@ -104,7 +117,7 @@ class Storm(Cloud):
         # Two alternating workspaces keep old child states alive during advection.
         index=self.time%2
         if self.buffers[index] is None:
-            self.buffers[index]=[cp.empty_like(self.q),cp.empty(SHAPE,cp.int32)]
+            self.buffers[index]=[cp.empty_like(self.q),cp.empty(self.shape,cp.int32)]
         buf=self.buffers[index]
         base,mask=buf[:2]
         self.call('tag_edge',self.q,self.ice,base,mask)
@@ -133,7 +146,7 @@ class Storm(Cloud):
         n=8*ids.size
         if self.poisson is None or self.poisson.shape[1]<n:
             self.poisson=cp.empty((3,((n+524287)//524288)*524288),F)
-        if self.coarse is None:self.coarse=cp.empty((3,)+SHAPE,F)
+        if self.coarse is None:self.coarse=cp.empty((3,)+self.shape,F)
         rhs,p,tmp=self.poisson[:,:n]
         div,c,scratch=self.coarse
         args=(ids,np.int32(ids.size),mask)
@@ -188,7 +201,7 @@ class Storm(Cloud):
 
     def field(self):
         charge=self.ice[...,2]+self.ice[...,3]
-        a=charge.reshape(24,4,28,4,40,4).mean(axis=(1,3,5)).get()
+        a=charge.reshape(self.shape[0]//4,4,28,4,self.shape[2]//4,4).mean(axis=(1,3,5)).get()
         lam=sum((2-2*np.cos(np.pi*np.arange(1,n+1)/(n+1))).reshape([-1 if j==i else 1 for j in range(3)]) for i,n in enumerate(a.shape))
         phi=idstn(dstn(a,type=1)*16/lam,type=1)
         E=np.linalg.norm(np.gradient(phi,4),axis=0)
@@ -196,7 +209,7 @@ class Storm(Cloud):
 
     def discharge(self,threshold=.034):
         phi,E=self.field()
-        cloudy=self.density().reshape(24,4,28,4,40,4).mean(axis=(1,3,5)).get()>.018
+        cloudy=self.density().reshape(self.shape[0]//4,4,28,4,self.shape[2]//4,4).mean(axis=(1,3,5)).get()>.018
         E[~cloudy]=0
         if E.max()<threshold:return None
         origin=np.array(np.unravel_index(E.argmax(),E.shape))
@@ -239,11 +252,11 @@ class Storm(Cloud):
         return segments,amount
 
 
-def render(out,frames=360,seed=41,threshold=.034,neural=False,pressure="j20",classic=False,droplets=False,cs=0.,sublimation=False,convection=False,amr=False,two_way=False,composite=False,cold_pool=False,cape=False,lapse=6.6,surface_rh=.78,history=False,edge=0.,unified=False,conservative=False):
+def render(out,frames=360,seed=41,threshold=.034,neural=False,pressure="j20",classic=False,droplets=False,cs=0.,sublimation=False,convection=False,amr=False,two_way=False,composite=False,cold_pool=False,cape=False,lapse=6.6,surface_rh=.78,history=False,edge=0.,unified=False,conservative=False,padding=0,inflow_rh=None,cut_at=None):
     import subprocess
     from scipy.io import wavfile
     from lightning_thunder import pressure_sources,thunder
-    s=Storm(seed,droplets=droplets,cs=cs,sublimation=sublimation,convection=convection,amr=amr,two_way=two_way,composite=composite,cold_pool=cold_pool,cape=cape,lapse=lapse,surface_rh=surface_rh,history=history,edge=edge,unified=unified,conservative=conservative)
+    s=Storm(seed,droplets=droplets,cs=cs,sublimation=sublimation,convection=convection,amr=amr,two_way=two_way,composite=composite,cold_pool=cold_pool,cape=cape,lapse=lapse,surface_rh=surface_rh,history=history,edge=edge,unified=unified,conservative=conservative,padding=padding,inflow_rh=inflow_rh)
     if unified or conservative:history=droplets=True
     s.sculpt=not classic
     if pressure!="j20":
@@ -264,6 +277,9 @@ def render(out,frames=360,seed=41,threshold=.034,neural=False,pressure="j20",cla
     size_log=[]
     age=100
     for i in range(frames):
+        if i==cut_at:
+            s.forcing=s.supply=0.
+            if s.through:s.set_inflow()
         s.step()
         if i%4==3:
             event=s.discharge(threshold)
@@ -290,7 +306,7 @@ def render(out,frames=360,seed=41,threshold=.034,neural=False,pressure="j20",cla
         np.savetxt(out.with_suffix('.sizes.csv'),size_log,delimiter=',',header='step,r3,r7,r13,r22,effective_radius_um')
     segments=[];times=[];energy=[]
     for i,edges,amount in events:
-        segments.extend((edges[...,::-1]-[80,0,48])*18)
+        segments.extend((edges[...,::-1]-[80+padding,0,48+padding])*18)
         times.extend([i/30]*len(edges))
         energy.extend([1700*amount/len(edges)]*len(edges))
     audio=np.zeros(((frames+210)*1600,2))
@@ -330,4 +346,7 @@ if __name__=='__main__':
     ap.add_argument("--edge",type=float,default=0.,help="thin filament suppression, 0 to 1")
     ap.add_argument("--unified",action="store_true",help="shared saturation adjustment for history, cloud bins and rain")
     ap.add_argument("--conservative",action="store_true",help="finite-volume thermodynamic transport (implies --unified)")
+    ap.add_argument("--padding",type=int,default=0)
+    ap.add_argument("--inflow-rh",type=float,help="open x faces with prescribed surface RH")
+    ap.add_argument("--cut-at",type=int,help="stop surface forcing and restore ambient inlet after N updates")
     render(**vars(ap.parse_args()))

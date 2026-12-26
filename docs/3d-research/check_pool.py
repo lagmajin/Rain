@@ -6,9 +6,9 @@ from electrified_cloud import Storm
 from pressure_network import configure
 
 
-def simulation(mode):
+def simulation(mode,**kwargs):
     s=Storm(droplets=True,cs=.23,sublimation=True,convection=True,
-            composite=True,cold_pool=mode!='base')
+            composite=True,cold_pool=mode!='base',**kwargs)
     configure(s,'n4')
     s.sculpt=True
     s.cooling=float(mode!='no_cooling')

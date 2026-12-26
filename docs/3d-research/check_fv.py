@@ -1,4 +1,4 @@
-"""Transport-only tests with closed boundaries and no sources."""
+"""Transport-only tests with closed boundaries and prescribed through-flow."""
 from check_unified import make,cp,np
 
 s=make(True)
@@ -38,3 +38,24 @@ for _ in range(5):
     # area-integrated drift separately (mean 1e-4 K per original pulse cell).
     assert abs(totals()[5]-before[5])<.1
 print('transport residual',totals()-before)
+
+# The inlet and outlet see the same air mass, even with subcycling.
+s=make(True,padding=4,conservative=True,inflow_rh=.88)
+s.v[...,0]=.5
+s.q[...,1]=0
+s.bins[:,:,-1,:]=.125
+s.parcels[...,0]=300
+s.advect_scalars()
+np.testing.assert_allclose(s.q[0,:,0,1].get(),.5*s.inlet.get())
+np.testing.assert_allclose(s.parcels[0,:,0,0].get(),150+.5*s.env[:,0].get(),atol=4e-5)
+assert not s.q[:,:,1:,1].any() and not s.bins[:,:,0].any()
+assert (s.bins[:,:,-1]==.0625).all()
+s.q[...,1]=s.inlet[None,:,None]
+s.parcels[...,0]=s.env[None,:,None,0]
+s.v[...,0]=1.
+s.advect_scalars()
+assert s.substeps==2
+assert float(abs(s.q[...,1]-s.inlet[None,:,None]).max())<1e-6
+s.call("divergence",s.v,s.rhs)
+assert not s.rhs.any()
+print("open transport OK")

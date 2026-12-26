@@ -1,7 +1,13 @@
 // Grid coordinates, y up. Velocity in cells per step.
-#define X 160
+#ifndef PAD
+#define PAD 0
+#endif
+#ifndef THROUGH
+#define THROUGH 0
+#endif
+#define X (160+2*PAD)
 #define Y 112
-#define Z 96
+#define Z (96+2*PAD)
 #define N (X*Y*Z)
 #define S (X*Y)
 #define GRID int i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=N)return;int x=i%X,y=i/X%Y,z=i/S;
@@ -56,15 +62,15 @@ extern "C" __global__ void evolve(float4* v,float4* q,float4* V,float4* Q,float*
  if(reserve){
     // Stationary warm patch, with no prescribed pulse times or updraft centers.
     float R=reserve[x+X*z];
-    float patch=sat(1-sq((x-.44f*X)/(.27f*X))-sq((z-.5f*Z)/(.38f*Z)));
+    float patch=sat(1-sq((x-PAD-.44f*160)/(.27f*160))-sq((z-.5f*Z)/(.38f*96)));
     float ground=noise[x+X*7+S*z]-.75f*noise[x+X*26+S*z];
     feed=forcing*.34f*patch*expf(-sq((y-5)/4));
     m.x=mix(m.x,(.21f+1.05f*R)*(1.f+.38f*tanhf(ground)+.13f*patch),feed);
     m.y=mix(m.y,.91f+.10f*R+.025f*tanhf(ground),feed);
  }else{
-    float src=expf(-sq((x-69+5*sinf(time*.041f))/23)-sq((z-48)/17)-sq((y-6)/5));
+    float src=expf(-sq((x-69-PAD+5*sinf(time*.041f))/23)-sq((z-48-PAD)/17)-sq((y-6)/5));
     if(storm>0){
-       src=fmaxf(src,.34f*expf(-sq((x-78)/35)-sq((z-48)/26)-sq((y-6)/4)));
+       src=fmaxf(src,.34f*expf(-sq((x-78-PAD)/35)-sq((z-48-PAD)/26)-sq((y-6)/4)));
     }
     if(storm>0)src=sat((src-.046f)*1.13f);
     feed=forcing*sat(src*(.42f+.19f*n+.14f*sinf(time*.13f+x*.32f)));
@@ -72,7 +78,7 @@ extern "C" __global__ void evolve(float4* v,float4* q,float4* V,float4* Q,float*
     m.y=mix(m.y,.875f+.063f*n,feed);
     if(storm>0){
        m.y=mix(m.y,.94f+.024f*n,feed);
-       m.x=mix(m.x,.27f+.72f*expf(-sq((x-75)/23)-sq((z-45)/16))+.21f*sinf(x*.19f+.55f*sinf(time*.03f))*cosf(z*.22f)+.13f*n,feed*.76f);
+       m.x=mix(m.x,.27f+.72f*expf(-sq((x-75-PAD)/23)-sq((z-45-PAD)/16))+.21f*sinf(x*.19f+.55f*sinf(time*.03f))*cosf(z*.22f)+.13f*n,feed*.76f);
     }
  }
  m.w=mix(m.w,n,feed);
@@ -87,7 +93,7 @@ extern "C" __global__ void evolve(float4* v,float4* q,float4* V,float4* Q,float*
  }else m.z+=change;
  m.y-=change;
  m.x=m.x*.994f+latent*change-w.y*(.004f+.075f*sat((y-64)/13.f));
- float fade=sat(fminf(fminf(x,X-1-x),fminf(z,Z-1-z))*.12f)*sat((Y-1-y)*.12f);
+ float fade=sat((THROUGH?fminf(z,Z-1-z):fminf(fminf(x,X-1-x),fminf(z,Z-1-z)))*.12f)*sat((Y-1-y)*.12f);
  if(bins && !unified)result[i]=make_float4(mass.x*fade,mass.y*fade,mass.z*fade,mass.w*fade);
  m.x*=fade;m.y*=fade;m.z*=fade;
  w.x=mix(w.x,wind*(.2f+y*.012f),.028f)+.014f*noise[i];
@@ -154,11 +160,13 @@ extern "C" __global__ void evolve(float4* v,float4* q,float4* V,float4* Q,float*
  if(loading)w.y-=.026f*(loading[i].x+loading[i].y);
  w.z=w.z*.98f+.014f*tri(noise,x+17,y,z+7);
  w.x*=fade;w.y*=fade*sat(y*.25f);w.z*=fade;
+ // Matched normal speeds give zero net air flux on each horizontal layer.
+ if(THROUGH)w.x=mix(wind*(.2f+y*.012f),w.x,sat(fminf(x,X-1-x)/6.f));
  V[i]=w;Q[i]=m;
 }
 extern "C" __global__ void divergence(float4* v,float* rhs){
  GRID NEIGH
- rhs[i]=v[i].x-v[l].x+v[i].y-v[b].y+v[i].z-v[f].z;
+ rhs[i]=v[i].x-v[THROUGH&&!x?i+X-1:l].x+v[i].y-v[b].y+v[i].z-v[f].z;
 }
 extern "C" __global__ void jacobi(float* p,float* next,float* rhs){
  GRID NEIGH
@@ -166,7 +174,7 @@ extern "C" __global__ void jacobi(float* p,float* next,float* rhs){
 }
 extern "C" __global__ void project(float4* v,float* p){
  GRID NEIGH
- v[i].x=(x&&x<X-1)?v[i].x-(p[r]-p[i]):0;
+ if(!THROUGH||x<X-1)v[i].x=((THROUGH||x)&&x<X-1)?v[i].x-(p[r]-p[i]):0;
  v[i].y=(y&&y<Y-1)?v[i].y-(p[t]-p[i]):0;
  v[i].z=(z&&z<Z-1)?v[i].z-(p[h]-p[i]):0;
 }
@@ -293,7 +301,7 @@ extern "C" __global__ void march(float* rho,float* sun,float* noise,float* skyLu
  unsigned int seed=i*747796405u+2891336453u; seed=(seed^(seed>>16))*2246822519u;
  float jitter=(seed&65535)/65536.f;
  for(float s=-95+jitter*.72f;s<95&&tr>.003f;s+=.72f){
-    float x=80+cs*u+sn*s,y=49+v+.085f*s,z=48+cs*s-sn*u;
+    float x=80+PAD+cs*u+sn*s,y=49+v+.085f*s,z=48+PAD+cs*s-sn*u;
     if(x<=0||x>=X-1||y<=0||y>=Y-1||z<=0||z>=Z-1)continue;
     float den=tri(rho,x,y,z);
     if(den<.0001f)continue;
@@ -392,7 +400,7 @@ extern "C" __global__ void transport(float4* v,float4* a,float4* dest,int axis){
  float4 m=a[i];
  for(int k=0;k<2;k++){
     float fall=axis==1?(k?.43f:.045f):0;
-    float left=low==i?0:lo-fall,right=high==i?0:hi-fall;
+    float left=low==i?0:lo-fall,right=high==i&&!(THROUGH&&axis==0)?0:hi-fall;
     if(k)m.y+=flux(left,a[low].y,m.y)-flux(right,m.y,a[high].y);
     else m.x+=flux(left,a[low].x,m.x)-flux(right,m.x,a[high].x);
     if(k)m.w+=flux(left,a[low].w,m.w)-flux(right,m.w,a[high].w);
@@ -777,7 +785,7 @@ extern "C" __global__ void rain_flux(float4* v,float* a,float* dest,int axis,flo
  float hi=axis==0?v[i].x:axis==1?v[i].y:v[i].z;
  float fall=axis==1?.92f:0;
  float left=low==i?-fall*a[i]:flux(lo-fall,a[low],a[i]);
- float right=high==i?0:flux(hi-fall,a[i],a[high]);
+ float right=high==i&&!(THROUGH&&axis==0)?0:flux(hi-fall,a[i],a[high]);
  dest[i]=fmaxf(0,a[i]+.5f*(left-right));
  if(y==0 && axis==1)runoff[x+X*z]-=.5f*left;
 }
@@ -818,7 +826,7 @@ extern "C" __global__ void mirror_vapor(float4* q,float4* parcels,float scale){
 extern "C" __global__ void fv_pack(float4* v,float4* q,float4* parcels,float* outflow){
  GRID NEIGH
  q[i].z=parcels[i].x-300.f;
- outflow[i]=(r==i?0:fmaxf(v[i].x,0))+(l==i?0:fmaxf(-v[l].x,0))
+ outflow[i]=(r==i&&!THROUGH?0:fmaxf(v[i].x,0))+(l==i?0:fmaxf(-v[l].x,0))
            +(t==i?0:fmaxf(v[i].y,0))+(b==i?0:fmaxf(-v[b].y,0))
            +(h==i?0:fmaxf(v[i].z,0))+(f==i?0:fmaxf(-v[f].z,0));
 }
@@ -833,7 +841,7 @@ __device__ float4 face_flux(float4* field,int l,int r,int ll,int rr,float u,floa
  return make_float4(FVAL(x),FVAL(y),FVAL(z),FVAL(w));
  #undef FVAL
 }
-extern "C" __global__ void fv_step(float4* v,float4* field,float4* dst,float* outflow,float dt,float4* env,float* work){
+extern "C" __global__ void fv_step(float4* v,float4* field,float4* dst,float* outflow,float dt,float4* env,float* work,float* inlet,int liquid){
  GRID NEIGH
  float4 a=field[i];
  #define AXIS(L,R,D,C,POS,LEN) { \
@@ -845,6 +853,18 @@ extern "C" __global__ void fv_step(float4* v,float4* field,float4* dst,float* ou
  AXIS(b,t,X,y,y,Y)
  AXIS(f,h,S,z,z,Z)
  #undef AXIS
+ // Prescribed vapor and environmental theta enter with no hydrometeors.
+ // The outlet uses the last interior state (zero normal gradient).
+ if(THROUGH && !x && !liquid){
+    float amount=dt*v[i+X-1].x;
+    a.y+=amount*inlet[y];
+    a.z+=amount*(env[y].x-300.f);
+ }
+ if(THROUGH && x==X-1){
+    float amount=dt*v[i].x;
+    float4 c=field[i];
+    a.x-=amount*c.x;a.y-=amount*c.y;a.z-=amount*c.z;a.w-=amount*c.w;
+ }
  dst[i]=a;
 }
 extern "C" __global__ void fv_unpack(float4* q,float4* bins,float4* parcels){
