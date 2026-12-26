@@ -247,7 +247,7 @@ precision highp float;
 in vec2 pos;out vec2 uv;out vec2 vUv;void main(){uv=pos;vUv=pos*0.5+0.5;gl_Position=vec4(pos,0.,1.);}`;
 const localWater=forest&&physicsOptions.get('finePool')!=='0';
 const useSurfaceLight=physicsOptions.get('surfaceLight')!=='0';
-const surfaceGLSL=mistViewGLSL+lightningLightingGLSL+`
+const surfaceGLSL=lightningLightingGLSL+mistViewGLSL+`
 uniform highp sampler2D indirectField;
 uniform bool surfaceLight;
 float rainLight(vec3 p){
@@ -278,6 +278,19 @@ uniform float uHasBg,uBgRot,uBgGain;
 uniform vec4 uAuxP[8]; // extra HDRI street lamps: position xyz + weight
 uniform vec4 uAuxC[8]; // extra HDRI street lamps: light colour rgb + downward shade bias
 ${roadNoise}
+// A randomly oriented exposed stone cap per patch. Radii and height
+// are in metres. Return height, analytic gradient and material variation.
+vec4 bedRelief(vec2 p){
+  vec2 cell=floor(p*10.);
+  float seed=h(cell+5.7),angle=h(cell+1.3)*6.283;
+  mat2 rot=mat2(cos(angle),sin(angle),-sin(angle),cos(angle));
+  vec2 local=(fract(p*10.)-.5-.38*(vec2(h(cell),h(cell+3.1))-.5))*.1;
+  vec2 radius=mix(.009,.031,seed)*vec2(1.,.54+.43*h(cell-4.));
+  vec2 q=(rot*local)/radius;
+  float dome=max(0.,1.-dot(q,q));
+  float height=radius.x*.38*smoothstep(.22,.55,h(cell+7.));
+  return vec4(height*dome*dome,(-4.*height*dome*q/radius)*rot,seed);
+}
 float fbm3(vec2 p){float s=0.,a=.5;for(int i=0;i<3;i++){s+=a*n(p);p=p*2.03+vec2(3.7,1.9);a*=.5;}return s;}
 vec3 skyCol(vec3 d){
   if(uHasBg>0.5){
@@ -679,12 +692,25 @@ void main(){
       vec3 ray=refract(d,wetN,1./1.333);
       float pathLength=terrainDepth/max(.42,-ray.y);
       vec2 bedPoint=hit.xz+ray.xz*pathLength;
-      float grit=fbm(bedPoint*63.+.23*mslope);
-      vec3 soilLight=mix(vec3(.024,.017,.012),vec3(.118,.093,.069),grit)*ambient*reliefLight;
-      vec3 transmission=exp(-vec3(83.,62.,49.)*pathLength);
+      float visibleBed=1.-smoothstep(.009,.038,footprint);
+      float relief=bedRelief(bedPoint).x*visibleBed;
+      pathLength=max(.0,terrainDepth-relief)/max(.42,-ray.y);
+      bedPoint=hit.xz+ray.xz*pathLength;
+      vec4 pebble=bedRelief(bedPoint);
+      float stone=smoothstep(.00015,.0016,pebble.x)*visibleBed;
+      float grit=fbm3(bedPoint*32.)+.18*n(bedPoint*105.);
+      vec2 soilGrad=vec2(n(bedPoint*77.),n(bedPoint.yx*83.+1.))-.5;
+      vec2 slope=grade+visibleBed*(.67*soilGrad+pebble.yz);
+      vec3 bedN=normalize(vec3(-slope.x,1.,-slope.y));
+      vec3 sediment=mix(vec3(.019,.014,.012),vec3(.123,.088,.057),grit*grit);
+      vec3 rock=mix(vec3(.045,.049,.052),vec3(.205,.183,.148),pebble.w);
+      vec3 soilLight=mix(sediment,rock,stone)*reliefLight;
+      soilLight*=ambient*(.29+.94*max(0.,dot(bedN,normalize(vec3(-.72,.78,.42)))))
+                +lightningSurface(vec3(bedPoint.x,hit.y-terrainDepth,bedPoint.y),bedN);
+      vec3 transmission=exp(-vec3(61.,46.,39.)*pathLength);
       vec3 submerged=mix(vec3(.005,.012,.015)*ambient,soilLight,transmission);
       float deep=smoothstep(.003,.024,terrainDepth);
-      float reflectance=clamp(.21+.49*deep+.51*F,.2,.96);
+      float reflectance=clamp(.18+.37*deep+.52*F-.31*stone,.14,.96);
       col=mix(submerged,col,reflectance);
       col*=1.-.24*(1.-deep)*smoothstep(.001,.004,terrainDepth);
       col=mix(floorRGB*(.78+.38*grain),col,shore*(.06+.92*water));
@@ -739,11 +765,7 @@ void main(){
       float hf=exp(-p.y/1.9);
       float dn=fbm3(vec2(p.x*0.45+uT*0.22,p.z*0.45-uT*0.14)+p.y*0.31);
       float gust=1.0+${AIR_GUST.toFixed(2)}*(2.0*fbm3(vec2(p.x*0.09+uT*0.11,p.z*0.11-uT*0.05)+p.y*0.07)-1.0);
-      vec3 toFlash=uLightningPos-p;
-      float flashAtt=1./(1.+.018*dot(toFlash,toFlash));
-      acc+=vec3(.09,.12,.17)*uLightning*flashAtt*exp(-p.y*.13)*dt;
-      float lightningOd=uLightning*.009*dt*flashAtt;
-      tau+=lightningOd;
+      vec3 flash=flashScatter(p,d);
       vec3 toL=lamp-p;float dL=length(toL);
       float att=1.0/(1.0+dL*dL*0.85);
       float downCos=toL.y/max(dL,1e-3);      // 1 = straight down from the lamp
@@ -765,6 +787,7 @@ void main(){
         float hg=(1.-g*g)/pow(1.+g*g-2.*g*mu,1.5);
         light=vec3(.096,.115,.144)+vec3(.68,.46,.24)*att*shaft*mix(1.,hg,.34);
       }
+      light+=flash;
       if(multiScatter)light+=indirectAt(p);
       acc+=exp(-tau)*(1.0-exp(-od))*light/0.13;
       tau+=od;
@@ -799,6 +822,8 @@ void main(){
       float m2=hf2*(0.30+0.70*dn2)*dt*rf*${MISTK.toFixed(2)}*${UP_MIST.toFixed(2)}*gust;
       acc+=vec3(1.0,.72,.46)*m2*att*shaft*(1.0+0.8*shaft)*phase;
       acc+=vec3(.022,.029,.043)*m2*0.30;                       // cool ambient light in the upper layer
+      float fogOd=.016*${MISTK.toFixed(2)}*(lowH*dt*rf+dens)+.020*m2;
+      acc+=exp(-tau)*(1.-exp(-max(0.,fogOd)))*flash/.13;
       tau+=m2*0.020;
     }
     lin=lin*exp(-tau)+acc*vec3(0.13,0.13,0.13);

@@ -115,6 +115,7 @@ void main(){
       float front=${curtainGLSL?'surge(p)':'0.'};
       float extinction=microStrength*density*(.018+.105*front);
       float stepTrans=exp(-extinction*ds);
+      ${surfaceGLSL?'incident+=flashScatter(p,ray);':''}
       inScatter+=trans*(1.-stepTrans)*incident;
       trans*=stepTrans;
     }
@@ -125,11 +126,7 @@ void main(){
   float contact=1.-smoothstep(.0,.27,world.y-bed.g);
   float haze=1.-exp(-.019*distanceToEye);
   scene=mix(scene*(1.-.36*contact),vec3(.071,.104,.14),haze*(1.-.35*contact));
-  // Approximate the same flash scattering integrated along background rays.
-  vec3 mid=.5*(camera+world),flashRay=uLightningPos-mid;
-  float flashWeight=uLightning*min(16.,distanceToEye)*exp(-max(0.,mid.y)*.13)
-                    / (1.+.018*dot(flashRay,flashRay));
-  scene+=.13*vec3(.09,.12,.17)*flashWeight;`:''}
+  scene+=haze*flashScatter(.5*(camera+world),normalize(world-camera))*.24;`:''}
   color=vec4(${mist?'throughMist(scene,camera,normalize(world-camera),distanceToEye)':'scene'},1.);
   depth=vec4(distanceToEye,0.,0.,1.);
 }`;

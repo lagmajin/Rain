@@ -741,7 +741,9 @@ vec3 throughMist(vec3 color,vec3 origin,vec3 ray,float depth){
   }
   // Soft limit for overlapping plumes.
   float opacity=.125*(1.-exp(-mistGain*sum*ds/.125));
-  return mix(color,vec3(.124,.149,.18),opacity);
+  vec3 litMist=vec3(.124,.149,.18);
+  if(opacity>.0001)litMist+=flashScatter(origin+ray*(.5*(start+end)),ray);
+  return mix(color,litMist,opacity);
 }`;
 
 function createImpactMist({gpu,fluid,soil=null,diameters,paramBuf,COUNT,amount}){

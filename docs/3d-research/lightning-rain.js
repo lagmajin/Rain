@@ -2,6 +2,21 @@
 const lightningLightingGLSL=`
 uniform float uLightning;
 uniform vec3 uLightningPos;
+uniform vec3 uChannel[3];
+// Incident light only. Optical thickness comes from the sampled medium.
+vec3 flashScatter(vec3 p,vec3 view){
+  if(uLightning<.001)return vec3(0.);
+  float energy=0.;
+  for(int k=0;k<3;k++){
+    vec3 delta=uChannel[k]-p;
+    float r2=max(.01,dot(delta,delta));
+    float mu=clamp(dot(view,delta)*inversesqrt(r2),-1.,1.);
+    // Broaden the forward lobe for the unresolved cloud around the channel.
+    float phase=.55+.45*.51*inversesqrt(pow(1.49-1.4*mu,3.));
+    energy+=phase/(1.+.0013*r2);
+  }
+  return vec3(.36,.46,.67)*(.43*uLightning*energy/3.);
+}
 vec3 lightningSurface(vec3 p,vec3 normal){
   vec3 delta=uLightningPos-p;float r2=dot(delta,delta);
   float facing=.25+.75*max(0.,dot(normalize(delta),normal));
@@ -45,6 +60,10 @@ function createRainLightning({gl,program,path,enabled=false}){
     const mid=a.map((v,i)=>(v+b[i])*.5+.087*Math.sin(v*83+b[i]*31));
     for(const p of [a,mid,mid,b])verts.push(...p,strength);
   }
+  // Three representative heights of the connected stroke in scene space.
+  const core=[...main].flatMap(e=>[point(e.a),point(e.b)]);
+  const channel=new Float32Array([3,8,14].flatMap(y=>core.reduce((best,p)=>
+    Math.abs(p[1]-y)<Math.abs(best[1]-y)?p:best,core[0]||source)));
   const buffer=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,buffer);
   gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(verts),gl.STATIC_DRAW);
   const shader=program(`#version 300 es
@@ -55,6 +74,7 @@ function createRainLightning({gl,program,path,enabled=false}){
   return {pulse,bind(p,t){
     gl.uniform1f(gl.getUniformLocation(p,'uLightning'),pulse(t));
     gl.uniform3fv(gl.getUniformLocation(p,'uLightningPos'),source);
+    gl.uniform3fv(gl.getUniformLocation(p,'uChannel[0]'),channel);
   },draw(t,vp){
     const f=pulse(t,true);if(f<.001)return;
     gl.useProgram(shader);gl.uniformMatrix4fv(gl.getUniformLocation(shader,'vp'),false,vp);
