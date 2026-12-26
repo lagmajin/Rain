@@ -241,7 +241,7 @@ precision highp float;
 in vec2 pos;out vec2 uv;out vec2 vUv;void main(){uv=pos;vUv=pos*0.5+0.5;gl_Position=vec4(pos,0.,1.);}`;
 const localWater=forest&&physicsOptions.get('finePool')!=='0';
 const useSurfaceLight=physicsOptions.get('surfaceLight')!=='0';
-const surfaceGLSL=`
+const surfaceGLSL=mistViewGLSL+`
 uniform highp sampler2D indirectField;
 uniform bool surfaceLight;
 float rainLight(vec3 p){
@@ -659,7 +659,7 @@ void main(){
       acc+=vec3(1.0,.70,.42)*sc;
       acc+=vec3(.020,.028,.045)*dens*0.36*${MISTK.toFixed(2)}; // ambient mist
       // low road-spray haze: thin wet air that hangs just above the road and drifts with the gust
-      float dnL=fbm3(vec2(p.x*1.10+uT*0.50,p.z*1.10-uT*0.26)+p.y*1.6);
+      float dnL=mistGain>0.?.32:fbm3(vec2(p.x*1.10+uT*0.50,p.z*1.10-uT*0.26)+p.y*1.6);
       float lowH=exp(-p.y/0.40)*(0.35+0.65*dnL);
       float lowA=lowH*att*shaft*(1.0+0.9*shaft)*dt*rf*${MISTK.toFixed(2)}*${LOW_MIST.toFixed(2)}*phase*gust;
       acc+=vec3(1.0,.70,.42)*lowA;
@@ -688,6 +688,7 @@ void main(){
     }
     lin=lin*exp(-tau)+acc*vec3(0.13,0.13,0.13);
   }
+  lin=throughMist(lin,eye,d,depthV);
   // Distant rain. Sample at different depths instead of sliding all detail
   // over one fixed screen distance. Keep the lamp evaluation shared.
   // Main view only. It uses the same lamp lighting as the mist, so it glows most near the lamp azimuths.
@@ -1172,6 +1173,7 @@ const windModel=createWindField({
   mulberry,norm,cross,stepHz,airScale,liftGain,sceneGeometry
 });
 const {fluidProfile,flowSeed,boundary,fluid,flowGLSL,rainVolume}=windModel;
+windModel.mist=createImpactMist({gpu,fluid,diameters,paramBuf,COUNT,amount:setting('impactMist',1,0,3)});
 const pineMesh=pineScene&&fluid?rainPines():null;
 if(pineMesh)windModel.branches=pineSprings(gpu,fluid,pineMesh.tips);
 const stones=pineMesh&&naturalSoil?pineStones(groundHeightSamples):null;
@@ -1276,7 +1278,7 @@ function drawImpacts(t){
   gl.drawArraysInstanced(gl.TRIANGLE_STRIP,0,4,COUNT);
   if(secondaryWaves)drawReturns(rippleP,particleSolver.beads);
 }
-const drawImpactMist=createImpactMist({gl,program,impactGLSL,amount:setting('impactMist',1,0,3)});
+
 function drawSplashes(t,vpm){
   gl.useProgram(splP);
   // Scene-mesh drawing changes attribute zero; restore the quad explicitly.
@@ -1325,7 +1327,7 @@ function drawBG(t,cam,reflect,reflTex,vpm,scatterPass){
   }
   gl.activeTexture(gl.TEXTURE0);
   gl.activeTexture(gl.TEXTURE11);gl.bindTexture(gl.TEXTURE_2D,pollution.texture);gl.uniform1i(loc(bgP,'uPollution'),11);gl.activeTexture(gl.TEXTURE0);
-  bindGusts(bgP,t);
+  bindGusts(bgP,t);windModel.mist?.bind(bgP,t);
   gl.uniform1i(loc(bgP,'multiScatter'),!!scatterPass);scatterPass?.bind(bgP);
   gl.uniform1i(loc(bgP,'surfaceLight'),!!scatterPass&&useSurfaceLight);
   gl.uniform1f(loc(bgP,'uReflect'),reflect?1:0);
@@ -1369,7 +1371,7 @@ const scattering=scatteringFor(optics);
 const trees=!!pineMesh;
 const sceneView=physicsOptions.get('showmesh')==='1'
   ? createRainSceneView(gl,program,trees?[...(sceneMeshes||[]),pineMesh,...(stones?[stones]:[])]:sceneMeshes,[mainRT,reflRT],{
-      surfaceGLSL,treeFlow:trees?flowGLSL:'',bindTree:trees?p=>{fluid.bind(p);windModel.branches.bind(p);}:null,
+      surfaceGLSL,mist:windModel.mist,treeFlow:trees?flowGLSL:'',bindTree:trees?p=>{fluid.bind(p);windModel.branches.bind(p);}:null,
       micro:setting('micro',1,0,2),curtainGLSL:rainVolume?curtainGLSL:'',
       bindDensity:rainVolume?bindGusts:null}) : null;
 const lensWater=createLensWater({aspect:W/H,initial:[],births:false,
@@ -1412,7 +1414,7 @@ function renderAt(t,scatterPass=scattering){
   gl.drawBuffers([gl.COLOR_ATTACHMENT0,gl.NONE]);
   gl.enable(gl.BLEND);gl.blendFunc(gl.ONE,gl.ONE);
   drawSplashes(t,vp);
-  drawImpactMist(particleSolver,t,vp,camera,[WIND[0]-(STORM?squall(t).speed:0),0,WIND[2]],lamp,COUNT);
+
   drawRain(t,vp,W,H,1);
   gl.depthMask(true);
   // ---- pass 2b: near drops as real 3D water meshes ----

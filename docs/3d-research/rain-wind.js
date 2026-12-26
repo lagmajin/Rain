@@ -275,7 +275,7 @@ void main(){
     const {wind,f}=driveAt(t);
     const prev=tick===-2*stepHz+stepHz/fluid.hz?[0,0,0]:driveAt(t-1/fluid.hz).wind;
     fluid.update(wind,f,wind.map((v,i)=>v-prev[i]));
-    rainVolume?.step(tick/stepHz,wind);
+    rainVolume?.step(tick/stepHz,wind);return wind;
   }
   return {fluidProfile,flowSeed,boundary,fluid,flowGLSL,rainVolume,driveWind};
 }

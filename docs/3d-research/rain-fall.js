@@ -395,7 +395,7 @@ void main(){
     }
   }
   function advanceWind(){
-    driveWind(tick);windModel.branches?.step();
+    const wind=driveWind(tick);windModel.mist?.step(tick/stepHz,wind,buffers[index]);windModel.branches?.step();
     gl.bindVertexArray(vao);gl.useProgram(program);
     fluid.bind(program);
   }
@@ -414,7 +414,7 @@ void main(){
       const entry=snapshots.get(start);
       copy(entry.particles,buffers[index]);copy(entry.spray,spray[index],sprayBytes);
       if(fluid)fluid.restore(entry.wind);
-      rainVolume?.restore(entry.density);windModel.branches?.restore(entry.branches);
+      windModel.mist?.restore(entry.mist);rainVolume?.restore(entry.density);windModel.branches?.restore(entry.branches);
       if(pool)pool.restore(entry.pool);waterBudget.restore(entry.volume);pollution.restore(entry.pollution,index);
       tick=start;
     }
@@ -431,14 +431,14 @@ void main(){
         if(snapshots.size>=32){
           const key=[...snapshots.keys()][1];gl.deleteBuffer(snapshots.get(key).particles);gl.deleteBuffer(snapshots.get(key).spray);
           if(fluid)fluid.free(snapshots.get(key).wind);
-          rainVolume?.free(snapshots.get(key).density);windModel.branches?.free(snapshots.get(key).branches);
+          windModel.mist?.free(snapshots.get(key).mist);rainVolume?.free(snapshots.get(key).density);windModel.branches?.free(snapshots.get(key).branches);
           waterBudget.free(snapshots.get(key).volume);
           pollution.free(snapshots.get(key).pollution);
           if(pool)pool.free(snapshots.get(key).pool);snapshots.delete(key);
         }
         const snapshot=alloc();copy(buffers[index],snapshot);const spraySnapshot=alloc(sprayBytes);
         copy(spray[index],spraySnapshot,sprayBytes);
-        snapshots.set(tick,{particles:snapshot,spray:spraySnapshot,volume:waterBudget.snapshot(),pollution:pollution.snapshot(index),branches:windModel.branches?.snapshot(),density:rainVolume?.snapshot(),wind:fluid?.snapshot(),pool:pool?.snapshot()});
+        snapshots.set(tick,{mist:windModel.mist?.snapshot(),particles:snapshot,spray:spraySnapshot,volume:waterBudget.snapshot(),pollution:pollution.snapshot(index),branches:windModel.branches?.snapshot(),density:rainVolume?.snapshot(),wind:fluid?.snapshot(),pool:pool?.snapshot()});
       }
     }
     const frac=t-tick/stepHz;

@@ -451,62 +451,116 @@ const roadSurface=`    // warp the puddle noise with a slow second noise: breaks
   return {impactGLSL,rippleVS,rippleFS,sprayCount,secondaryWaves,splVS,splFS,roadNoise,roadSurface};
 }
 
-// Optical envelope of unresolved spray, tied to the primary impact clock.
-// This does not inject a second particle mass into the water solver.
-function createImpactMist({gl,program,impactGLSL,amount}){
-  const p=program(`#version 300 es
+// Passive optical density, not a second water reservoir. Pack XZ planes
+// vertically, clamping each plane at texel centres before interpolating Y.
+const mistSampleGLSL=`
+vec2 mistSample(highp sampler2D field,vec3 p){
+  vec3 q=(p-vec3(-10.,0.,1.))*vec3(4.8,16.,4.);
+  vec3 edge=min(q,vec3(96.,12.,96.)-q);
+  float fade=smoothstep(0.,2.,min(edge.x,edge.z))*smoothstep(0.,1.,12.-q.y);
+  if(fade<=0.||p.y<0.)return vec2(0.);
+  float layer=clamp(q.y-.5,0.,11.);
+  vec2 uv=(clamp(q.xz,.5,95.5)+vec2(0.,96.*floor(layer)))/vec2(96.,1152.);
+  return fade*mix(textureLod(field,uv,0.).rg,
+    textureLod(field,uv+vec2(0.,1./12.),0.).rg,fract(layer));
+}`;
+const mistViewGLSL=mistSampleGLSL+`
+uniform highp sampler2D uMist;
+uniform float mistGain,mistTime;
+vec3 throughMist(vec3 color,vec3 origin,vec3 ray,float depth){
+  if(mistGain<=0.)return color;
+  vec2 edges=(vec2(0.,.75)-origin.y)/(abs(ray.y)<1.e-6?1.e-6:ray.y);
+  float start=max(.08,min(edges.x,edges.y)),end=min(min(depth,22.),max(edges.x,edges.y));
+  if(end<=start)return color;
+  float ds=(end-start)/10.,sum=0.;
+  for(int i=0;i<10;i++){
+    vec3 p=origin+ray*(start+(float(i)+.5)*ds);
+    vec2 rho=mistSample(uMist,p);
+    sum+=mix(rho.y,rho.x,mistTime);
+  }
+  // Soft limit for overlapping plumes.
+  float opacity=.068*(1.-exp(-mistGain*sum*ds/.068));
+  return mix(color,vec3(.081,.098,.12),opacity);
+}`;
+
+function createImpactMist({gpu,fluid,diameters,paramBuf,COUNT,amount}){
+  if(!fluid||!amount)return null;
+  const {gl,program,fsVS,makeRT,bindTarget,drawFullscreen,loc}=gpu;
+  const vao=gl.createVertexArray(),source=makeRT(96,96,true);
+  const alloc=()=>makeRT(96,1152,true);
+  let a=alloc(),b=alloc();
+  // Only deposit new contacts from the last wind interval.
+  const deposit=program(`#version 300 es
 precision highp float;
-${impactGLSL}
-layout(location=0) in vec2 corner;
-uniform mat4 vp;
-uniform vec3 wind,eye,right,up,lamp;
+layout(location=1) in vec4 impact;
+layout(location=2) in float bin;
 uniform float time;
-out vec2 uv;
-out vec3 light;
-out float seed;
+out float power;
+const float mm[${diameters.length}]=float[](${diameters.map(d=>d.toFixed(2)).join(',')});
 void main(){
   float age=time-impact.z;
-  seed=fract(sin(dot(impact.xy,vec2(31.37,17.83)))*438.37);
-  float life=.30+.28*seed;
-  float t=age/life;
-  if(impact.w<=0.||t<0.||t>=1.){gl_Position=vec4(2.,2.,2.,1.);return;}
-  float power=impactPower();
-  float calm=1.-smoothstep(2.5,8.,length(wind));
-  vec3 center=vec3(impact.x,0.,impact.y);
-  float puff=sqrt(t);
-  center.xz+=wind.xz*age*(.12+.22*t)+incidence()*.10*puff;
-  center.y=(.02+.14*puff)*(.55+.65*seed)*power;
-  float w=(.035+.21*puff)*(.55+.55*power);
-  vec3 world=center+right*w*corner.x+up*center.y*corner.y;
-  world.xz+=wind.xz*corner.y*.022*puff;
-  gl_Position=vp*vec4(world,1.);
-  uv=corner;
-  float fade=smoothstep(0.,.10,t)*(1.-smoothstep(.16,1.,t));
-  float dist=distance(eye,center);
-  float back=1./(1.+.25*dot(lamp-center,lamp-center));
-  light=(vec3(.48,.64,.82)+back*vec3(1.,.76,.45))*
-    (${amount.toFixed(4)}*(.003+.013*calm)*fade*power*power*exp(-.10*dist)*smoothstep(.6,1.6,dist));
+  vec2 uv=(impact.xy-vec2(-10.,1.))/vec2(20.,24.);
+  gl_Position=vec4(2.*uv-1.,0.,1.);gl_PointSize=3.;
+  float d=mm[int(bin)];
+  power=clamp(d*d*d*impact.w*impact.w/1500.,0.,1.5);
+  if(age<0.||impact.z<=time-1./${fluid.hz}.||impact.w<=0.)gl_Position=vec4(2.,2.,2.,1.);
 }`,`#version 300 es
 precision highp float;
-in vec2 uv;
-in vec3 light;
-in float seed;
-out vec4 color;
+in float power;out vec2 o;
+void main(){vec2 q=gl_PointCoord-.5;o=vec2(power*exp(-12.*dot(q,q)),0.);}`);
+  const update=program(fsVS,`#version 300 es
+precision highp float;
+precision highp int;
+${fluid.sampleGLSL}
+${mistSampleGLSL}
+uniform highp sampler2D history,source;
+uniform vec3 prevailing;
+out vec2 result;
 void main(){
-  vec2 q=uv;
-  q.x+=.15*sin(q.y*4.+seed*32.)*q.y;
-  q.y+=.10*sin(q.x*7.+seed*18.);
-  float d=dot(q,q);
-  float wisps=.83+.17*sin(10.*q.x+seed*27.+2.*sin(4.*q.y));
-  color=vec4(light*wisps*exp(-3.2*d)*(1.-smoothstep(.65,1.,dot(uv,uv))),0.);
+  ivec2 pixel=ivec2(gl_FragCoord.xy);
+  ivec2 xz=ivec2(pixel.x,pixel.y%96);
+  vec3 p=vec3(-10.,0.,1.)+(vec3(xz.x,pixel.y/96,xz.y)+.5)/vec3(4.8,16.,4.);
+  ${fluid.bounded?'if(inBuilding(p)){result=vec2(0.);return;}':''}
+  vec3 v=windFluctuation(p)${fluid.bounded?'':'+prevailing'};
+  // Short upward ejection at the surface. Above it the field carries the mist.
+  v.y+=.54*exp(-p.y*7.)-.045;
+  float dt=1./${fluid.hz}.;
+  vec3 from=p-v*dt;
+  float advected=mistSample(history,from).r;
+  ${fluid.bounded?'if(inBuilding(from)||inBuilding(.5*(from+p)))advected=0.;':''}
+  float injection=texelFetch(source,xz,0).r*exp(-p.y*11.);
+  result=vec2(advected*exp(-dt*2.45)+injection,texelFetch(history,pixel,0).r);
 }`);
-  return (solver,t,matrix,view,wind,lamp,count)=>{
-    if(!amount)return;
-    gl.useProgram(p);solver.bindImpact();
-    gl.uniformMatrix4fv(gl.getUniformLocation(p,'vp'),false,matrix);
-    gl.uniform1f(gl.getUniformLocation(p,'time'),t);
-    for(const [name,v] of Object.entries({eye:view.eye,right:view.right,up:view.up,wind,lamp}))
-      gl.uniform3fv(gl.getUniformLocation(p,name),v);
-    gl.drawArraysInstanced(gl.TRIANGLE_STRIP,0,4,count);
-  };
+  function step(t,wind,drops){
+    gl.disable(gl.RASTERIZER_DISCARD);gl.bindVertexArray(vao);
+    bindTarget(source);gl.clearBufferfv(gl.COLOR,0,new Float32Array(4));
+    gl.enable(gl.BLEND);gl.blendFunc(gl.ONE,gl.ONE);
+    gl.useProgram(deposit);gl.uniform1f(loc(deposit,'time'),t);
+    for(const [i,buf,size,stride,offset] of [[1,drops,4,88,48],[2,paramBuf,1,12,0]]){
+      gl.bindBuffer(gl.ARRAY_BUFFER,buf);gl.enableVertexAttribArray(i);
+      gl.vertexAttribPointer(i,size,gl.FLOAT,false,stride,offset);
+    }
+    gl.drawArrays(gl.POINTS,0,COUNT);
+    bindTarget(b);gl.useProgram(update);fluid.bind(update);
+    gl.uniform3fv(loc(update,'prevailing'),wind);
+    for(const [name,u,rt] of [['history',0,a],['source',1,source]]){
+      gl.activeTexture(gl.TEXTURE0+u);gl.bindTexture(gl.TEXTURE_2D,rt.tex);
+      gl.uniform1i(loc(update,name),u);
+    }
+    drawFullscreen();[a,b]=[b,a];gl.activeTexture(gl.TEXTURE0);
+    gl.bindFramebuffer(gl.FRAMEBUFFER,null);gl.enable(gl.RASTERIZER_DISCARD);
+  }
+  function copy(src,dst){
+    gl.bindFramebuffer(gl.FRAMEBUFFER,src.fbo);gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D,dst.tex);
+    gl.copyTexSubImage2D(gl.TEXTURE_2D,0,0,0,0,0,a.w,a.h);
+    gl.bindFramebuffer(gl.FRAMEBUFFER,null);
+  }
+  return {step,get field(){return a;},bind(p,t){
+    gl.activeTexture(gl.TEXTURE3);gl.bindTexture(gl.TEXTURE_2D,a.tex);
+    gl.uniform1i(loc(p,'uMist'),3);gl.uniform1f(loc(p,'mistGain'),amount*.10);
+    gl.uniform1f(loc(p,'mistTime'),t*fluid.hz-Math.floor(t*fluid.hz+1e-8));
+    gl.activeTexture(gl.TEXTURE0);
+  },snapshot(){const dst=alloc();copy(a,dst);return dst;},
+    restore(src){copy(src,a);},free(rt){gl.deleteFramebuffer(rt.fbo);gl.deleteTexture(rt.tex);}};
 }

@@ -1,6 +1,6 @@
 // Optional diagnostic rendering of the same world-space triangle soup used by
 // the wind and rain boundary. This is not a replacement for scene materials.
-function createRainSceneView(gl, program, meshes, targets, {surfaceGLSL='',micro=0,curtainGLSL='',bindDensity=null,treeFlow="",bindTree=null}={}) {
+function createRainSceneView(gl, program, meshes, targets, {surfaceGLSL='',mist=null,micro=0,curtainGLSL='',bindDensity=null,treeFlow="",bindTree=null}={}) {
   if (!meshes?.length) return null;
   const vertex = `#version 300 es
 precision highp float;
@@ -109,7 +109,7 @@ void main(){
     }
     scene=scene*trans+inScatter*${treeFlow?".62":"1."};
   }
-  color=vec4(scene,1.);
+  color=vec4(${mist?'throughMist(scene,camera,normalize(world-camera),distanceToEye)':'scene'},1.);
   depth=vec4(distanceToEye,0.,0.,1.);
 }`;
   const p=program(vertex,fragment), entries=[];
@@ -201,7 +201,7 @@ void main(){
     gl.clearDepth(1);gl.clear(gl.DEPTH_BUFFER_BIT);
     gl.useProgram(p);
     if(surfaceGLSL){
-      scatter?.bind(p);
+      scatter?.bind(p);mist?.bind(p,time);
       gl.uniform1i(gl.getUniformLocation(p,'surfaceLight'),!!scatter);
     }
     gl.uniformMatrix4fv(gl.getUniformLocation(p,'vp'),false,vp);
