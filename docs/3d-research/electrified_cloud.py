@@ -3,11 +3,14 @@ from storm_cloud import Cloud,SHAPE,F,cp,np
 from scipy.fft import dstn,idstn
 
 class Storm(Cloud):
-    def __init__(self,seed=41,efficiency=1.,droplets=False,cs=0.,sublimation=False,convection=False,amr=False,two_way=False,composite=False,cold_pool=False):
+    def __init__(self,seed=41,efficiency=1.,droplets=False,cs=0.,sublimation=False,convection=False,amr=False,two_way=False,composite=False,cold_pool=False,cape=False,lapse=6.6,surface_rh=.78):
         if cs<0 or not np.isfinite(cs) or (cs and not droplets):
             raise ValueError("cs requires a finite nonnegative coefficient and droplet bins")
         self.cs,self.sublimation=cs,sublimation
         super().__init__(seed,True)
+        if cape:
+            from sounding import profile
+            self.set_sounding(*profile(SHAPE[1],lapse,surface_rh))
         if droplets:self.bins,self.next_bins=cp.zeros_like(self.q),cp.zeros_like(self.q)
         self.cold_pool=cold_pool
         self.rain=np.uint64(0)
@@ -32,6 +35,12 @@ class Storm(Cloud):
         self.efficiency=efficiency
         self.rng=np.random.default_rng(seed)
 
+    def set_sounding(self,data,info):
+        if data.shape!=(SHAPE[1],6) or not np.isfinite(data).all():raise ValueError("invalid grid profile")
+        self.sounding,self.parcel=data,info
+        if not isinstance(self.origin,cp.ndarray):self.origin,self.next_origin=cp.zeros(SHAPE,F),cp.zeros(SHAPE,F)
+        self.profile=cp.asarray(np.column_stack((data[:,1]-273.15,data[:,5])),dtype=F)
+
     def step(self,latent=1.2,wind=.34):
         if isinstance(self.reserve,cp.ndarray):
             self.call('recharge',self.reserve,self.v,n=self.reserve.size)
@@ -44,8 +53,8 @@ class Storm(Cloud):
         if isinstance(self.reserve,cp.ndarray):self.loading=self.ice
         super().step(latent,wind)
         if self.sublimation:
-            self.call('sublimate',self.q,self.ice,F(latent))
-        self.call('mixed',self.v,self.q,self.ice,self.tmpice,F(self.efficiency),self.bins,self.rain)
+            self.call('sublimate',self.q,self.ice,F(latent),self.profile)
+        self.call('mixed',self.v,self.q,self.ice,self.tmpice,F(self.efficiency),self.bins,self.rain,self.profile)
         self.ice,self.tmpice=self.tmpice,self.ice
         for axis in range(3):
             self.call('transport',self.v,self.ice,self.tmpice,np.int32(axis))
@@ -60,7 +69,7 @@ class Storm(Cloud):
                 self.call('rain_flux',self.v,self.rain,self.rain_tmp,np.int32(axis),self.runoff)
                 self.rain,self.rain_tmp=self.rain_tmp,self.rain
         self.call('rain_exchange',self.q,self.v,self.rain,self.cold,self.cold_tmp,
-                  F(latent),F(self.cooling),F(self.supply),self.source)
+                  F(latent),F(self.cooling),F(self.supply),self.source,self.origin)
         self.cold,self.cold_tmp=self.cold_tmp,self.cold
 
     def refine(self,latent):
@@ -202,11 +211,11 @@ class Storm(Cloud):
         return segments,amount
 
 
-def render(out,frames=360,seed=41,threshold=.034,neural=False,pressure="j20",classic=False,droplets=False,cs=0.,sublimation=False,convection=False,amr=False,two_way=False,composite=False,cold_pool=False):
+def render(out,frames=360,seed=41,threshold=.034,neural=False,pressure="j20",classic=False,droplets=False,cs=0.,sublimation=False,convection=False,amr=False,two_way=False,composite=False,cold_pool=False,cape=False,lapse=6.6,surface_rh=.78):
     import subprocess
     from scipy.io import wavfile
     from lightning_thunder import pressure_sources,thunder
-    s=Storm(seed,droplets=droplets,cs=cs,sublimation=sublimation,convection=convection,amr=amr,two_way=two_way,composite=composite,cold_pool=cold_pool)
+    s=Storm(seed,droplets=droplets,cs=cs,sublimation=sublimation,convection=convection,amr=amr,two_way=two_way,composite=composite,cold_pool=cold_pool,cape=cape,lapse=lapse,surface_rh=surface_rh)
     s.sculpt=not classic
     if pressure!="j20":
         from pressure_network import configure
@@ -215,6 +224,9 @@ def render(out,frames=360,seed=41,threshold=.034,neural=False,pressure="j20",cla
         from cloud_network import attach
         attach(s)
     out.parent.mkdir(exist_ok=True,parents=True)
+    if cape:
+        print(s.parcel)
+        np.savetxt(out.with_suffix('.profile.csv'),s.sounding,delimiter=',',header='height_m,T_K,rh,p_Pa,parcel_K,B_ms2')
     video=out.with_suffix('.silent.mp4')
     ff=subprocess.Popen(['ffmpeg','-loglevel','error','-y','-f','rawvideo','-pix_fmt','rgb24',
         '-s','1280x720','-r','30','-i','-','-c:v','libx264','-crf','16','-pix_fmt','yuv420p',str(video)],stdin=subprocess.PIPE)
@@ -282,4 +294,7 @@ if __name__=='__main__':
     ap.add_argument("--two-way",action="store_true",help="enable AMR with projected velocity feedback")
     ap.add_argument("--composite",action="store_true",help="coupled AMR pressure and scalar flux corrections")
     ap.add_argument("--cold-pool",action="store_true")
+    ap.add_argument("--cape",action="store_true")
+    ap.add_argument("--lapse",type=float,default=6.6)
+    ap.add_argument("--surface-rh",type=float,default=.78)
     render(**vars(ap.parse_args()))

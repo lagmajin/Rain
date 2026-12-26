@@ -129,3 +129,17 @@ RTX 4070 Ti、seed 41、条件順を循環。100更新後の同期実時間中�
 seed 41。下6層平均の蒸発冷却トレーサー>0.02かつ温度偏差<−0.01を青、外側7セルを帯、格子高10の上向き速度を橙で表示。12更新ごとに速度>0.18の四近傍6セル以上を抽出し、帯に触れ、前回の強い上昇域から2セル超離れたものを白丸で示す。比較条件にも完全版の同じ帯を適用。444更新で1件、冷却なし、追加加湿なし、旧版は0件。中心付近13×13の最大速度は432→456で0.180→0.244、540でも0.188。高さ20では同じ期間の12更新刻みで0.18に達せず、立体追跡や因果の証明は未達。帯の強い上昇セル平均は完全版133、冷却なし161。450更新の雲領域は完全版132305、旧版175612。Logroño実写より細かな丸い塔が少なく、側面に筋や空洞が残る。
 
 RTX 4070 Ti、n4、連成AMR、100更新予熱後350更新を2条件交互に同期計測。中央値は旧版24.94→25.26 ms、720p描画転送70回は5.77→5.82 ms。放電探索と符号化を除く。同時負荷を統制していないため同一実行内で比較する。動画の放電156/196/248、最後7秒はカメラのみ移動。診断動画は上記の固定条件専用。
+
+## 鉛直分布と地表気塊
+
+    python docs/3d-research/electrified_cloud.py --droplets --cs .23 --sublimation --pressure n4 --convection --composite --cold-pool --cape --frames 450 --out preview/cape.mp4
+    python docs/3d-research/check_cape.py --out preview/cape-test.csv
+    python docs/3d-research/check_cape_branch.py --out preview/cape-branch.csv
+
+sounding.py の sounding(z,t,rh,p0) は高度m、気温K、相対湿度0〜1、地上気圧Paを受け取る。[湿潤断熱減率](https://unidata.github.io/MetPy/latest/api/generated/metpy.calc.moist_lapse.html)と[CAPE/CINの定義](https://unidata.github.io/MetPy/latest/api/generated/metpy.calc.cape_cin.html)を参考に静水圧、飽和まで乾燥断熱、以降液水の擬似断熱で積分。仮温度差から最初の飽和正浮力層を採用し交点は格子単位。MetPyとの数値一致は未検証。既定は301 K、--surface-rh .78、--lapse 6.6 K/km、11800 m以上等温。10 m刻みでLCL 540 m、LFC 870 m、EL 12350 m、CAPE 3502 J/kg、CIN −14.9 J/kg。減率3でCAPEゼロを検査。
+
+120 mごとに温度を氷相へ、浮力を速度場へ渡す。地表由来の移流トレーサーと湿りに応じて、局所浮力と0.18倍の鉛直浮力を混合。低層の最大混合率55%では初期試作で放電せず、低層12%から上層55%に設定。無次元流体への写像は映像用で、音源の距離尺度や時間軸とは別。実測のサウンディングではない。
+
+seed 41、RTX 4070 Ti、100更新後344更新を交互計測。同期実時間中央値25.09→25.95 ms、720p転送込み描画68回5.53→5.72 ms。探索と符号化は除く。放電192/244/280。[Logroñoの実写](https://commons.wikimedia.org/wiki/File:Timelapse_CUMULONIMBUS_sobre_Logro%C3%B1o._Convecci%C3%B3n_07-05-2018.webm)の複数時点と定性比較。中盤の丸い塔に比べ後半の側面が筋状。
+
+別実験では444更新後に地表加熱・加湿を切り、格子高10の旧候補周辺25点を180更新追跡。平均高度のピークは旧14.10、新19.27だが、新版で同じ候補を検出していない。そこで444まで旧条件で再現して切替。履歴がない地表由来率を高さ10まで1、15まで線形減衰と仮定すると平均ピーク14.26、最高15.97。高度20到達なし。冷気や残留運動は継続するため純粋な自由対流の証明にはならない。

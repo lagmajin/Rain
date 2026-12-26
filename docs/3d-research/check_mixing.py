@@ -29,6 +29,6 @@ for a,b in [(s.q,s.Q),(s.bins,s.next_bins),(s.ice,s.tmpice)]:
     assert b.min()>=0
 assert 0<float(s.Q[48,55,81,1])<.9
 s.q[j]=0
-s.call('sublimate',s.q,s.ice,np.float32(1.2))
+s.call('sublimate',s.q,s.ice,np.float32(1.2),s.profile)
 assert float(s.q[j][0])<0 and float(s.q[j][1])>0
 np.testing.assert_allclose(float(s.q[j][1]+s.ice[j][0]),.01,atol=1e-8)
