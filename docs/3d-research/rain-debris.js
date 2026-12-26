@@ -31,16 +31,24 @@ function createRainDebris({gl,program,mulberry,squall,wind,storm,amount,shutter}
       if(r()>amount*(.012+.055*Math.min(13,front.speed)))continue;
       const z0=1.65+4.9*r(),y0=.65+1.85*r(),x0=1.04*z0+.45;
       const gain=.66+.47*r(),phase=6.283*r(),spin=(r()>.5?1:-1)*(9+24*r());
-      const size=.036+.078*r()**1.6,width=size*(r()<.4?.11:.23+.22*r());
+      // A broad continuous mix, including subpixel specks at the back.
+      const size=.005+.083*r()**2.3,width=size*(r()<.32?.15:.26+.27*r());
+      const fine=Math.exp(-size/.026);
       const drift=wind[2]+1.5*(r()-.5),lift=(r()-.5)*1.4,fall=.45+.9*r();
-      const vx=wind[0]*gain-1.2-gain*speed;
-      const x=x0+(wind[0]*gain-1.2)*age-gain*(travel-front.travel)+.1*Math.sin(phase+7*age);
-      const z=z0+drift*age+.14*Math.sin(phase+5*age);
+      const tone=.002+r()**5*.078;
+      const rate=5+10*r(),offset=6.283*r(),amp=(.025+.11*r())*(1-.55*fine);
+      const sway=phase+rate*age,roll=offset+rate*.63*age;
+      const advect=gain*(1+.18*fine);
+      const vx=wind[0]*gain-1.2-advect*speed+.6*amp*rate*Math.cos(sway);
+      const x=x0+(wind[0]*gain-1.2)*age-advect*(travel-front.travel)+.6*amp*Math.sin(sway);
+      const z=z0+drift*age+amp*Math.sin(roll);
       if(x< -1.45*z||z<.5)continue;
-      const y=y0+lift*age-fall*(age-.18*(1-Math.exp(-age/.18)))+.13*Math.sin(phase+11*age);
+      const sink=fall*(1-.65*fine),tau=.08+.20*r();
+      const y=y0+lift*age-sink*(age-tau*(1-Math.exp(-age/tau)))+amp*Math.sin(sway+offset);
+      const vy=lift-sink*(1-Math.exp(-age/tau))+amp*rate*Math.cos(sway+offset);
+      const vz=drift+amp*rate*.63*Math.cos(roll);
       if(y<.09)continue;
       const fade=Math.min(1,age*18,(2.2-age)*6,(y-.09)*8,(z-.5)*3);
-      const tone=.002+r()**5*.078;
       for(let k=0;k<exposure;k++){
         const dt=shutter*.66*((k+.5)/exposure-.5);
         const a=phase+spin*(age+dt),b=phase*.3+spin*.63*(age+dt);
@@ -48,8 +56,8 @@ function createRainDebris({gl,program,mulberry,squall,wind,storm,amount,shutter}
         const light=tone*(.32+1.4*Math.abs(v*s));
         const emit=(l,w,d)=>{
           data.push(x+vx*dt+c*l-s*(w*v-d*u),
-                    y+(lift-fall+1.43*Math.cos(phase+11*age))*dt+s*l+c*(w*v-d*u),
-                    z+drift*dt+w*u+d*v,light*.89,light,light*.62,fade*3.6/exposure);
+                    y+vy*dt+s*l+c*(w*v-d*u),
+                    z+vz*dt+w*u+d*v,light*.89,light,light*.62,fade*(2.6+.8*fine)/exposure);
         };
         // Two unequal folded facets, no texture or sharp printed outline.
         emit(-size*.58,0,0);emit(size*.42,0,0);emit(-size*.15,width*.55,width*.23);

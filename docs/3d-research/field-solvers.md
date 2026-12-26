@@ -57,3 +57,33 @@ Dimensionless potential RMS difference was 0.0133. Both free runs connected,
 sharing 52 initial edges, then diverging to 622 and 302 total edges. Mean
 symmetric nearest vertex distance was 1.90 cells. The local residual threshold
 of 0.0002 did not constrain accumulated path differences.
+
+## Tip-local refinement
+
+Use --potential-mode tip in either capture_mesh_scene.py or lightning_attachment.py.
+The initial cloud field uses the reference solve once. Before each subsequent
+global solve, run 20 ordinary red/black sweeps in a cube of half-width eight
+cells around each newly fixed conductor, including upward initiations. Hold
+the one-cell halo fixed except at physical boundaries. The learned global
+solver still checks the original tolerance. This is a local preconditioner,
+not mesh subdivision. The initialization differs from neural too, so this
+comparison measures the combined changes.
+
+Run python compare_tips.py for seeds 31, 32, 33. It saves float32 reference
+fields under preview/tips (about 300 MB total), replays conductor histories,
+and plots the free paths in paths.png. The diagnostic chart uses Windows Arial.
+For the movie use the capture commands above with --wind-mode neural on both
+sides, --potential-mode full and tip respectively, and then run
+python mix_fields.py ../../preview/tips/full.mp4 ../../preview/tips/tip.mp4 --tip.
+
+|Seed|Replay seconds full / neural / tip|Tip RMS neural / tip|Path distance neural / tip|Shared initial edges neural / tip|
+|---|---|---|---|---|
+|31|12.992 / 7.240 / 5.321|0.00857 / 0.00676|1.898 / 2.001|52 / 52|
+|32|11.258 / 8.563 / 6.304|0.00983 / 0.00755|2.446 / 2.367|44 / 36|
+|33|16.946 / 7.500 / 6.069|0.00917 / 0.00739|2.224 / 1.319|81 / 96|
+
+Single wall-clock measurements including diagnostics with concurrent rendering.
+Tip RMS compares dimensionless potentials within two cells per axis of the
+latest growth site against full on fixed histories. Path distance averages
+both nearest-vertex directions in 3D grid units on free runs. All nine runs
+connected. Better local potential agreement did not guarantee the same tree.

@@ -6,10 +6,33 @@ from scipy.ndimage import convolve, maximum_filter
 from PIL import Image,ImageDraw,ImageFilter,ImageChops
 from lightning_dbm import K
 
+def relax_tip(v, rho, free, parity, center, radius=8, rounds=20):
+    """Re-equilibrate a new conductor locally, keeping an outer halo fixed."""
+    box = tuple(slice(max(0,i-radius-1),min(n,i+radius+2))
+                for i,n in zip(center,v.shape))
+    patch = v[box]
+    mask = free[box].copy()
+    for axis,(i,n) in enumerate(zip(center,v.shape)):
+        planes = np.moveaxis(mask,axis,0)
+        if i > radius:
+            planes[0] = False
+        if i+radius+1 < n:
+            planes[-1] = False
+    colors = [mask & (parity[box]==c) for c in (0,1)]
+    for _ in range(rounds):
+        for select in colors:
+            avg=(convolve(patch,K,mode='nearest')+rho[box])/6
+            np.copyto(patch,avg,where=select)
+    return rounds * int(mask.sum())
+
+
 def simulate(n=36,steps=750,seed=31,eta=2.,trigger=.025,tol=2e-4, potential_mode="full", observe=None, replay=None):
-    if potential_mode not in ("full","neural"):
+    if potential_mode not in ("full","neural","tip"):
         raise ValueError(potential_mode)
-    neural = potential_mode == "neural"
+    tip = potential_mode == "tip"
+    neural = potential_mode != "full"
+    local_updates = learned_steps = 0
+    previous = None
     if neural:
         raw = Path(__file__).with_name("field-weights.js").read_text()
         layers = json.loads(raw.split("=",1)[1].strip().rstrip(";"))["potential"] + [1.,1.]
@@ -29,10 +52,15 @@ def simulate(n=36,steps=750,seed=31,eta=2.,trigger=.025,tol=2e-4, potential_mode
         fixed=ground|down|up
         free=~fixed
         v[down]=-1;v[up|ground]=0
+        if tip and previous is not None:
+            for center in np.argwhere(fixed & ~previous):
+                local_updates += relax_tip(v,rho,free,parity,center)
+        previous = fixed
         for it in range(3000):
             sweeps += 1
             # Bound inference to the first 100 sweeps, then use plain physics.
-            omega = layers[(it-1)%10] if neural and 0 < it <= 100 else 1.
+            omega = layers[(it-1)%10] if neural and (not tip or step) and 0 < it <= 100 else 1.
+            learned_steps += int(omega != 1.)
             for c in (0,1):
                 avg=(convolve(v,K,mode='nearest')+rho)/6
                 select=free&(parity==c)
@@ -98,7 +126,7 @@ def simulate(n=36,steps=750,seed=31,eta=2.,trigger=.025,tol=2e-4, potential_mode
                         edges.append(dict(a=list(q),b=p,kind='connection'));connected=True;break
                 if connected:break
             break
-    return dict(potential_mode=potential_mode,sweeps=sweeps,n=n,eta=eta,seed=seed,trigger=trigger,edges=edges,connected=connected,
+    return dict(local_updates=local_updates,learned_steps=learned_steps,potential_mode=potential_mode,sweeps=sweeps,n=n,eta=eta,seed=seed,trigger=trigger,edges=edges,connected=connected,
                 upward_start=start,upward_sources=sources,residual_max=max(residuals),charge='three gaussian regions, dimensionless')
 
 def stroke_distances(data,cell_m=50.):
@@ -185,7 +213,7 @@ def render(data,out,cell_m=50.,speed=1.e8):
     if ff.wait():raise RuntimeError('ffmpeg failed')
 
 if __name__=='__main__':
-    ap=argparse.ArgumentParser();ap.add_argument('--potential-mode',choices=['full','neural'],default='full');ap.add_argument('--seed',type=int,default=31)
+    ap=argparse.ArgumentParser();ap.add_argument('--potential-mode',choices=['full','neural','tip'],default='full');ap.add_argument('--seed',type=int,default=31)
     ap.add_argument('--cell-m',type=float,default=50.)
     ap.add_argument('--stroke-speed',type=float,default=1.e8)
     ap.add_argument('--output',type=Path,default=Path('preview/lightning-attachment.mp4'))

@@ -35,7 +35,7 @@ def main():
     ap.add_argument('--background', default='vignaioli_night')
     ap.add_argument('--fov', type=float, default=44, help='vertical field of view in degrees')
     ap.add_argument('--wind-mode',choices=['full','neural'],default='full')
-    ap.add_argument('--potential-mode',choices=['full','neural'],default='full')
+    ap.add_argument('--potential-mode',choices=['full','neural','tip'],default='full')
     ap.add_argument('--pressure-iterations',type=int,help='fixed-gain wind control, 16..512')
     ap.add_argument('--field-probe',action='store_true')
     ap.add_argument('--lightning', action='store_true', help='enable the standalone lightning demonstration')
@@ -105,9 +105,9 @@ def main():
                              ';window.rainGroundGeometry=' + json.dumps(ground, separators=(',', ':')) +
                              ';window.rainSceneGeometry=' + json.dumps(boundary, separators=(',', ':')) +
                              ';window.rainRoadMaterial=' + json.dumps(road_material, separators=(',', ':')))
-        if args.lightning and args.potential_mode=='neural':
+        if args.lightning and args.potential_mode!='full':
             from lightning_attachment import simulate
-            bolt=simulate(potential_mode='neural')
+            bolt=simulate(potential_mode=args.potential_mode)
             page.add_init_script('window.rainBolt='+json.dumps(bolt)+';')
         if args.field_probe:
             from field_probe import FieldProbe

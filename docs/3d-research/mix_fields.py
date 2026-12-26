@@ -16,9 +16,14 @@ def encode(output,*args):
 
 if __name__=='__main__':
     root=Path(__file__).resolve().parents[2]/'preview'
-    for mode,src in zip(('full','neural'),sys.argv[1:3],strict=True):
+    tip='--tip' in sys.argv
+    if tip:
+        root=root/'tips'
+    modes=('full','tip' if tip else 'neural')
+    for mode,src in zip(modes,[s for s in sys.argv[1:] if s!='--tip'],strict=True):
         wav=root/f'thunder-{mode}.wav'
-        path=json.loads((root/f'bolt-{mode}.json').read_text())
+        tree=f'31-{mode}.json' if tip else f'bolt-{mode}.json'
+        path=json.loads((root/tree).read_text())
         y=discharge(path,180)
         wavfile.write(wav,48000,(np.tanh(y/np.max(abs(y))*1.8)*26000).astype('int16'))
         output=root/f'storm-{mode}.mp4'
@@ -30,6 +35,6 @@ if __name__=='__main__':
     def label(i,text,target):
         return (f"[{i}:v]scale=960:540,drawtext=fontfile='C\\:/Windows/Fonts/arialbd.ttf':text='{text}':"
                 f"x=26:y=24:fontcolor=white:fontsize=21:box=1:boxcolor=black@0.5:boxborderw=9[{target}];")
-    encode(output,'-i',root/'storm-full.mp4','-i',root/'storm-neural.mp4','-filter_complex',
-           label(0,'FULL','l')+label(1,'NEURAL + PHYSICS','r')+'[l][r]hstack[v];[0:a][1:a]amix=inputs=2[a]',
+    encode(output,'-i',root/'storm-full.mp4','-i',root/f'storm-{modes[1]}.mp4','-filter_complex',
+           label(0,'FULL','l')+label(1,'NEURAL + TIP' if tip else 'NEURAL + PHYSICS','r')+'[l][r]hstack[v];[0:a][1:a]amix=inputs=2[a]',
            '-map','[v]','-map','[a]','-c:v','libx264','-crf','17','-maxrate','18M','-bufsize','20M')
