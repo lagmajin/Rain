@@ -535,3 +535,140 @@ extern "C" __global__ void synchronize_faces(int* ids,int count,float4* delta,fl
  a.x-=dy;
  m[t]=a;
 }
+
+// Composite pressure correction. Parent spacing 1, fine spacing 1/2.
+// Across a transition, centroid distance = 3/4 and subface area = 1/4.
+__device__ int face_child(int bit,int a){
+ return bit==1?2*a:(bit==2?(a&1)+4*(a>>1):a);
+}
+extern "C" __global__ void composite_parent(int* slots,float* pc,float* pf,float* rhs,float* out){
+ GRID NEIGH
+ if(slots[i]>=0){out[i]=0;return;}
+ int nb[6]={l,r,b,t,f,h};
+ float sum=0,w=0;
+ #pragma unroll
+ for(int d=0;d<6;d++){
+    int u=nb[d],j=slots[u],bit=1<<(d/2);
+    if(u==i)continue;
+    if(j<0){sum+=pc[u];w+=1;}
+    else{
+       for(int a=0;a<4;a++)sum+=pf[8*j+face_child(bit,a)+(d%2?0:bit)]/3;
+       w+=4.f/3;
+    }
+ }
+ out[i]=mix(pc[i],(sum-rhs[i])/w,.8f);
+}
+extern "C" __global__ void composite_child(int* ids,int count,int* slots,float* pc,float* pf,
+ float* rhs,float* crhs,float* out,int residual){
+ FINE_INDEX
+ int stride[3]={1,X,S},pos[3]={i%X,i/X%Y,i/S},sizes[3]={X,Y,Z};
+ float sum=0,w=0;
+ #pragma unroll
+ for(int d=0;d<6;d++){
+    int a=d/2,bit=1<<a;
+    bool plus=d%2;
+    int u=NB(bit,stride[a],plus);
+    if(u>=0){sum+=4*pf[u];w+=4;}
+    else if(plus?pos[a]<sizes[a]-1:pos[a]>0){
+       sum+=(8.f/3)*pc[i+(plus?stride[a]:-stride[a])];w+=8.f/3;
+    }
+ }
+ out[t]=residual?rhs[t]+crhs[i]-sum+w*pf[t]:mix(pf[t],(sum-rhs[t]-crhs[i])/w,.8f);
+}
+// Positive face velocity correction for one subface. Coarse faces own
+// all four values when the low side is unrefined.
+__device__ float correction(int i,int u,int bit,int k,int* slots,float* pc,float* pf,float4* m){
+ int l=slots[i],r=slots[u];
+ if(l<0 && r<0)return pc[i]-pc[u];
+ float a=l<0?pc[i]:pf[8*l+k+bit],b=r<0?pc[u]:pf[8*r+k];
+ if(l<0 || r<0)return (a-b)*(4.f/3);
+ float4 vel=m[8*l+k+bit];
+ return 2*(a-b)+(bit==1?vel.z:(bit==2?vel.x:vel.w));
+}
+__device__ float mean_corr(int i,int u,int bit,int* slots,float* pc,float* pf,float4* m){
+ if(i==u)return 0;
+ if(slots[i]<0 && slots[u]<0)return pc[i]-pc[u];
+ float sum=0;
+ for(int a=0;a<4;a++)sum+=correction(i,u,bit,face_child(bit,a),slots,pc,pf,m);
+ return .25f*sum;
+}
+extern "C" __global__ void composite_delta(int* slots,float* pc,float* pf,float4* m,float4* delta){
+ GRID NEIGH
+ delta[i]=make_float4(mean_corr(i,r,1,slots,pc,pf,m),mean_corr(i,t,2,slots,pc,pf,m),
+                      mean_corr(i,h,4,slots,pc,pf,m),0);
+}
+extern "C" __global__ void composite_project(int* ids,int count,int* slots,float* pc,float* pf,float4* m){
+ FINE_INDEX
+ int stride[3]={1,X,S},pos[3]={i%X,i/X%Y,i/S},sizes[3]={X,Y,Z};
+ float4 a=m[t];
+ float old=a.x;
+ float vel[3]={a.z,a.x,a.w};
+ for(int d=0;d<3;d++){
+    int u=NB(1<<d,stride[d],true);
+    if(u>=0)vel[d]+=2*(pf[t]-pf[u]);
+    else vel[d]=pos[d]<sizes[d]-1?(pf[t]-pc[i+stride[d]])*(4.f/3):0;
+ }
+ m[t]=make_float4(vel[1],a.y+vel[1]-old,vel[0],vel[2]);
+}
+extern "C" __global__ void update_open(int* slots,float4* v,float4* delta){
+ GRID
+ if(slots[i]<0){
+    v[i].x+=delta[i].x; v[i].y+=delta[i].y; v[i].z+=delta[i].z;
+ }
+}
+
+// Limited defect between the upwind subface flux and its coarse analogue.
+// Only the defect is exchanged; coarse advection has already occurred.
+__device__ float4 defect(int i,int u,int bit,float vel,int* slots,float4* base,float4* fine,
+ float4* m,float* pc,float* pf,float dc){
+ float4 d=make_float4(0,0,0,0);
+ int l=slots[i],r=slots[u];
+ if(i==u || (l<0 && r<0))return d;
+ for(int a=0;a<4;a++){
+    int k=face_child(bit,a);
+    float dv=correction(i,u,bit,k,slots,pc,pf,m)-dc;
+    float speed=vel+dv;
+    float4 donor=speed>0?(l<0?base[i]:fine[8*l+k+bit]):(r<0?base[u]:fine[8*r+k]);
+    float4 ref=vel>0?base[i]:base[u];
+    d.x+=speed*donor.z-vel*ref.z;
+    d.y+=speed*donor.w-vel*ref.w;
+    d.z+=speed*donor.x-vel*ref.x;
+ }
+ // Underrelax the defect and limit each outgoing face to 1/6 of availability.
+ d.x*=.25f*.35f;
+ d.y=fminf(.16f*base[i].w,fmaxf(-.16f*base[u].w,d.y*.25f*.35f));
+ d.z=fminf(.16f*base[i].x,fmaxf(-.16f*base[u].x,d.z*.25f*.35f));
+ return d;
+}
+extern "C" __global__ void reflux(int* slots,float4* base,float4* fine,float4* m,
+ float* pc,float* pf,float4* v,float4* delta,float4* q,float4* bins){
+ GRID NEIGH
+ if(slots[i]<0 && slots[l]<0 && slots[r]<0 && slots[b]<0 && slots[t]<0 && slots[f]<0 && slots[h]<0)return;
+ float4 change=make_float4(0,0,0,0);
+ #define APPLY(L,R,BIT,C,SIGN) {float4 d=defect(L,R,BIT,v[L].C+delta[L].C,slots,base,fine,m,pc,pf,delta[L].C); change.x+=SIGN*d.x;change.y+=SIGN*d.y;change.z+=SIGN*d.z;}
+ APPLY(l,i,1,x,1) APPLY(i,r,1,x,-1)
+ APPLY(b,i,2,y,1) APPLY(i,t,2,y,-1)
+ APPLY(f,i,4,z,1) APPLY(i,h,4,z,-1)
+ #undef APPLY
+ float4 a=q[i];
+ if(bins){
+    float4 s=bins[i];
+    float mass=s.x+s.y+s.z+s.w;
+    float scale=mass>1e-15f?(a.z+change.z)/mass:0;
+    bins[i]=mass>1e-15f?make_float4(s.x*scale,s.y*scale,s.z*scale,s.w*scale):make_float4(a.z+change.z,0,0,0);
+ }
+ q[i]=make_float4(a.x+change.x,a.y+change.y,a.z+change.z,a.w);
+}
+extern "C" __global__ void sync_scalars(int* slots,float4* base,float4* fine,float4* q){
+ GRID
+ int j=slots[i];
+ float4 a=base[i],b=q[i];
+ if(j>=0)for(int k=0;k<8;k++){
+    float4 s=fine[8*j+k];
+    s.x=a.x>1e-12f?s.x*(b.z/a.x):b.z;
+    s.w=a.w>1e-12f?s.w*(b.y/a.w):b.y;
+    s.z+=b.x-a.z;
+    fine[8*j+k]=s;
+ }
+ base[i]=make_float4(b.z,a.y,b.x,b.y);
+}

@@ -3,13 +3,17 @@ from storm_cloud import Cloud,SHAPE,F,cp,np
 from scipy.fft import dstn,idstn
 
 class Storm(Cloud):
-    def __init__(self,seed=41,efficiency=1.,droplets=False,cs=0.,sublimation=False,convection=False,amr=False,two_way=False):
+    def __init__(self,seed=41,efficiency=1.,droplets=False,cs=0.,sublimation=False,convection=False,amr=False,two_way=False,composite=False):
         if cs<0 or not np.isfinite(cs) or (cs and not droplets):
             raise ValueError("cs requires a finite nonnegative coefficient and droplet bins")
         self.cs,self.sublimation=cs,sublimation
         super().__init__(seed,True)
         if droplets:self.bins,self.next_bins=cp.zeros_like(self.q),cp.zeros_like(self.q)
-        self.amr=amr or two_way
+        self.composite=composite
+        self.amr=amr or two_way or composite
+        self.coarse=None
+        self.audit=False
+        self.flux_sync=True
         self.two_way=two_way
         self.poisson=None
         self.fine_iterations=24
@@ -64,12 +68,44 @@ class Storm(Cloud):
         if ids.size:
             self.call('refine',ids,np.int32(ids.size),mask,fine,slots,old,base,prev,
                       self.v,np.int32(first),F(latent),motion if first else self.motion,motion,n=8*ids.size)
-            if self.two_way:self.couple(ids,mask,motion)
+            if self.composite:self.solve_mesh(ids,mask,motion,base,fine)
+            elif self.two_way:self.couple(ids,mask,motion)
             self.call('detail',ids,np.int32(ids.size),fine,base,ratios,n=8*ids.size)
         self.motion=motion
         self.detail=mask,ratios
         self.mesh=mask,fine,base
         self.active=ids.size
+
+    def solve_mesh(self,ids,mask,motion,base,fine):
+        n=8*ids.size
+        if self.poisson is None or self.poisson.shape[1]<n:
+            self.poisson=cp.empty((3,((n+524287)//524288)*524288),F)
+        if self.coarse is None:self.coarse=cp.empty((3,)+SHAPE,F)
+        rhs,p,tmp=self.poisson[:,:n]
+        div,c,scratch=self.coarse
+        args=(ids,np.int32(ids.size),mask)
+        self.call('divergence',self.v,div)
+        self.call('fine_rhs',*args,motion,rhs,n=n)
+        c.fill(0)
+        p.fill(0)
+        for _ in range(self.fine_iterations):
+            self.call('composite_parent',mask,c,p,div,scratch)
+            self.call('composite_child',*args,c,p,rhs,div,tmp,np.int32(0),n=n)
+            c,scratch=scratch,c
+            p,tmp=tmp,p
+        if self.audit:
+            self.call('composite_child',*args,c,p,rhs,div,tmp,np.int32(1),n=n)
+            self.residual=tmp
+            self.initial=rhs.reshape(-1,8)+div.ravel()[ids,None]
+        self.call('composite_delta',mask,c,p,motion,self.V)
+        if self.flux_sync:
+            if self.audit:before=self.q[...,:3].copy()
+            self.call('reflux',mask,base,fine,motion,c,p,self.v,self.V,self.q,self.bins)
+            if self.audit:self.exchange=self.q[...,:3]-before
+            self.call('sync_scalars',mask,base,fine,self.q)
+        self.call('composite_project',*args,c,p,motion,n=n)
+        self.call('synchronize_faces',*args[:2],self.V,motion,self.v,n=n)
+        self.call('update_open',mask,self.v,self.V)
 
     def couple(self,ids,mask,motion):
         n=8*ids.size
@@ -150,11 +186,11 @@ class Storm(Cloud):
         return segments,amount
 
 
-def render(out,frames=360,seed=41,threshold=.034,neural=False,pressure="j20",classic=False,droplets=False,cs=0.,sublimation=False,convection=False,amr=False,two_way=False):
+def render(out,frames=360,seed=41,threshold=.034,neural=False,pressure="j20",classic=False,droplets=False,cs=0.,sublimation=False,convection=False,amr=False,two_way=False,composite=False):
     import subprocess
     from scipy.io import wavfile
     from lightning_thunder import pressure_sources,thunder
-    s=Storm(seed,droplets=droplets,cs=cs,sublimation=sublimation,convection=convection,amr=amr,two_way=two_way)
+    s=Storm(seed,droplets=droplets,cs=cs,sublimation=sublimation,convection=convection,amr=amr,two_way=two_way,composite=composite)
     s.sculpt=not classic
     if pressure!="j20":
         from pressure_network import configure
@@ -228,4 +264,5 @@ if __name__=='__main__':
     ap.add_argument("--convection",action="store_true")
     ap.add_argument("--amr",action="store_true")
     ap.add_argument("--two-way",action="store_true",help="enable AMR with projected velocity feedback")
+    ap.add_argument("--composite",action="store_true",help="coupled AMR pressure and scalar flux corrections")
     render(**vars(ap.parse_args()))
