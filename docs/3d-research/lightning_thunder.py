@@ -6,8 +6,12 @@ from scipy.signal import butter,sosfilt,fftconvolve
 from scipy.io import wavfile
 
 def thunder(segments, times, energy, listener=(0,1.6,0), fs=48000, c=343.,
-            ground=.52, seed=31, step=.18, scatter=0., pressures=None, stroke_ids=None, decay=.55):
+            ground=.52, seed=31, step=.18, scatter=0., pressures=None, stroke_ids=None, decay=.55, atmosphere=None):
     """Return unnormalised relative pressures. times in s, energy in J/m."""
+    cache={}
+    if atmosphere is not None:
+        from thunder_air import propagate
+        c=343.2*np.sqrt((atmosphere.get('temp',20.)+273.15)/293.15)
     seg=np.asarray(segments,float)
     times=np.asarray(times,float)
     energy=np.asarray(energy,float)
@@ -49,6 +53,12 @@ def thunder(segments, times, energy, listener=(0,1.6,0), fs=48000, c=343.,
             for key in np.unique(bins):
                 use=bins==key
                 x=arrival[use]
+                if pressures is not None and atmosphere is not None:
+                    group,source=divmod(key,len(pressures))
+                    if key not in cache:
+                        cache[key]=propagate(*pressures[source],fs,100+200*group,**atmosphere)
+                    pulse,offset=cache[key]
+                    x=x-offset
                 lo=int(x.min())
                 i=x.astype(int)
                 f=x-i
@@ -56,7 +66,9 @@ def thunder(segments, times, energy, listener=(0,1.6,0), fs=48000, c=343.,
                 # Fractional delays, one filter per occupied range/duration bin.
                 h=np.bincount(i-lo,a*(1-f))
                 h=np.r_[h,0]+np.r_[0,np.bincount(i-lo,a*f)]
-                if pressures is not None:
+                if pressures is not None and atmosphere is not None:
+                    cutoff=(.45*fs if sign==1 else 1600)
+                elif pressures is not None:
                     group,source=divmod(key,len(pressures))
                     d=100+200*group
                     pulse=pressure_kernel(*pressures[source],fs,d)
@@ -72,7 +84,7 @@ def thunder(segments, times, energy, listener=(0,1.6,0), fs=48000, c=343.,
                 y=fftconvolve(h,kernel)
                 if lo+len(y)>len(out):
                     out=np.pad(out,((0,lo+len(y)-len(out)),(0,0)))
-                out[lo:lo+len(y),ear]+=y
+                out[max(0,lo):lo+len(y),ear]+=y[max(0,-lo):]
     if scatter:
         # Optional diffuse outdoor reflections, independent of ground image.
         t=np.arange(round(4.55*decay*fs))/fs
@@ -108,7 +120,7 @@ def pressure_sources():
     return sources
 
 
-def discharge(data,distance,scatter=.42,pressures=None,decay=.55):
+def discharge(data,distance,scatter=.42,pressures=None,decay=.55, atmosphere=None):
     from lightning_attachment import stroke_distances
     from lightning_thermal import fractions
     from lightning_radial import radial
@@ -131,7 +143,7 @@ def discharge(data,distance,scatter=.42,pressures=None,decay=.55):
     listener=np.array([.54,0.,-.84])
     listener=listener/np.linalg.norm(listener)*distance+[0,1.6,0]
     return thunder(segments,times,energies,listener=listener,scatter=scatter,
-                   pressures=pressures,stroke_ids=stroke_ids,decay=decay)
+                   pressures=pressures,stroke_ids=stroke_ids,decay=decay,atmosphere=atmosphere)
 
 if __name__=='__main__':
     ap=argparse.ArgumentParser()
