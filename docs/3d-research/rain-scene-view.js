@@ -9,12 +9,14 @@ layout(location=1) in vec3 albedo;
 layout(location=2) in vec2 uv;
 uniform mat4 vp;
 layout(location=3) in vec3 branch;
+layout(location=4) in vec4 pebbleNormal;
+out vec4 rockNormal;
 uniform highp sampler2D branchState;
 ${treeFlow}
 uniform float time;
 out vec3 world,vertexAlbedo;
 out vec2 vertexUv;
-void main(){world=position;
+void main(){world=position;rockNormal=pebbleNormal;
 ${treeFlow?`
   float flexibility=branch.x;
   if(flexibility>=0.){
@@ -36,6 +38,7 @@ vertexAlbedo=albedo;vertexUv=uv;gl_Position=vp*vec4(world,1.);}`;
 precision highp float;
 ${curtainGLSL}
 in vec3 world,vertexAlbedo;
+in vec4 rockNormal;
 in vec2 vertexUv;
 uniform vec3 camera,lamp,wind;
 ${soil?'uniform highp sampler2D soilHeight,waterLevel;':''}
@@ -62,6 +65,7 @@ void main(){
   if(world.y<bed.g+bed.r${waterLevel?'+texture(waterLevel,landUV).g':''})discard;`:''}
   vec3 dpdx=dFdx(world),dpdy=dFdy(world);
   vec3 n=normalize(cross(dpdx,dpdy));
+  if(rockNormal.w>0.)n=normalize(mix(n,rockNormal.xyz,rockNormal.w));
   if(useNormal){
     vec2 dx=dFdx(vertexUv),dy=dFdy(vertexUv);
     float det=dx.x*dy.y-dx.y*dy.x;
@@ -80,6 +84,15 @@ void main(){
   vec3 base=pow(clamp(srgb,0.,1.),vec3(2.2));
   vec3 scene=base*(.22${surfaceGLSL?'*rainLight(world)':''}+1.25*light);
   ${surfaceGLSL?'scene+=base*lightningSurface(world,n);':''}
+  ${soil?`if(rockNormal.w>0.){
+    float contact=smoothstep(0.,.009,world.y-bed.g-bed.r);
+    float grit=smoothNoise(world*125.);
+    vec3 eyeRay=normalize(world-camera);
+    float sky=smoothstep(-.22,.88,reflect(eyeRay,n).y);
+    float fresnel=.035+.48*pow(1.-clamp(dot(-eyeRay,n),0.,1.),5.);
+    scene=scene*(.42+.58*contact)*(.62+.68*grit)*(.76+.32*n.y)
+      +vec3(.076,.105,.138)*sky*fresnel*(.55+.45*grit);
+  }`:''}
   if(useArm){
     vec3 arm=texture(armTexture,vertexUv).rgb;
     float rough=clamp(arm.g*.65,.12,1.),metal=clamp(arm.b,0.,1.);
@@ -203,7 +216,12 @@ void main(){
       flexBuffer=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,flexBuffer);
       gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(mesh.flex),gl.STATIC_DRAW);
     }
-    entries.push({flexBuffer,buffer,colorBuffer,uvBuffer,texture,normalMap,armMap,status,count:data.length/3});
+    let rockBuffer=null;
+    if(mesh.rockNormals){
+      rockBuffer=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,rockBuffer);
+      gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(mesh.rockNormals),gl.STATIC_DRAW);
+    }
+    entries.push({rockBuffer,flexBuffer,buffer,colorBuffer,uvBuffer,texture,normalMap,armMap,status,count:data.length/3});
   }
   for(const target of targets){
     gl.bindFramebuffer(gl.FRAMEBUFFER,target.fbo);
@@ -266,7 +284,12 @@ void main(){
         gl.bindBuffer(gl.ARRAY_BUFFER,entry.flexBuffer);gl.enableVertexAttribArray(3);
         gl.vertexAttribPointer(3,3,gl.FLOAT,false,0,0);gl.vertexAttribDivisor(3,0);
       }
+      if(entry.rockBuffer){
+        gl.bindBuffer(gl.ARRAY_BUFFER,entry.rockBuffer);gl.enableVertexAttribArray(4);
+        gl.vertexAttribPointer(4,4,gl.FLOAT,false,0,0);gl.vertexAttribDivisor(4,0);
+      }else{gl.disableVertexAttribArray(4);gl.vertexAttrib4f(4,0,0,0,0);}
       gl.drawArrays(gl.TRIANGLES,0,entry.count);
+      if(entry.rockBuffer)gl.disableVertexAttribArray(4);
       if(entry.flexBuffer)gl.disableVertexAttribArray(3);
     }
   }};

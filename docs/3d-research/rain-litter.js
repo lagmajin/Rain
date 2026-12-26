@@ -56,29 +56,67 @@ function pineStones(heights,depths){
     }
   }
   let count=0;
-  for(let i=0;i<2300;i++){
-    const z=1.25+6*rnd(),x=(rnd()-.5)*Math.min(13,2.1*z);
-    if(i>=350&&at(depths,x,z)<.001)continue;
+  const normals=[],clusters=[];
+  // Separate worn cobbles from angular chips. Share each radial profile
+  // across the rings so a chipped edge continues down the side.
+  const signedPow=(v,e)=>Math.sign(v)*Math.abs(v)**e;
+  for(let i=0;i<1950;i++){
+    let z=1.25+6*rnd(),x=(rnd()-.5)*Math.min(13,2.1*z);
+    const chip=clusters.length&&rnd()<.46;
+    if(chip){
+      const [cx,cz]=clusters[Math.floor(rnd()*clusters.length)];
+      x=cx+(rnd()-rnd())*.48;z=cz+(rnd()-rnd())*.31;
+      if(z<1.2)continue;
+    }
+    if(i>=280&&at(depths,x,z)<.001)continue;
+    if(!chip&&rnd()<.24)clusters.push([x,z]);
     count++;
     const y=soil(x,z),a=rnd()*6.283,s=Math.sin(a),c=Math.cos(a);
-    const r=.016+(i<350?.062:.041)*rnd()**2,thick=r*(.27+.46*rnd());
-    const tone=.30+.23*rnd(),aspect=.58+.36*rnd();
-    const point=(u,h,v)=>[x+r*(c*u-s*v),y+h,z+r*(s*u+c*v)];
-    const ring=(scale,height)=>Array.from({length:8},(_,j)=>{
-      const t=j*Math.PI/4,k=scale*(.84+.3*rnd());
-      return point(Math.cos(t)*k,height,Math.sin(t)*k*aspect);
+    const r=chip?.009+.019*rnd():.015+.059*rnd()**2;
+    const worn=rnd()<.58,aspect=.42+.53*rnd(),power=worn?.92:.56+.27*rnd();
+    const thick=r*(.22+.42*rnd()),buried=thick*(.08+.44*rnd());
+    const tilt=(rnd()-.5)*.56,skew=(rnd()-.5)*.46;
+    const tone=.21+.23*rnd(),warm=rnd()-.5;
+    const color=[tone*(1+.24*warm),tone*.95,tone*(.91-.23*warm)];
+    const point=(u,v,t)=>[x+r*(c*u-s*v),y+thick*(t+u*tilt)-buried,z+r*(s*u+c*v)];
+    const sides=r<.025?7:worn?14:10;
+    const profile=Array.from({length:sides},(_,j)=>{
+      const t=(j+.34*rnd())*2*Math.PI/sides;
+      const k=1+(rnd()-.5)*(worn?.12:.34);
+      return [k*signedPow(Math.cos(t),power),k*aspect*signedPow(Math.sin(t),power)];
     });
-    const base=ring(1,-.009),rim=ring(.93,thick*.37),cap=ring(.59,thick*.83);
-    const top=point(.1,thick,-.07),bottom=point(0,-.018,0);
-    for(let j=0;j<8;j++){
-      const k=(j+1)%8,t=tone*(.87+.18*rnd()),color=[t,t*.94,t*.86];
-      for(const [l,u] of [[base,rim],[rim,cap]]){
-        tri(l[j],u[j],u[k],color);tri(l[j],u[k],l[k],color);
+    const ring=(scale,height)=>profile.map(([u,v])=>
+      point(u*scale+skew*height,v*scale*(1+.13*u),height+.1*(rnd()-.5)));
+    const rings=[ring(.87,-.65),ring(1,.17),ring(worn?.82:.92,.63),ring(worn?.46:.68,.91)];
+    const top=point(skew,0,1),bottom=point(0,0,-.9);
+    const sums=new Map(),vertices=[];
+    function face(a,b,c){
+      tri(a,b,c,color);
+      const u=b.map((v,k)=>v-a[k]),v=c.map((q,k)=>q-a[k]);
+      const normal=[u[1]*v[2]-u[2]*v[1],u[2]*v[0]-u[0]*v[2],u[0]*v[1]-u[1]*v[0]];
+      for(const p of [a,b,c]){
+        if(!sums.has(p))sums.set(p,[0,0,0]);
+        const n=sums.get(p);
+        for(let k=0;k<3;k++)n[k]+=normal[k];
+        vertices.push(p);
       }
-      tri(top,cap[k],cap[j],color);tri(bottom,base[j],base[k],color);
     }
+    for(let j=0;j<sides;j++){
+      const k=(j+1)%sides;
+      for(let m=1;m<rings.length;m++){
+        const l=rings[m-1],u=rings[m];
+        face(l[j],u[j],u[k]);face(l[j],u[k],l[k]);
+      }
+      face(top,rings[3][k],rings[3][j]);face(bottom,rings[0][j],rings[0][k]);
+    }
+    // Normalize once per shared vertex before expanding the triangle list.
+    for(const n of sums.values()){
+      const len=Math.hypot(...n)||1;
+      for(let k=0;k<3;k++)n[k]/=len;
+    }
+    for(const p of vertices)normals.push(...sums.get(p),worn?.88:.46);
   }
   for(let j=0;j<h;j++)for(let i=0;i<w;i++)
     coarse[(j>>2)*256+(i>>2)]+=field[2*(j*w+i)]/16;
-  return {positions,colors,count,field,coarse};
+  return {positions,colors,rockNormals:normals,count,field,coarse};
 }
